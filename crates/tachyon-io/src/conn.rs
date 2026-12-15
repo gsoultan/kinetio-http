@@ -9,7 +9,6 @@ use std::pin::pin;
 use std::rc::Rc;
 use std::time::Instant;
 
-use kinetio::net::TcpStream;
 use tachyon_codec::h1::{
     decode_chunked, encode_head, parse_head, BodyFraming, Head, Limits, ParseError, CONTINUE,
     MAX_HEADERS,
@@ -18,6 +17,7 @@ use tachyon_codec::h2::frame::PREFACE;
 use tachyon_core::{Body, HeaderIndex, Headers, Method, Request, Response, StatusCode};
 use tachyon_service::Service;
 
+use crate::io::Io;
 use crate::server::{Config, CoreState};
 
 /// Bodies up to this size are copied next to the head and sent in one write.
@@ -66,8 +66,8 @@ impl Drop for Busy<'_> {
     }
 }
 
-struct Conn {
-    stream: TcpStream,
+struct Conn<'a> {
+    stream: &'a Io,
     /// Bytes received and not yet consumed; requests are parsed in place.
     buf: Vec<u8>,
     /// Reused for every response head (and small bodies).
@@ -76,7 +76,7 @@ struct Conn {
     limits: Limits,
 }
 
-impl Conn {
+impl Conn<'_> {
     /// Read more bytes into `buf`, giving up at `deadline`.
     async fn fill(&mut self, deadline: Instant) -> Result<(), ReadError> {
         let remaining = deadline
@@ -231,7 +231,7 @@ impl Conn {
 
 /// Serve one connection until it closes.
 pub(crate) async fn serve<S: Service + 'static>(
-    stream: TcpStream,
+    stream: &Io,
     peer: SocketAddr,
     service: Rc<S>,
     config: Config,

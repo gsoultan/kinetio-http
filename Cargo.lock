@@ -28,6 +28,7 @@ dependencies = [
  "tachyon-macros",
  "tachyon-protobuf",
  "tachyon-service",
+ "tachyon-tls",
 ]
 
 [[package]]
@@ -62,7 +63,9 @@ dependencies = [
  "kinetio",
  "tachyon-codec",
  "tachyon-core",
+ "tachyon-crypto",
  "tachyon-service",
+ "tachyon-tls",
 ]
 
 [[package]]

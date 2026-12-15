@@ -10,11 +10,12 @@
 mod conn;
 mod date;
 mod h2;
+mod io;
 mod layer;
 mod server;
 
 pub use layer::{Timeout, TimeoutService};
-pub use server::{serve_on, Config, Server, Shutdown};
+pub use server::{serve_on, serve_tls_on, Config, Server, Shutdown};
 
 /// Timers on the current core's runtime.
 pub mod time {

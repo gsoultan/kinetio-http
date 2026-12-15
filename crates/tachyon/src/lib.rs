@@ -31,7 +31,7 @@ pub use tachyon_core::{
     Body, Header, HeaderList, Headers, IntoResponse, InvalidHeader, Method, Params, Request,
     Response, StatusCode, Version,
 };
-pub use tachyon_io::{serve_on, Config, Server, Shutdown};
+pub use tachyon_io::{serve_on, serve_tls_on, Config, Server, Shutdown};
 pub use tachyon_service::{service_fn, Layer, Service, ServiceExt, ServiceFn};
 
 /// JSON reading and writing, with `#[derive(ToJson, FromJson)]`.
@@ -49,6 +49,12 @@ pub mod protobuf {
 /// gRPC: services, the four call shapes, status codes and health checking.
 pub mod grpc {
     pub use tachyon_grpc::*;
+}
+
+/// TLS 1.3: the certificate and key a server presents. Pass it to
+/// [`Server::with_tls`] or [`serve_tls_on`].
+pub mod tls {
+    pub use tachyon_tls::{ConfigError, ServerConfig};
 }
 
 /// Timers on the current core's runtime.

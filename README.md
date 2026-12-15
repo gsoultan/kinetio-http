@@ -95,13 +95,41 @@ server. Message compression, code generation from `.proto` files,
 reflection and gRPC-Web are not built yet; services are written by hand as
 above.
 
+## TLS
+
+`tachyon::tls` is a TLS 1.3 server written in this repository, cryptography
+included: SHA-2, HMAC, HKDF, ChaCha20-Poly1305, X25519 and ECDSA P-256.
+
+```rust
+use std::sync::Arc;
+use tachyon::tls::ServerConfig;
+
+let tls = ServerConfig::from_pem(&certificate_pem, &key_pem)?
+    .alpn(&[b"h2", b"http/1.1"])?;
+Server::bind("0.0.0.0:8443")?
+    .with_tls(Arc::new(tls))
+    .serve(|_core| app())
+```
+
+**The cryptography has not been audited.** It matches OpenSSL on about
+1,400 test vectors and the server interoperates with OpenSSL, curl, Go's
+`crypto/tls` and grpc-go, but passing tests is not a security review, and
+constant-time behaviour is written for, not verified. Until someone
+qualified has reviewed it, terminate TLS in front of tachyon for anything
+that matters.
+
+It is also narrow on purpose: TLS 1.3 only, one cipher suite
+(`TLS_CHACHA20_POLY1305_SHA256`), X25519 key exchange, and ECDSA P-256
+certificates. That covers current browsers, curl, Go and OpenSSL. It does
+not cover clients limited to AES-GCM, RSA certificates, session
+resumption, 0-RTT or client certificates. A handshake costs about one
+P-256 signature, which is not yet optimised.
+
 ## Not built yet
 
-Streaming over HTTP/1.1, an HTTP client, TLS and HTTP/3. Until TLS lands,
-HTTP/2 is cleartext only, which browsers do not speak: put a TLS-terminating
-proxy in front. An HTTP/2 request costs one task allocation, so the
-zero-allocation claim covers HTTP/1.1 only. No benchmarks against other
-frameworks have been run yet.
+Streaming over HTTP/1.1, an HTTP client and HTTP/3. An HTTP/2 request costs
+one task allocation, so the zero-allocation claim covers HTTP/1.1 over
+cleartext only. No benchmarks against other frameworks have been run yet.
 
 ## Crates
 
@@ -110,9 +138,13 @@ frameworks have been run yet.
 | `tachyon-core` | `Request`, `Response`, headers, status, method | std |
 | `tachyon-codec` | Sans-I/O HTTP/1.1 parser and encoder; HTTP/2 frames, HPACK and connection state machine | core |
 | `tachyon-service` | `Service` and `Layer` traits without `Send` bounds | core |
-| `tachyon-io` | kinetio connection driver and server; the only crate that does I/O | core, codec, service, kinetio |
+| `tachyon-io` | kinetio connection driver and server; the only crate that does I/O | core, codec, service, tls, kinetio |
 | `tachyon-json` | JSON reader, writer and `Value` | std |
-| `tachyon-macros` | `ToJson` / `FromJson` derives on `proc_macro` alone | none |
+| `tachyon-macros` | JSON and protobuf derives on `proc_macro` alone | none |
+| `tachyon-protobuf` | Protobuf wire format and field codecs | std |
+| `tachyon-grpc` | gRPC framing, status, call shapes, routing, health | core, service, io, protobuf |
+| `tachyon-crypto` | Hashes, HMAC, HKDF, ChaCha20-Poly1305, X25519, ECDSA P-256, DER, PEM | std |
+| `tachyon-tls` | Sans-I/O TLS 1.3 server | crypto |
 | `tachyon` | Router, extractors and the public facade | all of the above |
 
 Every crate forbids `unsafe` except one module, `tachyon/src/router/slot.rs`,

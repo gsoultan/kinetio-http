@@ -10,11 +10,19 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::sync::mpsc;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use tachyon::{serve_on, Config, Service, Shutdown};
+use tachyon::{serve_on, serve_tls_on, Config, Service, Shutdown};
+
+/// A test-only key or certificate.
+pub fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../tachyon-crypto/tests/fixtures")
+        .join(name)
+}
 
 pub struct TestServer {
     pub addr: SocketAddr,
@@ -29,6 +37,34 @@ impl TestServer {
         S: Service + 'static,
         F: FnOnce() -> S + Send + 'static,
     {
+        TestServer::start_with(config, None, make)
+    }
+
+    /// As [`TestServer::start`], serving TLS with the test certificate
+    /// for `localhost`.
+    pub fn start_tls<S, F>(config: Config, make: F) -> TestServer
+    where
+        S: Service + 'static,
+        F: FnOnce() -> S + Send + 'static,
+    {
+        let certificate = std::fs::read_to_string(fixture("cert.pem")).unwrap();
+        let key = std::fs::read_to_string(fixture("pkcs8.pem")).unwrap();
+        let tls = tachyon::tls::ServerConfig::from_pem(&certificate, &key)
+            .unwrap()
+            .alpn(&[b"h2", b"http/1.1"])
+            .unwrap();
+        TestServer::start_with(config, Some(Arc::new(tls)), make)
+    }
+
+    fn start_with<S, F>(
+        config: Config,
+        tls: Option<Arc<tachyon::tls::ServerConfig>>,
+        make: F,
+    ) -> TestServer
+    where
+        S: Service + 'static,
+        F: FnOnce() -> S + Send + 'static,
+    {
         let shutdown = Shutdown::new();
         let handle = shutdown.clone();
         let (tx, rx) = mpsc::channel();
@@ -37,9 +73,11 @@ impl TestServer {
             runtime.block_on(async move {
                 let listener = kinetio::net::TcpListener::bind("127.0.0.1:0").unwrap();
                 tx.send(listener.local_addr().unwrap()).unwrap();
-                serve_on(listener, make(), config, Some(handle))
-                    .await
-                    .unwrap();
+                match tls {
+                    None => serve_on(listener, make(), config, Some(handle)).await,
+                    Some(tls) => serve_tls_on(listener, make(), config, tls, Some(handle)).await,
+                }
+                .unwrap();
             });
         });
         let addr = rx.recv_timeout(Duration::from_secs(10)).unwrap();

@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 use kinetio::net::TcpListener;
 use tachyon_service::Service;
 
+use tachyon_tls::ServerConfig as TlsConfig;
+
 use crate::conn;
+use crate::io::Io;
 
 /// How often an accept loop checks its [`Shutdown`] handle.
 const SHUTDOWN_POLL: Duration = Duration::from_millis(100);
@@ -99,6 +102,7 @@ pub struct Server {
     workers: usize,
     config: Config,
     shutdown: Option<Shutdown>,
+    tls: Option<Arc<TlsConfig>>,
 }
 
 impl Server {
@@ -116,6 +120,7 @@ impl Server {
             workers: std::thread::available_parallelism().map_or(1, usize::from),
             config: Config::default(),
             shutdown: None,
+            tls: None,
         })
     }
 
@@ -128,6 +133,14 @@ impl Server {
     /// Replace the limits and timeouts.
     pub fn config(mut self, config: Config) -> Server {
         self.config = config;
+        self
+    }
+
+    /// Serve TLS 1.3 with this certificate and key. Set the
+    /// configuration's ALPN protocols to `h2` and `http/1.1` so that
+    /// clients can choose HTTP/2.
+    pub fn with_tls(mut self, tls: Arc<TlsConfig>) -> Server {
+        self.tls = Some(tls);
         self
     }
 
@@ -152,13 +165,21 @@ impl Server {
             workers,
             config,
             shutdown,
+            tls,
         } = self;
-        let (make_service, shutdown) = (&make_service, &shutdown);
+        let (make_service, shutdown, tls) = (&make_service, &shutdown, &tls);
         let results = kinetio::Builder::new()
             .workers(workers)
             .run(move |core| async move {
                 let listener = TcpListener::bind_reuseport(addr)?;
-                serve_on(listener, make_service(core), config, shutdown.clone()).await
+                accept_loop(
+                    listener,
+                    make_service(core),
+                    config,
+                    tls.clone(),
+                    shutdown.clone(),
+                )
+                .await
             })?;
         results.into_iter().collect()
     }
@@ -176,6 +197,36 @@ pub async fn serve_on<S>(
     listener: TcpListener,
     service: S,
     config: Config,
+    shutdown: Option<Shutdown>,
+) -> io::Result<()>
+where
+    S: Service + 'static,
+{
+    accept_loop(listener, service, config, None, shutdown).await
+}
+
+/// As [`serve_on`], serving TLS 1.3 with `tls`.
+///
+/// # Errors
+/// Currently never; accept failures are retried after a short pause.
+pub async fn serve_tls_on<S>(
+    listener: TcpListener,
+    service: S,
+    config: Config,
+    tls: Arc<TlsConfig>,
+    shutdown: Option<Shutdown>,
+) -> io::Result<()>
+where
+    S: Service + 'static,
+{
+    accept_loop(listener, service, config, Some(tls), shutdown).await
+}
+
+async fn accept_loop<S>(
+    listener: TcpListener,
+    service: S,
+    config: Config,
+    tls: Option<Arc<TlsConfig>>,
     shutdown: Option<Shutdown>,
 ) -> io::Result<()>
 where
@@ -215,9 +266,20 @@ where
                 // Responses are written in one piece, so Nagle only adds delay.
                 let _ = stream.set_nodelay(true);
                 let (service, state) = (service.clone(), state.clone());
-                drop(kinetio::spawn(conn::serve(
-                    stream, peer, service, config, state,
-                )));
+                let tls = tls.clone();
+                drop(kinetio::spawn(async move {
+                    let io = match tls {
+                        None => Io::Plain(stream),
+                        Some(tls) => match Io::tls(stream, tls) {
+                            Ok(io) => io,
+                            // Without random numbers there can be no
+                            // handshake; refuse the connection.
+                            Err(_) => return,
+                        },
+                    };
+                    conn::serve(&io, peer, service, config, state).await;
+                    io.close().await;
+                }));
             }
             Some(Err(_)) => kinetio::time::sleep(ACCEPT_BACKOFF).await,
         }
