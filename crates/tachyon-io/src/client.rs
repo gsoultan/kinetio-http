@@ -45,6 +45,9 @@ pub enum ClientError {
     InvalidResponse,
     /// The response body is larger than the client accepts.
     TooLarge,
+    /// The server reset the HTTP/2 stream with this error code (RFC 9113
+    /// section 7), or the connection under it failed.
+    Reset(u32),
 }
 
 impl std::fmt::Display for ClientError {
@@ -58,6 +61,7 @@ impl std::fmt::Display for ClientError {
             ClientError::TimedOut => f.write_str("request timed out"),
             ClientError::InvalidResponse => f.write_str("invalid response"),
             ClientError::TooLarge => f.write_str("response too large"),
+            ClientError::Reset(code) => write!(f, "stream reset with error code {code}"),
         }
     }
 }
@@ -359,56 +363,72 @@ impl Client {
     }
 
     async fn connect(&self, url: &Url<'_>) -> Result<Io, ClientError> {
-        let settings = &self.inner.settings;
-        let addrs = match url.host.parse::<IpAddr>() {
-            Ok(ip) => vec![SocketAddr::new(ip, url.port)],
-            Err(_) => {
-                // Name lookups block, so they go to the blocking pool.
-                let target = (url.host.to_owned(), url.port);
-                let found = kinetio::spawn_blocking(move || {
-                    target.to_socket_addrs().map(Iterator::collect::<Vec<_>>)
-                })
-                .await;
-                match found {
-                    Ok(addrs) if !addrs.is_empty() => addrs,
-                    Ok(_) => return Err(ClientError::Resolve(io::ErrorKind::NotFound.into())),
-                    Err(error) => return Err(ClientError::Resolve(error)),
-                }
-            }
-        };
         let tls = if url.secure {
             Some(self.tls_config()?)
         } else {
             None
         };
-        let connect = async {
-            // A name may resolve to addresses the server does not listen
-            // on, `localhost` to `::1` before `127.0.0.1` for one: try
-            // each in turn.
-            let mut last = io::Error::from(io::ErrorKind::NotFound);
-            let mut connected = None;
-            for addr in addrs {
-                match TcpStream::connect(addr).await {
-                    Ok(tcp) => {
-                        connected = Some(tcp);
-                        break;
-                    }
-                    Err(error) => last = error,
-                }
-            }
-            let tcp = connected.ok_or(ClientError::Connect(last))?;
-            let _ = tcp.set_nodelay(true);
-            match tls {
-                None => Ok(Io::Plain(tcp)),
-                Some(config) => Io::tls_client(tcp, &config, url.host)
-                    .await
-                    .map_err(ClientError::Tls),
-            }
-        };
-        kinetio::time::timeout(settings.connect_timeout, connect)
-            .await
-            .unwrap_or(Err(ClientError::TimedOut))
+        dial(
+            url.host,
+            url.port,
+            tls.as_ref(),
+            self.inner.settings.connect_timeout,
+        )
+        .await
     }
+}
+
+/// Connect to `host` on `port`, over TLS when `tls` is given, within
+/// `limit`.
+pub(crate) async fn dial(
+    host: &str,
+    port: u16,
+    tls: Option<&ClientConfig>,
+    limit: Duration,
+) -> Result<Io, ClientError> {
+    let addrs = match host.parse::<IpAddr>() {
+        Ok(ip) => vec![SocketAddr::new(ip, port)],
+        Err(_) => {
+            // Name lookups block, so they go to the blocking pool.
+            let target = (host.to_owned(), port);
+            let found = kinetio::spawn_blocking(move || {
+                target.to_socket_addrs().map(Iterator::collect::<Vec<_>>)
+            })
+            .await;
+            match found {
+                Ok(addrs) if !addrs.is_empty() => addrs,
+                Ok(_) => return Err(ClientError::Resolve(io::ErrorKind::NotFound.into())),
+                Err(error) => return Err(ClientError::Resolve(error)),
+            }
+        }
+    };
+    let connect = async {
+        // A name may resolve to addresses the server does not listen
+        // on, `localhost` to `::1` before `127.0.0.1` for one: try
+        // each in turn.
+        let mut last = io::Error::from(io::ErrorKind::NotFound);
+        let mut connected = None;
+        for addr in addrs {
+            match TcpStream::connect(addr).await {
+                Ok(tcp) => {
+                    connected = Some(tcp);
+                    break;
+                }
+                Err(error) => last = error,
+            }
+        }
+        let tcp = connected.ok_or(ClientError::Connect(last))?;
+        let _ = tcp.set_nodelay(true);
+        match tls {
+            None => Ok(Io::Plain(tcp)),
+            Some(config) => Io::tls_client(tcp, config, host)
+                .await
+                .map_err(ClientError::Tls),
+        }
+    };
+    kinetio::time::timeout(limit, connect)
+        .await
+        .unwrap_or(Err(ClientError::TimedOut))
 }
 
 /// A request being put together. Nothing is sent until

@@ -52,6 +52,88 @@ pub(crate) fn accepts_gzip(list: &str) -> bool {
     list.split(',').any(|name| name.trim() == "gzip")
 }
 
+/// The next whole message at the front of `pending`, if one has
+/// arrived: how many bytes it takes up, and its bytes, decompressed into
+/// `plain` if need be.
+///
+/// # Errors
+/// If the prefix is malformed, the message is over `max` bytes (before or
+/// after decompression), or it is compressed when it should not be.
+pub(crate) fn next_message<'b>(
+    pending: &'b [u8],
+    max: usize,
+    encoding: Encoding,
+    plain: &'b mut Vec<u8>,
+) -> Result<Option<(usize, &'b [u8])>, Status> {
+    let Some((&[flag, l0, l1, l2, l3], rest)) = pending.split_first_chunk::<PREFIX>() else {
+        return Ok(None);
+    };
+    let compressed = match flag {
+        0 => false,
+        1 if encoding == Encoding::Gzip => true,
+        1 => {
+            return Err(Status::internal(
+                "a compressed message without grpc-encoding",
+            ))
+        }
+        _ => return Err(Status::internal("malformed message prefix")),
+    };
+    let len = u32::from_be_bytes([l0, l1, l2, l3]) as usize;
+    if len > max {
+        return Err(Status::resource_exhausted(format!(
+            "message of {len} bytes is over the limit of {max}"
+        )));
+    }
+    let Some(bytes) = rest.get(..len) else {
+        return Ok(None);
+    };
+    if !compressed {
+        return Ok(Some((PREFIX + len, bytes)));
+    }
+    plain.clear();
+    tachyon_compress::gunzip(bytes, plain, max).map_err(|error| match error {
+        InflateError::TooLarge => Status::resource_exhausted(format!(
+            "message is over the limit of {max} bytes once decompressed"
+        )),
+        _ => Status::internal("corrupt compressed message"),
+    })?;
+    Ok(Some((PREFIX + len, plain.as_slice())))
+}
+
+/// Append `message` to `buf` with its prefix, compressed with gzip when
+/// `gzip` is set and it is long enough to gain from it.
+///
+/// # Errors
+/// If the message is over 4 GiB.
+pub(crate) fn frame_message<T: Message>(
+    message: &T,
+    gzip: bool,
+    buf: &mut Vec<u8>,
+    plain: &mut Vec<u8>,
+) -> Result<(), Status> {
+    let start = buf.len();
+    buf.resize(start + PREFIX, 0);
+    message.encode(buf);
+    if gzip && buf.len() - start - PREFIX >= MIN_COMPRESS {
+        plain.clear();
+        plain.extend_from_slice(buf.get(start + PREFIX..).unwrap_or(&[]));
+        buf.truncate(start + PREFIX);
+        DEFLATER.with_borrow_mut(|deflater| {
+            let deflater = deflater.get_or_insert_with(Deflater::new);
+            tachyon_compress::gzip(deflater, plain, buf);
+        });
+        if let Some(flag) = buf.get_mut(start) {
+            *flag = 1;
+        }
+    }
+    let len = u32::try_from(buf.len() - start - PREFIX)
+        .map_err(|_| Status::resource_exhausted("message too large"))?;
+    if let Some(slot) = buf.get_mut(start + 1..start + PREFIX) {
+        slot.copy_from_slice(&len.to_be_bytes());
+    }
+    Ok(())
+}
+
 /// The response side of a call.
 pub(crate) struct Out {
     response: ResponseWriter,
@@ -94,26 +176,12 @@ impl Out {
             self.response.send_head(StatusCode::OK, self.head());
         }
         self.buf.clear();
-        self.buf.resize(PREFIX, 0);
-        message.encode(&mut self.buf);
-        if self.encoding == Encoding::Gzip && self.buf.len() - PREFIX >= MIN_COMPRESS {
-            self.plain.clear();
-            self.plain
-                .extend_from_slice(self.buf.get(PREFIX..).unwrap_or(&[]));
-            self.buf.truncate(PREFIX);
-            DEFLATER.with_borrow_mut(|deflater| {
-                let deflater = deflater.get_or_insert_with(Deflater::new);
-                tachyon_compress::gzip(deflater, &self.plain, &mut self.buf);
-            });
-            if let Some(flag) = self.buf.first_mut() {
-                *flag = 1;
-            }
-        }
-        let len = u32::try_from(self.buf.len() - PREFIX)
-            .map_err(|_| Status::resource_exhausted("response message too large"))?;
-        if let Some(slot) = self.buf.get_mut(1..PREFIX) {
-            slot.copy_from_slice(&len.to_be_bytes());
-        }
+        frame_message(
+            message,
+            self.encoding == Encoding::Gzip,
+            &mut self.buf,
+            &mut self.plain,
+        )?;
         self.response
             .write(&self.buf)
             .await
@@ -175,43 +243,13 @@ impl<T: Message> Streaming<T> {
     pub async fn message(&mut self) -> Result<Option<T>, Status> {
         loop {
             let pending = self.buf.get(self.pos..).unwrap_or(&[]);
-            if let Some((&[flag, l0, l1, l2, l3], rest)) = pending.split_first_chunk::<PREFIX>() {
-                let compressed = match flag {
-                    0 => false,
-                    1 if self.encoding == Encoding::Gzip => true,
-                    1 => {
-                        return Err(Status::internal(
-                            "a compressed message without grpc-encoding",
-                        ))
-                    }
-                    _ => return Err(Status::internal("malformed message prefix")),
-                };
-                let len = u32::from_be_bytes([l0, l1, l2, l3]) as usize;
-                if len > self.max {
-                    return Err(Status::resource_exhausted(format!(
-                        "message of {len} bytes is over the limit of {}",
-                        self.max
-                    )));
-                }
-                if let Some(mut bytes) = rest.get(..len) {
-                    if compressed {
-                        self.plain.clear();
-                        tachyon_compress::gunzip(bytes, &mut self.plain, self.max).map_err(
-                            |error| match error {
-                                InflateError::TooLarge => Status::resource_exhausted(format!(
-                                    "message is over the limit of {} bytes once decompressed",
-                                    self.max
-                                )),
-                                _ => Status::internal("corrupt compressed message"),
-                            },
-                        )?;
-                        bytes = &self.plain;
-                    }
-                    let message = T::decode(bytes)
-                        .map_err(|e| Status::internal(format!("malformed request message: {e}")));
-                    self.pos += PREFIX + len;
-                    return message.map(Some);
-                }
+            if let Some((used, bytes)) =
+                next_message(pending, self.max, self.encoding, &mut self.plain)?
+            {
+                let message = T::decode(bytes)
+                    .map_err(|e| Status::internal(format!("malformed request message: {e}")));
+                self.pos += used;
+                return message.map(Some);
             }
             if self.ended {
                 return if pending.is_empty() {

@@ -624,6 +624,35 @@ fn service(
             "            _ => ::core::result::Result::Err({G}::Status::unimplemented(\"unknown method\")),\n        }}\n    }}\n}}"
         );
     }
-    let _ = options.client;
+    if options.client {
+        let _ = writeln!(
+            out,
+            "/// Calls [`{trait_name}`] on a server: `{full}`.\n#[derive(Clone, Debug)]\npub struct {trait_name}Client {{\n    channel: {G}::Channel,\n}}\n\
+             impl {trait_name}Client {{\n    /// A client that calls over `channel`.\n    #[must_use]\n    pub fn new(channel: {G}::Channel) -> Self {{\n        Self {{ channel }}\n    }}\n\n    \
+             /// The channel calls go over.\n    #[must_use]\n    pub fn channel(&self) -> &{G}::Channel {{\n        &self.channel\n    }}"
+        );
+        for (m, input, output) in &methods {
+            out.push('\n');
+            doc(out, m.doc.as_ref(), "    ");
+            let name = ident(&snake(&m.name));
+            let route = literal(&format!("/{full}/{}", m.name));
+            let method = match (m.client_streaming, m.server_streaming) {
+                (false, false) => format!(
+                    "pub async fn {name}(&self, request: &{input}) -> ::core::result::Result<{output}, {G}::Status> {{\n        self.channel.unary({route}, request).await\n    }}"
+                ),
+                (false, true) => format!(
+                    "///\n    /// Read the responses with `message`.\n    pub async fn {name}(&self, request: &{input}) -> ::core::result::Result<{G}::ClientCall<{input}, {output}>, {G}::Status> {{\n        self.channel.server_streaming({route}, request).await\n    }}"
+                ),
+                (true, false) => format!(
+                    "///\n    /// Send the requests with `send`, then await `response`.\n    pub async fn {name}(&self) -> ::core::result::Result<{G}::ClientCall<{input}, {output}>, {G}::Status> {{\n        self.channel.call({route}).await\n    }}"
+                ),
+                (true, true) => format!(
+                    "///\n    /// Send with `send` and `close_send`; read with `message`.\n    pub async fn {name}(&self) -> ::core::result::Result<{G}::ClientCall<{input}, {output}>, {G}::Status> {{\n        self.channel.call({route}).await\n    }}"
+                ),
+            };
+            let _ = writeln!(out, "    {method}");
+        }
+        out.push_str("}\n");
+    }
     Ok(())
 }

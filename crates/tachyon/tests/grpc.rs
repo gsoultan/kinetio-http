@@ -1,5 +1,6 @@
-//! gRPC end to end: grpc-go, an independent implementation, calls a
-//! tachyon server over a real socket. Skipped where Go is not installed.
+//! gRPC end to end against grpc-go, an independent implementation: it
+//! calls a tachyon server, and tachyon's client calls it, over real
+//! sockets. The grpc-go parts are skipped where Go is not installed.
 
 #![allow(
     missing_docs,
@@ -18,7 +19,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use common::TestServer;
-use tachyon::grpc::{Call, Code, GrpcService, Health, Routes, Status};
+use tachyon::grpc::{Call, Channel, Code, GrpcService, Health, Routes, Status};
 use tachyon::protobuf::Message;
 use tachyon::routing::get;
 use tachyon::{Config, Request, Router};
@@ -219,5 +220,288 @@ fn grpc_go_interop_over_tls() {
             common::fixture("cert.pem").to_str().unwrap(),
         ],
     );
+    server.stop();
+}
+
+// ----- tachyon's own client -------------------------------------------
+
+/// Which server the client is talking to; their answers differ a little.
+#[derive(Clone, Copy, PartialEq)]
+enum Peer {
+    Tachyon,
+    GrpcGo,
+}
+
+/// Every call shape, the error paths and compression, through `channel`.
+async fn exercise(channel: Channel, peer: Peer) {
+    let say = async |channel: &Channel, text: &str| {
+        channel
+            .unary::<_, StringValue>(
+                "/tachyon.test.Echo/Say",
+                &StringValue {
+                    value: text.to_owned(),
+                },
+            )
+            .await
+            .map(|reply| reply.value)
+    };
+
+    assert_eq!(say(&channel, "world").await.unwrap(), "hello world");
+
+    let failed = say(&channel, "fail").await.unwrap_err();
+    assert_eq!(failed.code(), Code::NotFound);
+    assert_eq!(failed.message(), "no such thing: \u{fc}n\u{ef} 100%");
+
+    let with_token = channel.clone().with_metadata("x-token", "s3cret").unwrap();
+    let token = say(&with_token, "meta").await.unwrap();
+    assert_eq!(
+        token,
+        if peer == Peer::Tachyon {
+            "s3cret"
+        } else {
+            "[s3cret]"
+        }
+    );
+
+    let unknown = channel
+        .unary::<_, StringValue>("/tachyon.test.Echo/Nope", &StringValue::default())
+        .await
+        .unwrap_err();
+    assert_eq!(unknown.code(), Code::Unimplemented);
+
+    // A megabyte each way, through flow control, plain and compressed.
+    let big = "x".repeat(1 << 20);
+    assert_eq!(say(&channel, &big).await.unwrap().len(), big.len() + 6);
+    let gzip = channel.clone().send_gzip(true);
+    assert_eq!(say(&gzip, "world").await.unwrap(), "hello world");
+    assert_eq!(say(&gzip, &big).await.unwrap().len(), big.len() + 6);
+
+    // Over the server's 4 MiB limit.
+    let huge = "y".repeat(5 << 20);
+    assert_eq!(
+        say(&channel, &huge).await.unwrap_err().code(),
+        Code::ResourceExhausted
+    );
+
+    // A deadline, enforced here and passed to the server.
+    let hurried = channel.clone().with_timeout(Duration::from_millis(300));
+    let started = std::time::Instant::now();
+    assert_eq!(
+        say(&hurried, "slow").await.unwrap_err().code(),
+        Code::DeadlineExceeded
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    if peer == Peer::GrpcGo {
+        assert_eq!(say(&hurried, "deadline").await.unwrap(), "true");
+    }
+
+    // Server streaming.
+    let mut count = channel
+        .server_streaming::<_, Int32Value>("/tachyon.test.Echo/Count", &Int32Value { value: 5 })
+        .await
+        .unwrap();
+    for want in 1..=5 {
+        assert_eq!(count.message().await.unwrap().unwrap().value, want);
+    }
+    assert_eq!(count.message().await.unwrap(), None);
+
+    // A stream that ends with an error after a message.
+    let mut count = channel
+        .server_streaming::<_, Int32Value>("/tachyon.test.Echo/Count", &Int32Value { value: -1 })
+        .await
+        .unwrap();
+    assert_eq!(count.message().await.unwrap().unwrap().value, 0);
+    assert_eq!(count.message().await.unwrap_err().code(), Code::OutOfRange);
+
+    // Client streaming.
+    let mut sum = channel
+        .call::<Int64Value, Int64Value>("/tachyon.test.Echo/Sum")
+        .await
+        .unwrap();
+    for value in 1..=100 {
+        sum.send(&Int64Value { value }).await.unwrap();
+    }
+    assert_eq!(sum.response().await.unwrap().value, 5050);
+
+    // Bidirectional, one message at a time each way.
+    let mut chat = channel
+        .call::<StringValue, StringValue>("/tachyon.test.Echo/Chat")
+        .await
+        .unwrap();
+    for word in ["a", "b", "c"] {
+        chat.send(&StringValue {
+            value: word.to_owned(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            chat.message().await.unwrap().unwrap().value,
+            format!("echo {word}")
+        );
+    }
+    chat.close_send();
+    assert_eq!(chat.message().await.unwrap(), None);
+
+    // A call dropped halfway is cancelled without harming the others.
+    let mut abandoned = channel
+        .call::<StringValue, StringValue>("/tachyon.test.Echo/Chat")
+        .await
+        .unwrap();
+    abandoned
+        .send(&StringValue {
+            value: "bye".to_owned(),
+        })
+        .await
+        .unwrap();
+    drop(abandoned);
+
+    // Many calls at once on one connection.
+    let tasks: Vec<_> = (0..200)
+        .map(|i| {
+            let channel = channel.clone();
+            kinetio::spawn(async move {
+                let name = format!("n{i}");
+                let reply = channel
+                    .unary::<_, StringValue>(
+                        "/tachyon.test.Echo/Say",
+                        &StringValue {
+                            value: name.clone(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(reply.value, format!("hello {name}"));
+            })
+        })
+        .collect();
+    for task in tasks {
+        task.await.unwrap();
+    }
+
+    assert_eq!(say(&channel, "again").await.unwrap(), "hello again");
+}
+
+fn run_client(url: String, tls: Option<tachyon::tls::ClientConfig>, peer: Peer) {
+    kinetio::Runtime::new().unwrap().block_on(async move {
+        let channel = match tls {
+            None => Channel::connect(&url).await.unwrap(),
+            Some(tls) => Channel::connect_tls(&url, tls).await.unwrap(),
+        };
+        exercise(channel, peer).await;
+    });
+}
+
+/// Trust the test certificate authority that issued `chain.pem`.
+fn test_roots() -> tachyon::tls::ClientConfig {
+    let pem = std::fs::read_to_string(common::fixture("ca.pem")).unwrap();
+    tachyon::tls::ClientConfig::with_roots_pem(&pem).unwrap()
+}
+
+#[test]
+fn client_calls_tachyon() {
+    let server = TestServer::start(Config::default(), app);
+    run_client(format!("http://{}", server.addr), None, Peer::Tachyon);
+    server.stop();
+}
+
+#[test]
+fn client_calls_tachyon_over_tls() {
+    let chain = std::fs::read_to_string(common::fixture("chain.pem")).unwrap();
+    let key = std::fs::read_to_string(common::fixture("pkcs8.pem")).unwrap();
+    let tls = tachyon::tls::ServerConfig::from_pem(&chain, &key)
+        .unwrap()
+        .alpn(&[b"h2"])
+        .unwrap();
+    let server = TestServer::start_with(Config::default(), Some(std::sync::Arc::new(tls)), app);
+    run_client(
+        format!("https://localhost:{}", server.addr.port()),
+        Some(test_roots()),
+        Peer::Tachyon,
+    );
+    server.stop();
+}
+
+/// A grpc-go server, killed when dropped.
+struct GoServer(std::process::Child);
+
+impl Drop for GoServer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn go_server(args: &[&str]) -> Option<(GoServer, String)> {
+    use std::io::BufRead;
+    let program = go_client()?;
+    let mut child = Command::new(program)
+        .arg("serve")
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let server = GoServer(child);
+    let mut line = String::new();
+    std::io::BufReader::new(stdout)
+        .read_line(&mut line)
+        .unwrap();
+    Some((server, line.trim().to_owned()))
+}
+
+#[test]
+fn client_calls_grpc_go() {
+    let Some((_server, addr)) = go_server(&[]) else {
+        return;
+    };
+    run_client(format!("http://{addr}"), None, Peer::GrpcGo);
+}
+
+#[test]
+fn client_calls_grpc_go_over_tls() {
+    let cert = common::fixture("chain.pem");
+    let key = common::fixture("pkcs8.pem");
+    let Some((_server, addr)) = go_server(&[cert.to_str().unwrap(), key.to_str().unwrap()]) else {
+        return;
+    };
+    let port = addr.rsplit(':').next().unwrap();
+    run_client(
+        format!("https://localhost:{port}"),
+        Some(test_roots()),
+        Peer::GrpcGo,
+    );
+}
+
+/// A server that is gone: the call fails as UNAVAILABLE, and the channel
+/// connects again once there is a server.
+#[test]
+fn client_reconnects() {
+    kinetio::Runtime::new().unwrap().block_on(async {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let channel = Channel::lazy(&format!("http://{addr}"), None);
+        let error = channel
+            .unary::<_, StringValue>("/tachyon.test.Echo/Say", &StringValue::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::Unavailable);
+    });
+    let server = TestServer::start(Config::default(), app);
+    let url = format!("http://{}", server.addr);
+    kinetio::Runtime::new().unwrap().block_on(async move {
+        let channel = Channel::connect(&url).await.unwrap();
+        let call = async |channel: &Channel| {
+            channel
+                .unary::<_, StringValue>(
+                    "/tachyon.test.Echo/Say",
+                    &StringValue {
+                        value: "x".to_owned(),
+                    },
+                )
+                .await
+        };
+        assert_eq!(call(&channel).await.unwrap().value, "hello x");
+    });
     server.stop();
 }

@@ -20,10 +20,12 @@ use tachyon::protobuf::Message;
 use tachyon::{Config, Request, Shutdown};
 use tachyon_build_tests::google::protobuf::{value, Empty, Int32Value, Struct, Timestamp, Value};
 use tachyon_build_tests::kitchen::common::{Color, Tag};
+use tachyon_build_tests::kitchen::KitchenClient;
 use tachyon_build_tests::kitchen::{sink, Kitchen, KitchenServer, Sink};
 use tachyon_build_tests::legacy::{old, Old};
 use tachyon_build_tests::routeguide::{
-    Feature, Point, Rectangle, RouteGuide, RouteGuideServer, RouteNote, RouteSummary,
+    Feature, Point, Rectangle, RouteGuide, RouteGuideClient, RouteGuideServer, RouteNote,
+    RouteSummary,
 };
 
 fn full_sink() -> Sink {
@@ -296,4 +298,82 @@ fn grpc_go_calls_generated_services() {
         "Go client failed:\n{stdout}\n{}",
         String::from_utf8_lossy(&run.stderr)
     );
+}
+
+/// The generated clients call the generated servers, every call shape.
+#[test]
+fn generated_clients_call_generated_servers() {
+    let shutdown = Shutdown::new();
+    let handle = shutdown.clone();
+    let (tx, rx) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        kinetio::Runtime::new().unwrap().block_on(async move {
+            let listener = kinetio::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            tx.send(listener.local_addr().unwrap()).unwrap();
+            let routes = Routes::new()
+                .add_service(RouteGuideServer(Guide))
+                .add_service(KitchenServer(Echo));
+            tachyon::serve_on(listener, routes, Config::default(), Some(handle))
+                .await
+                .unwrap();
+        });
+    });
+    let url = format!("http://{}", rx.recv().unwrap());
+    kinetio::Runtime::new().unwrap().block_on(async move {
+        let channel = tachyon::grpc::Channel::connect(&url).await.unwrap();
+        let guide = RouteGuideClient::new(channel.clone());
+        let point = |latitude, longitude| Point {
+            latitude,
+            longitude,
+        };
+
+        let feature = guide.get_feature(&point(1, 2)).await.unwrap();
+        assert_eq!(feature.name, "1,2");
+        assert_eq!(feature.location, Some(point(1, 2)));
+
+        let mut features = guide
+            .list_features(&Rectangle {
+                lo: Some(point(1, 5)),
+                hi: Some(point(3, 5)),
+            })
+            .await
+            .unwrap();
+        let mut names = Vec::new();
+        while let Some(feature) = features.message().await.unwrap() {
+            names.push(feature.name);
+        }
+        assert_eq!(names, ["1,5", "2,5", "3,5"]);
+
+        let mut route = guide.record_route().await.unwrap();
+        for i in 0..7 {
+            route.send(&point(i, i)).await.unwrap();
+        }
+        assert_eq!(route.response().await.unwrap().point_count, 7);
+
+        let mut chat = guide.route_chat().await.unwrap();
+        for text in ["a", "b"] {
+            chat.send(&RouteNote {
+                location: None,
+                message: text.to_owned(),
+            })
+            .await
+            .unwrap();
+            assert_eq!(
+                chat.message().await.unwrap().unwrap().message,
+                format!("re: {text}")
+            );
+        }
+        chat.close_send();
+        assert_eq!(chat.message().await.unwrap(), None);
+
+        // Every field type survives the trip through both sides.
+        let kitchen = KitchenClient::new(channel);
+        assert_eq!(kitchen.echo(&full_sink()).await.unwrap(), full_sink());
+        assert_eq!(
+            kitchen.ping(&Empty::default()).await.unwrap(),
+            Empty::default()
+        );
+    });
+    shutdown.shutdown();
+    server.join().unwrap();
 }
