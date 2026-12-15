@@ -18,6 +18,7 @@ pub mod hmac;
 pub mod p256;
 pub mod pem;
 pub mod poly1305;
+pub mod random;
 pub mod x25519;
 
 /// Compare two byte strings in time that depends only on their lengths.

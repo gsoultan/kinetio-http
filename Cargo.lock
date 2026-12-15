@@ -83,3 +83,10 @@ version = "0.1.0"
 dependencies = [
  "tachyon-core",
 ]
+
+[[package]]
+name = "tachyon-tls"
+version = "0.1.0"
+dependencies = [
+ "tachyon-crypto",
+]
