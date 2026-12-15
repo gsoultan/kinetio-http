@@ -23,4 +23,4 @@ mod conn;
 mod wire;
 
 pub use config::{ConfigError, ServerConfig};
-pub use conn::{AlertDescription, Error, ServerConnection};
+pub use conn::{AlertDescription, Error, QuicLevel, QuicSecrets, ServerConnection};
