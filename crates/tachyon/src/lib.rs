@@ -25,6 +25,7 @@ extern crate self as tachyon;
 
 pub mod extract;
 mod router;
+pub mod sse;
 
 pub use router::{routing, MethodRouter, RouteError, Router};
 pub use tachyon_core::{

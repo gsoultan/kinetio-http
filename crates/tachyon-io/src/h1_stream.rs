@@ -1,0 +1,302 @@
+//! A streamed exchange over HTTP/1.1: the request body is handed to the
+//! handler as it arrives and the response is written in chunks.
+//!
+//! The handler, the body reader and the response writer are three futures
+//! polled by the connection's one task, so nothing is spawned.
+
+use std::future::{poll_fn, Future};
+use std::pin::pin;
+use std::task::Poll;
+use std::time::Duration;
+
+use tachyon_codec::h1::{
+    encode_chunk, encode_head, encode_last_chunk, encode_stream_head, BodyFraming, ChunkDecoder,
+    CONTINUE,
+};
+use tachyon_core::{HeaderList, Request, StatusCode};
+use tachyon_service::stream::{exchange, Transport};
+use tachyon_service::Service;
+
+use crate::conn::catch;
+use crate::io::Io;
+
+/// Request body bytes handed to the handler and not yet read by it. No
+/// more are taken from the socket beyond this, which is what holds a fast
+/// client back.
+const WINDOW: usize = 64 * 1024;
+
+/// Least free space in the read buffer before a read.
+const MIN_READ: usize = 8 * 1024;
+
+/// What the response side needs to know about the request.
+#[derive(Clone, Copy)]
+pub(crate) struct Mode {
+    /// The client understands chunked bodies (HTTP/1.1).
+    pub(crate) chunked: bool,
+    /// The request was HEAD: the body is never sent.
+    pub(crate) head_only: bool,
+    /// The connection may serve another request afterwards.
+    pub(crate) keep_alive: bool,
+    /// How long one write may take.
+    pub(crate) write_timeout: Duration,
+}
+
+/// The exchange cannot go on: the connection is lost or was misused.
+struct Lost;
+
+/// Wait for the next time the task is woken, which is when the handler
+/// has read or written something.
+async fn woken() {
+    let mut first = true;
+    poll_fn(|_| {
+        if std::mem::take(&mut first) {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
+}
+
+/// Run one streamed exchange. `rest` holds whatever followed the request
+/// head. Returns the bytes that followed the request body if the
+/// connection can serve another request, and `None` if it must close.
+pub(crate) async fn serve<S: Service>(
+    stream: &Io,
+    service: &S,
+    request: Request<'_>,
+    framing: BodyFraming,
+    expect_continue: bool,
+    rest: Vec<u8>,
+    mode: Mode,
+) -> Option<Vec<u8>> {
+    // Written before anything else can be, so that it cannot land in the
+    // middle of the response.
+    if expect_continue && framing != BodyFraming::None && rest.is_empty() {
+        stream.write_all(CONTINUE).await.0.ok()?;
+    }
+
+    let (reader, writer, transport) = exchange();
+    let mut handler = pin!(catch(service.call_stream(request, reader, writer)));
+    let mut inbound = pin!(read_body(stream, &transport, framing, rest));
+    let mut outbound = pin!(write_response(stream, &transport, mode));
+    let mut handler_done = false;
+    let mut received = None;
+    let mut sent = None;
+
+    poll_fn(|cx| {
+        transport.set_waker(Some(cx.waker().clone()));
+        if !handler_done {
+            if let Poll::Ready(result) = handler.as_mut().poll(cx) {
+                handler_done = true;
+                if result.is_err() {
+                    transport.abort();
+                }
+            }
+        }
+        if received.is_none() {
+            if let Poll::Ready(result) = inbound.as_mut().poll(cx) {
+                received = Some(result);
+            }
+        }
+        if sent.is_none() {
+            if let Poll::Ready(result) = outbound.as_mut().poll(cx) {
+                sent = Some(result);
+            }
+        }
+        match (&sent, &mut received) {
+            // Returning drops the handler, which is how it learns that
+            // its client has gone.
+            (Some(Err(Lost)), _) | (_, Some(Err(Lost))) => Poll::Ready(None),
+            (Some(Ok(reusable)), received) if handler_done => {
+                // A body the handler did not read to its end cannot be
+                // told apart from the next request.
+                let rest = match received {
+                    Some(Ok(rest)) if *reusable && mode.keep_alive => Some(std::mem::take(rest)),
+                    _ => None,
+                };
+                Poll::Ready(rest)
+            }
+            _ => Poll::Pending,
+        }
+    })
+    .await
+}
+
+/// Move the request body from the socket to the handler. Returns the
+/// bytes that followed it.
+async fn read_body(
+    stream: &Io,
+    transport: &Transport,
+    framing: BodyFraming,
+    mut buf: Vec<u8>,
+) -> Result<Vec<u8>, Lost> {
+    enum Left {
+        Bytes(usize),
+        Chunks(ChunkDecoder),
+    }
+    let mut left = match framing {
+        BodyFraming::None => Left::Bytes(0),
+        BodyFraming::Length(n) => Left::Bytes(n),
+        BodyFraming::Chunked => Left::Chunks(ChunkDecoder::new()),
+    };
+    // Delivered to the handler and not yet read by it.
+    let mut unread = 0usize;
+    loop {
+        unread = unread.saturating_sub(transport.take_consumed());
+        let budget = WINDOW.saturating_sub(unread);
+        let mut used = 0;
+        if budget > 0 && !buf.is_empty() {
+            let mut delivered = 0;
+            let mut outcome = Ok(0);
+            transport.deliver(|into| {
+                let before = into.len();
+                outcome = match &mut left {
+                    Left::Bytes(left) => {
+                        let n = (*left).min(buf.len()).min(budget);
+                        into.extend_from_slice(buf.get(..n).unwrap_or(&[]));
+                        *left -= n;
+                        Ok(n)
+                    }
+                    Left::Chunks(decoder) => decoder.decode(&buf, into, budget),
+                };
+                delivered = into.len() - before;
+            });
+            let Ok(n) = outcome else {
+                transport.close();
+                return Err(Lost);
+            };
+            used = n;
+            buf.drain(..used);
+            unread += delivered;
+        }
+        let done = match &left {
+            Left::Bytes(left) => *left == 0,
+            Left::Chunks(decoder) => decoder.is_done(),
+        };
+        if done {
+            transport.end();
+            return Ok(buf);
+        }
+        if used > 0 {
+            continue;
+        }
+        if budget == 0 {
+            woken().await;
+            continue;
+        }
+        // Everything in `buf` has been used, or is the start of a line
+        // whose rest is still to come.
+        if buf.capacity() - buf.len() < MIN_READ {
+            buf.reserve(MIN_READ);
+        }
+        let (result, back) = stream.read(buf).await;
+        buf = back;
+        if !matches!(result, Ok(n) if n > 0) {
+            transport.close();
+            return Err(Lost);
+        }
+    }
+}
+
+/// Move the response from the handler to the socket. Returns whether the
+/// response ended in a way that leaves the connection usable.
+async fn write_response(stream: &Io, transport: &Transport, mode: Mode) -> Result<bool, Lost> {
+    let mut out = Vec::with_capacity(1024);
+    let mut head_sent = false;
+    // Whether body bytes go on the wire, and whether as chunks.
+    let (mut body, mut chunked) = (false, false);
+    // Whether the client can tell where the response ends.
+    let mut delimited = true;
+    loop {
+        out.clear();
+        let mut finished = false;
+        if transport.is_aborted() {
+            // The handler panicked. A response that has started cannot be
+            // taken back; cutting it short tells the client it is broken.
+            if !head_sent {
+                encode_head(
+                    &mut out,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &HeaderList::new(),
+                    0,
+                    false,
+                    &crate::date::now(),
+                );
+                let _ = write(stream, &mut out, mode).await;
+            }
+            transport.close();
+            return Err(Lost);
+        }
+        if !head_sent {
+            if let Some(head) = transport.take_head() {
+                head_sent = true;
+                let date = crate::date::now();
+                if head.end {
+                    encode_head(
+                        &mut out,
+                        head.status,
+                        &head.headers,
+                        0,
+                        mode.keep_alive,
+                        &date,
+                    );
+                    finished = true;
+                } else {
+                    body = !mode.head_only && !head.status.is_bodyless();
+                    // A response without a body needs no framing of its
+                    // own to be followed by another.
+                    chunked = mode.chunked || !body;
+                    delimited = chunked;
+                    encode_stream_head(
+                        &mut out,
+                        head.status,
+                        &head.headers,
+                        chunked,
+                        mode.keep_alive,
+                        &date,
+                    );
+                }
+            }
+        }
+        if head_sent && !finished {
+            transport.outbound(|data| {
+                if body && chunked {
+                    encode_chunk(&mut out, data);
+                } else if body {
+                    out.extend_from_slice(data);
+                }
+                data.clear();
+            });
+            if let Some(trailers) = transport.take_finish() {
+                if body && chunked {
+                    encode_last_chunk(&mut out, trailers.as_ref());
+                }
+                finished = true;
+            }
+        }
+        if out.is_empty() && !finished {
+            woken().await;
+            continue;
+        }
+        if !out.is_empty() && !write(stream, &mut out, mode).await {
+            transport.close();
+            return Err(Lost);
+        }
+        if finished {
+            return Ok(delimited);
+        }
+    }
+}
+
+/// Write `out`, giving up on a client that will not take it in time.
+async fn write(stream: &Io, out: &mut Vec<u8>, mode: Mode) -> bool {
+    let buf = std::mem::take(out);
+    match kinetio::time::timeout(mode.write_timeout, stream.write_all(buf)).await {
+        Ok((result, back)) => {
+            *out = back;
+            result.is_ok()
+        }
+        Err(_) => false,
+    }
+}
