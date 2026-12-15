@@ -243,6 +243,7 @@ version = "0.1.0"
 name = "tachyon-grpc"
 version = "0.1.0"
 dependencies = [
+ "tachyon-compress",
  "tachyon-core",
  "tachyon-io",
  "tachyon-protobuf",

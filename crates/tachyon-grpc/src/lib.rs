@@ -7,8 +7,8 @@
 //! with plain HTTP.
 //!
 //! Deadlines (`grpc-timeout`) cancel the handler when they pass; so does
-//! the caller resetting the stream. Message compression is not
-//! implemented and is refused with `UNIMPLEMENTED`.
+//! the caller resetting the stream. Messages compressed with gzip are
+//! read, and responses are compressed when [`Routes::send_gzip`] is on.
 
 #![forbid(unsafe_code)]
 

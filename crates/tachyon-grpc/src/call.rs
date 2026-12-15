@@ -1,7 +1,9 @@
 //! One call: reading request messages and writing response messages.
 
+use std::cell::RefCell;
 use std::marker::PhantomData;
 
+use tachyon_compress::{Deflater, InflateError};
 use tachyon_core::{HeaderList, Headers, Request, StatusCode};
 use tachyon_protobuf::Message;
 use tachyon_service::{BodyReader, ResponseWriter};
@@ -12,11 +14,51 @@ use crate::Status;
 /// big-endian length.
 const PREFIX: usize = 5;
 
+/// The encodings this side can read, sent to the caller in
+/// `grpc-accept-encoding`.
+pub(crate) const ACCEPT_ENCODING: &str = "gzip";
+
+/// Messages shorter than this are sent uncompressed even when the
+/// response is gzip: a gzip member alone costs 18 bytes.
+const MIN_COMPRESS: usize = 64;
+
+thread_local! {
+    /// One compressor per core: it holds a few hundred KiB of tables, and
+    /// a call never holds it across an `await`.
+    static DEFLATER: RefCell<Option<Deflater>> = const { RefCell::new(None) };
+}
+
+/// How the messages of one direction of a call are compressed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Encoding {
+    Identity,
+    Gzip,
+}
+
+impl Encoding {
+    /// The encoding named by a `grpc-encoding` header, if it is one this
+    /// side knows.
+    pub(crate) fn parse(name: &str) -> Option<Encoding> {
+        match name {
+            "identity" => Some(Encoding::Identity),
+            "gzip" => Some(Encoding::Gzip),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a `grpc-accept-encoding` list names gzip.
+pub(crate) fn accepts_gzip(list: &str) -> bool {
+    list.split(',').any(|name| name.trim() == "gzip")
+}
+
 /// The response side of a call.
 pub(crate) struct Out {
     response: ResponseWriter,
     started: bool,
+    encoding: Encoding,
     buf: Vec<u8>,
+    plain: Vec<u8>,
 }
 
 impl Out {
@@ -24,24 +66,49 @@ impl Out {
         Out {
             response,
             started: false,
+            encoding: Encoding::Identity,
             buf: Vec::new(),
+            plain: Vec::new(),
         }
     }
 
-    fn head() -> HeaderList {
+    /// Compress the response messages with `encoding`. Only before the
+    /// first message.
+    pub(crate) fn set_encoding(&mut self, encoding: Encoding) {
+        self.encoding = encoding;
+    }
+
+    fn head(&self) -> HeaderList {
         let mut headers = HeaderList::new();
         let _ = headers.insert("content-type", "application/grpc");
+        if self.encoding == Encoding::Gzip {
+            let _ = headers.insert("grpc-encoding", "gzip");
+        }
+        let _ = headers.insert("grpc-accept-encoding", ACCEPT_ENCODING);
         headers
     }
 
     async fn send<T: Message>(&mut self, message: &T) -> Result<(), Status> {
         if !self.started {
             self.started = true;
-            self.response.send_head(StatusCode::OK, Out::head());
+            self.response.send_head(StatusCode::OK, self.head());
         }
         self.buf.clear();
         self.buf.resize(PREFIX, 0);
         message.encode(&mut self.buf);
+        if self.encoding == Encoding::Gzip && self.buf.len() - PREFIX >= MIN_COMPRESS {
+            self.plain.clear();
+            self.plain
+                .extend_from_slice(self.buf.get(PREFIX..).unwrap_or(&[]));
+            self.buf.truncate(PREFIX);
+            DEFLATER.with_borrow_mut(|deflater| {
+                let deflater = deflater.get_or_insert_with(Deflater::new);
+                tachyon_compress::gzip(deflater, &self.plain, &mut self.buf);
+            });
+            if let Some(flag) = self.buf.first_mut() {
+                *flag = 1;
+            }
+        }
         let len = u32::try_from(self.buf.len() - PREFIX)
             .map_err(|_| Status::resource_exhausted("response message too large"))?;
         if let Some(slot) = self.buf.get_mut(1..PREFIX) {
@@ -61,7 +128,7 @@ impl Out {
             status.write(&mut trailers);
             self.response.finish(Some(trailers));
         } else {
-            let mut headers = Out::head();
+            let mut headers = self.head();
             status.write(&mut headers);
             self.response.respond(StatusCode::OK, headers);
         }
@@ -75,6 +142,8 @@ pub struct Streaming<T> {
     pos: usize,
     max: usize,
     ended: bool,
+    encoding: Encoding,
+    plain: Vec<u8>,
     _message: PhantomData<fn() -> T>,
 }
 
@@ -85,13 +154,15 @@ impl<T> std::fmt::Debug for Streaming<T> {
 }
 
 impl<T: Message> Streaming<T> {
-    fn new(body: BodyReader, max: usize) -> Streaming<T> {
+    fn new(body: BodyReader, max: usize, encoding: Encoding) -> Streaming<T> {
         Streaming {
             body,
             buf: Vec::new(),
             pos: 0,
             max,
             ended: false,
+            encoding,
+            plain: Vec::new(),
             _message: PhantomData,
         }
     }
@@ -99,17 +170,22 @@ impl<T: Message> Streaming<T> {
     /// The next message, or `None` when the caller has sent them all.
     ///
     /// # Errors
-    /// If the message is malformed, compressed, or larger than the limit,
-    /// or the caller went away.
+    /// If the message is malformed or larger than the limit (before or
+    /// after decompression), or the caller went away.
     pub async fn message(&mut self) -> Result<Option<T>, Status> {
         loop {
             let pending = self.buf.get(self.pos..).unwrap_or(&[]);
             if let Some((&[flag, l0, l1, l2, l3], rest)) = pending.split_first_chunk::<PREFIX>() {
-                if flag != 0 {
-                    return Err(Status::unimplemented(
-                        "compressed messages are not supported",
-                    ));
-                }
+                let compressed = match flag {
+                    0 => false,
+                    1 if self.encoding == Encoding::Gzip => true,
+                    1 => {
+                        return Err(Status::internal(
+                            "a compressed message without grpc-encoding",
+                        ))
+                    }
+                    _ => return Err(Status::internal("malformed message prefix")),
+                };
                 let len = u32::from_be_bytes([l0, l1, l2, l3]) as usize;
                 if len > self.max {
                     return Err(Status::resource_exhausted(format!(
@@ -117,7 +193,20 @@ impl<T: Message> Streaming<T> {
                         self.max
                     )));
                 }
-                if let Some(bytes) = rest.get(..len) {
+                if let Some(mut bytes) = rest.get(..len) {
+                    if compressed {
+                        self.plain.clear();
+                        tachyon_compress::gunzip(bytes, &mut self.plain, self.max).map_err(
+                            |error| match error {
+                                InflateError::TooLarge => Status::resource_exhausted(format!(
+                                    "message is over the limit of {} bytes once decompressed",
+                                    self.max
+                                )),
+                                _ => Status::internal("corrupt compressed message"),
+                            },
+                        )?;
+                        bytes = &self.plain;
+                    }
                     let message = T::decode(bytes)
                         .map_err(|e| Status::internal(format!("malformed request message: {e}")));
                     self.pos += PREFIX + len;
@@ -179,6 +268,7 @@ pub struct Call<'a> {
     pub(crate) body: BodyReader,
     pub(crate) out: &'a mut Out,
     pub(crate) max_message: usize,
+    pub(crate) encoding: Encoding,
 }
 
 impl std::fmt::Debug for Call<'_> {
@@ -212,7 +302,7 @@ impl<'a> Call<'a> {
         Res: Message,
         F: AsyncFnOnce(Req) -> Result<Res, Status>,
     {
-        let mut requests = Streaming::new(self.body, self.max_message);
+        let mut requests = Streaming::new(self.body, self.max_message, self.encoding);
         let request = requests.single().await?;
         let reply = handler(request).await?;
         self.out.send(&reply).await
@@ -228,7 +318,7 @@ impl<'a> Call<'a> {
         Res: Message,
         F: AsyncFnOnce(Req, &mut Sink<'_, Res>) -> Result<(), Status>,
     {
-        let mut requests = Streaming::new(self.body, self.max_message);
+        let mut requests = Streaming::new(self.body, self.max_message, self.encoding);
         let request = requests.single().await?;
         let mut sink = Sink {
             out: self.out,
@@ -247,7 +337,7 @@ impl<'a> Call<'a> {
         Res: Message,
         F: AsyncFnOnce(&mut Streaming<Req>) -> Result<Res, Status>,
     {
-        let mut requests = Streaming::new(self.body, self.max_message);
+        let mut requests = Streaming::new(self.body, self.max_message, self.encoding);
         let reply = handler(&mut requests).await?;
         self.out.send(&reply).await
     }
@@ -263,7 +353,7 @@ impl<'a> Call<'a> {
         Res: Message,
         F: AsyncFnOnce(&mut Streaming<Req>, &mut Sink<'_, Res>) -> Result<(), Status>,
     {
-        let mut requests = Streaming::new(self.body, self.max_message);
+        let mut requests = Streaming::new(self.body, self.max_message, self.encoding);
         let mut sink = Sink {
             out: self.out,
             _message: PhantomData,

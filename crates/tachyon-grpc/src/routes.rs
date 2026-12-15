@@ -5,7 +5,7 @@ use std::future::Future;
 use tachyon_core::{HeaderList, Method, Request, Response, StatusCode};
 use tachyon_service::{BodyReader, ResponseWriter, Service};
 
-use crate::call::{Call, Out};
+use crate::call::{accepts_gzip, Call, Encoding, Out};
 use crate::status::parse_timeout;
 use crate::Status;
 
@@ -79,6 +79,7 @@ pub struct Routes<L = Nil, F = NotFound> {
     services: L,
     fallback: F,
     max_message: usize,
+    send_gzip: bool,
 }
 
 impl Routes {
@@ -89,6 +90,7 @@ impl Routes {
             services: Nil,
             fallback: NotFound,
             max_message: MAX_MESSAGE,
+            send_gzip: false,
         }
     }
 }
@@ -110,6 +112,7 @@ impl<L, F> Routes<L, F> {
             },
             fallback: self.fallback,
             max_message: self.max_message,
+            send_gzip: self.send_gzip,
         }
     }
 
@@ -121,7 +124,18 @@ impl<L, F> Routes<L, F> {
             services: self.services,
             fallback,
             max_message: self.max_message,
+            send_gzip: self.send_gzip,
         }
+    }
+
+    /// Compress response messages with gzip when the caller accepts it
+    /// (`grpc-accept-encoding`). Off by default: it costs CPU, and pays
+    /// only for large messages over slow links. Compressed requests are
+    /// always accepted.
+    #[must_use]
+    pub fn send_gzip(mut self, on: bool) -> Routes<L, F> {
+        self.send_gzip = on;
+        self
     }
 
     /// Set the largest request message accepted. Default 4 MiB.
@@ -145,13 +159,14 @@ impl<L: Dispatch, F> Routes<L, F> {
             .strip_prefix('/')
             .and_then(|path| path.split_once('/'))
             .ok_or_else(|| Status::unimplemented("the path is not /Service/Method"))?;
-        if req
-            .header("grpc-encoding")
-            .is_some_and(|encoding| encoding != "identity")
-        {
-            return Err(Status::unimplemented(
-                "compressed requests are not supported",
-            ));
+        let encoding = match req.header("grpc-encoding") {
+            None => Encoding::Identity,
+            Some(name) => Encoding::parse(name).ok_or_else(|| {
+                Status::unimplemented(format!("message encoding {name} is not supported"))
+            })?,
+        };
+        if self.send_gzip && req.header("grpc-accept-encoding").is_some_and(accepts_gzip) {
+            out.set_encoding(Encoding::Gzip);
         }
         let deadline = match req.header("grpc-timeout") {
             Some(value) => Some(
@@ -165,6 +180,7 @@ impl<L: Dispatch, F> Routes<L, F> {
             body,
             out,
             max_message: self.max_message,
+            encoding,
         };
         let work = self.services.dispatch(service, method, call);
         match deadline {

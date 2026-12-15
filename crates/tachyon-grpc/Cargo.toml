@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+tachyon-compress.workspace = true
 tachyon-core.workspace = true
 tachyon-service.workspace = true
 tachyon-io.workspace = true

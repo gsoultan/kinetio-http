@@ -134,6 +134,7 @@ impl GrpcService for Echo {
 fn app() -> impl tachyon::Service {
     let health = Health::new();
     Routes::new()
+        .send_gzip(true)
         .add_service(health.clone())
         .add_service(Echo { health })
         .fallback(Router::new().route("/", get(async |_: Request<'_>| "plain http")))

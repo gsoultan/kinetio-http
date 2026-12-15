@@ -106,8 +106,10 @@ let app = Routes::new().add_service(Greeter).fallback(router);
 Unary, server streaming, client streaming and bidirectional calls are
 supported, as is the standard `grpc.health.v1.Health` service
 (`tachyon::grpc::Health`). A `grpc-timeout` deadline or a reset from the
-caller drops the handler. The test suite runs grpc-go against a tachyon
-server.
+caller drops the handler. Messages compressed with gzip are accepted,
+and `Routes::send_gzip(true)` compresses responses for callers that
+accept gzip; the message size limit applies after decompression. The
+test suite runs grpc-go against a tachyon server.
 
 ### Code generation from `.proto` files
 
@@ -274,7 +276,7 @@ been measured; HTTP/2 and HTTP/3 have not.
 | `tachyon-json` | JSON reader, writer and `Value` | std |
 | `tachyon-macros` | JSON and protobuf derives on `proc_macro` alone | none |
 | `tachyon-protobuf` | Protobuf wire format and field codecs | std |
-| `tachyon-grpc` | gRPC framing, status, call shapes, routing, health, reflection | core, service, io, protobuf |
+| `tachyon-grpc` | gRPC framing, status, call shapes, routing, health, reflection, gzip | core, compress, service, io, protobuf |
 | `tachyon-build` | `.proto` parser and code generator, for `build.rs` | none |
 | `tachyon-tls` | Sans-I/O wrapper around rustls, for servers and clients | rustls |
 | `tachyon` | Router, extractors and the public facade | all of the above |

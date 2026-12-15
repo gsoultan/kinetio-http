@@ -11,12 +11,14 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/encoding"
 	"google.golang.org/grpc/encoding/gzip"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/metadata"
@@ -25,6 +27,21 @@ import (
 )
 
 const svc = "/tachyon.test.Echo/"
+
+// decompressed counts the messages this client has gunzipped, to show
+// that the server really compresses.
+var decompressed atomic.Int64
+
+type countingGzip struct{ encoding.Compressor }
+
+func (c countingGzip) Decompress(r io.Reader) (io.Reader, error) {
+	decompressed.Add(1)
+	return c.Compressor.Decompress(r)
+}
+
+func init() {
+	encoding.RegisterCompressor(countingGzip{encoding.GetCompressor(gzip.Name)})
+}
 
 func fail(format string, args ...any) {
 	fmt.Printf("FAIL: "+format+"\n", args...)
@@ -104,9 +121,27 @@ func main() {
 	_, err = say(ctx, conn, strings.Repeat("y", 5<<20))
 	wantCode(err, codes.ResourceExhausted, "say huge")
 
-	// Compression is refused, not misread.
-	_, err = say(ctx, conn, "world", grpc.UseCompressor(gzip.Name))
-	wantCode(err, codes.Unimplemented, "say gzip")
+	// Compressed requests are read, and large responses come back
+	// compressed (the server sends gzip and this client accepts it).
+	got, err = say(ctx, conn, "world", grpc.UseCompressor(gzip.Name))
+	must(err, "say gzip")
+	if got != "hello world" {
+		fail("say gzip: got %q", got)
+	}
+	before := decompressed.Load()
+	got, err = say(ctx, conn, big, grpc.UseCompressor(gzip.Name))
+	must(err, "say gzip big")
+	if got != "hello "+big {
+		fail("say gzip big: got %d bytes", len(got))
+	}
+	if decompressed.Load() == before {
+		fail("say gzip big: the response was not compressed")
+	}
+
+	// The message limit holds after decompression: five megabytes that
+	// compress to a few kilobytes are still refused.
+	_, err = say(ctx, conn, strings.Repeat("y", 5<<20), grpc.UseCompressor(gzip.Name))
+	wantCode(err, codes.ResourceExhausted, "say gzip huge")
 
 	// A deadline cancels the handler on the server.
 	short, cancelShort := context.WithTimeout(ctx, 300*time.Millisecond)
