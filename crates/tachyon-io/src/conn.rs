@@ -14,9 +14,10 @@ use tachyon_codec::h1::{
     MAX_HEADERS,
 };
 use tachyon_codec::h2::frame::PREFACE;
-use tachyon_core::{Body, HeaderIndex, Headers, Method, Request, Response, StatusCode};
+use tachyon_core::{Body, HeaderIndex, Headers, Method, Request, Response, StatusCode, Version};
 use tachyon_service::Service;
 
+use crate::h1_stream::Mode;
 use crate::io::Io;
 use crate::server::{Config, CoreState};
 
@@ -146,7 +147,14 @@ impl Conn<'_> {
             if !self.buf.is_empty() {
                 let started =
                     *deadline.get_or_insert_with(|| Instant::now() + self.config.request_timeout);
-                if let Some(head) = parse_head(&self.buf, index, &self.limits)? {
+                // The body limit is for requests held in memory; whether
+                // this is one is only known once the service has seen
+                // the head.
+                let limits = Limits {
+                    max_body: usize::MAX,
+                    ..self.limits
+                };
+                if let Some(head) = parse_head(&self.buf, index, &limits)? {
                     return Ok((head, started));
                 }
             }
@@ -170,6 +178,9 @@ impl Conn<'_> {
         deadline: Instant,
     ) -> Result<((usize, usize), usize), Stop> {
         let start = head.head_len;
+        if matches!(head.framing, BodyFraming::Length(n) if n > self.limits.max_body) {
+            return Err(Stop::Reject(StatusCode::PAYLOAD_TOO_LARGE));
+        }
         let complete = match head.framing {
             BodyFraming::None => true,
             BodyFraming::Length(n) => self.buf.len() >= start.saturating_add(n),
@@ -214,6 +225,83 @@ impl Conn<'_> {
             ReadError::TimedOut => Stop::Reject(StatusCode::REQUEST_TIMEOUT),
             ReadError::Closed => Stop::Close,
         })
+    }
+
+    /// End the connection, with a response if `stop` calls for one.
+    async fn stop(&mut self, stop: Stop, state: &CoreState) {
+        if let Stop::Reject(status) = stop {
+            let _busy = Busy::new(state);
+            self.respond(Response::new(status), false, false).await;
+        }
+    }
+
+    /// The request whose head is in `buf`, without its body.
+    fn head_request<'a>(
+        &'a self,
+        head: &Head,
+        index: &'a [HeaderIndex; MAX_HEADERS],
+        peer: SocketAddr,
+    ) -> Option<Request<'a>> {
+        let target = self
+            .buf
+            .get(head.target.0..head.target.1)
+            .and_then(|t| std::str::from_utf8(t).ok())?;
+        let head_bytes = self.buf.get(..head.head_len)?;
+        let headers = Headers::new(head_bytes, index.get(..head.header_count)?);
+        Some(Request::new(head.method, target, head.version, headers, &[]).with_peer(Some(peer)))
+    }
+
+    /// Whether the service wants this request as a stream.
+    fn wants_stream<S: Service>(
+        &self,
+        service: &S,
+        head: &Head,
+        index: &[HeaderIndex; MAX_HEADERS],
+        peer: SocketAddr,
+    ) -> bool {
+        self.head_request(head, index, peer)
+            .is_some_and(|request| service.is_stream(&request))
+    }
+
+    /// Serve the request whose head is in `buf` as a stream. Returns
+    /// whether the connection can serve another request.
+    async fn stream<S: Service>(
+        &mut self,
+        service: &S,
+        head: &Head,
+        index: &[HeaderIndex; MAX_HEADERS],
+        peer: SocketAddr,
+        state: &CoreState,
+    ) -> bool {
+        // The head stays where the request points into it; what follows
+        // it moves to a buffer of its own that the body is read through.
+        let rest = self.buf.split_off(head.head_len.min(self.buf.len()));
+        let mode = Mode {
+            chunked: head.version == Version::Http11,
+            head_only: head.method == Method::Head,
+            keep_alive: head.keep_alive && !state.draining.get(),
+            write_timeout: self.config.request_timeout,
+        };
+        let Some(request) = self.head_request(head, index, peer) else {
+            return false;
+        };
+        let rest = crate::h1_stream::serve(
+            self.stream,
+            service,
+            request,
+            head.framing,
+            head.expect_continue,
+            rest,
+            mode,
+        )
+        .await;
+        match rest {
+            Some(rest) if !state.draining.get() => {
+                self.buf = rest;
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Drop the first `consumed` bytes, keeping any pipelined request.
@@ -273,20 +361,20 @@ pub(crate) async fn serve<S: Service + 'static>(
         if state.draining.get() {
             return;
         }
-        let request = async {
-            let (head, deadline) = conn.read_head(&mut index).await?;
-            let (body, consumed) = conn.read_body(&head, deadline).await?;
-            Ok::<_, Stop>((head, body, consumed))
-        }
-        .await;
-        let (head, body, consumed) = match request {
-            Ok(parts) => parts,
-            Err(Stop::Close) => return,
-            Err(Stop::Reject(status)) => {
-                let _busy = Busy::new(&state);
-                conn.respond(Response::new(status), false, false).await;
+        let (head, deadline) = match conn.read_head(&mut index).await {
+            Ok(head) => head,
+            Err(stop) => return conn.stop(stop, &state).await,
+        };
+        if conn.wants_stream(&*service, &head, &index, peer) {
+            let _busy = Busy::new(&state);
+            if !conn.stream(&*service, &head, &index, peer, &state).await {
                 return;
             }
+            continue;
+        }
+        let (body, consumed) = match conn.read_body(&head, deadline).await {
+            Ok(body) => body,
+            Err(stop) => return conn.stop(stop, &state).await,
         };
 
         let busy = Busy::new(&state);

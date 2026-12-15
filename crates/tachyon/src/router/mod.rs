@@ -3,8 +3,11 @@
 mod slot;
 
 use std::cell::RefCell;
+use std::future::Future;
+use std::pin::Pin;
 
 use tachyon_core::{IntoResponse, Method, Params, Request, Response, StatusCode};
+use tachyon_service::stream::{BodyReader, ResponseWriter};
 use tachyon_service::Service;
 
 use slot::{FutureSlot, SlotFuture};
@@ -36,6 +39,35 @@ where
     Box::new(HandlerFn(handler))
 }
 
+/// A streaming handler behind `dyn`. Its future is boxed: an exchange
+/// that lasts long enough to be streamed can afford one allocation.
+trait ErasedStream {
+    fn call<'a>(
+        &'a self,
+        req: Request<'a>,
+        body: BodyReader,
+        response: ResponseWriter,
+    ) -> Pin<Box<dyn Future<Output = ()> + 'a>>;
+}
+
+struct StreamFn<F>(F);
+
+impl<F> ErasedStream for StreamFn<F>
+where
+    F: for<'r> AsyncFn(Request<'r>, BodyReader, ResponseWriter),
+{
+    fn call<'a>(
+        &'a self,
+        req: Request<'a>,
+        body: BodyReader,
+        response: ResponseWriter,
+    ) -> Pin<Box<dyn Future<Output = ()> + 'a>> {
+        Box::pin((self.0)(req, body, response))
+    }
+}
+
+type BoxStream = Box<dyn ErasedStream>;
+
 /// The handlers for one path, one per method.
 ///
 /// Built with the functions in [`routing`] and chained:
@@ -43,13 +75,47 @@ where
 #[must_use]
 pub struct MethodRouter {
     handlers: [Option<BoxHandler>; Method::COUNT],
+    streams: [Option<BoxStream>; Method::COUNT],
 }
 
 impl MethodRouter {
     fn new() -> MethodRouter {
         MethodRouter {
             handlers: Default::default(),
+            streams: Default::default(),
         }
+    }
+
+    /// Handle `method` as a stream: `handler` reads the request body as
+    /// it arrives and writes the response in pieces, for uploads and
+    /// downloads too large to hold in memory, and for responses that go
+    /// on for as long as the client listens.
+    ///
+    /// ```
+    /// use tachyon::routing::stream;
+    /// use tachyon::stream::{BodyReader, ResponseWriter};
+    /// use tachyon::{Method, Request, Router};
+    ///
+    /// async fn count(_: Request<'_>, mut body: BodyReader, mut response: ResponseWriter) {
+    ///     let (mut total, mut piece) = (0, Vec::new());
+    ///     while let Ok(n @ 1..) = body.read(&mut piece).await {
+    ///         total += n;
+    ///         piece.clear();
+    ///     }
+    ///     let _ = response.write(total.to_string().as_bytes()).await;
+    /// }
+    ///
+    /// let app = Router::new().route("/count", stream(Method::Post, count));
+    /// assert!(app.error().is_none());
+    /// ```
+    pub fn stream<F>(mut self, method: Method, handler: F) -> MethodRouter
+    where
+        F: for<'r> AsyncFn(Request<'r>, BodyReader, ResponseWriter) + 'static,
+    {
+        if let Some(slot) = self.streams.get_mut(method.index()) {
+            *slot = Some(Box::new(StreamFn(handler)));
+        }
+        self
     }
 
     /// Handle `method` with `handler`, replacing any earlier handler for it.
@@ -82,7 +148,16 @@ macro_rules! method_fns {
 
         /// Functions that start a [`MethodRouter`](super::MethodRouter).
         pub mod routing {
-            use super::{IntoResponse, Method, MethodRouter, Request};
+            use super::{BodyReader, IntoResponse, Method, MethodRouter, Request, ResponseWriter};
+
+            /// Handle `method` as a stream; see
+            /// [`MethodRouter::stream`](super::MethodRouter::stream).
+            pub fn stream<F>(method: Method, handler: F) -> MethodRouter
+            where
+                F: for<'r> AsyncFn(Request<'r>, BodyReader, ResponseWriter) + 'static,
+            {
+                MethodRouter::new().stream(method, handler)
+            }
 
             $(
                 $(#[$doc])*
@@ -146,6 +221,7 @@ struct Node {
     param: Option<(Box<str>, Box<Node>)>,
     wildcard: Option<(Box<str>, Box<Node>)>,
     handlers: [Option<BoxHandler>; Method::COUNT],
+    streams: [Option<BoxStream>; Method::COUNT],
 }
 
 enum Segment<'p> {
@@ -226,19 +302,37 @@ impl Node {
                 }
             };
         }
+        // A method is handled one way or the other, never both.
+        let taken = |node: &Node, at: usize| {
+            node.handlers.get(at).is_some_and(Option::is_some)
+                || node.streams.get(at).is_some_and(Option::is_some)
+        };
+        let incoming = methods.handlers.iter().zip(&methods.streams);
+        for (at, (handler, stream)) in incoming.enumerate() {
+            let both = handler.is_some() && stream.is_some();
+            if both || ((handler.is_some() || stream.is_some()) && taken(node, at)) {
+                return Err(conflict());
+            }
+        }
         for (slot, handler) in node.handlers.iter_mut().zip(methods.handlers) {
-            if let Some(handler) = handler {
-                if slot.is_some() {
-                    return Err(conflict());
-                }
-                *slot = Some(handler);
+            if handler.is_some() {
+                *slot = handler;
+            }
+        }
+        for (slot, stream) in node.streams.iter_mut().zip(methods.streams) {
+            if stream.is_some() {
+                *slot = stream;
             }
         }
         Ok(())
     }
 
     fn is_endpoint(&self) -> bool {
-        self.handlers.iter().any(Option::is_some)
+        self.handlers.iter().any(Option::is_some) || self.streams.iter().any(Option::is_some)
+    }
+
+    fn stream_for(&self, method: Method) -> Option<&dyn ErasedStream> {
+        self.streams.get(method.index()).and_then(Option::as_deref)
     }
 
     /// Find the node for `rest`, the path after a leading `/`. Static
@@ -308,6 +402,8 @@ pub struct Router {
     root: Node,
     fallback: Option<BoxHandler>,
     error: Option<RouteError>,
+    /// Whether any route is a stream; while none is, asking costs nothing.
+    has_streams: bool,
     /// Future storage, one slot per request in flight on this router.
     slots: RefCell<Vec<FutureSlot>>,
 }
@@ -319,6 +415,7 @@ impl Router {
             root: Node::default(),
             fallback: None,
             error: None,
+            has_streams: false,
             slots: RefCell::new(Vec::new()),
         }
     }
@@ -331,6 +428,7 @@ impl Router {
     /// route table cannot go unnoticed. Use [`Router::try_route`] to handle
     /// the error at startup instead.
     pub fn route(mut self, pattern: &str, methods: MethodRouter) -> Router {
+        self.has_streams |= methods.streams.iter().any(Option::is_some);
         if let Err(e) = self.root.insert(pattern, methods) {
             self.error.get_or_insert(e);
         }
@@ -342,6 +440,7 @@ impl Router {
     /// # Errors
     /// See [`RouteError`].
     pub fn try_route(mut self, pattern: &str, methods: MethodRouter) -> Result<Router, RouteError> {
+        self.has_streams |= methods.streams.iter().any(Option::is_some);
         self.root.insert(pattern, methods)?;
         Ok(self)
     }
@@ -410,7 +509,8 @@ impl Service for Router {
                 let mut allow = String::new();
                 for method in Method::ALL {
                     let implied_head = method == Method::Head && handler_for(Method::Get).is_some();
-                    if handler_for(method).is_some() || implied_head {
+                    let streamed = node.stream_for(method).is_some();
+                    if handler_for(method).is_some() || implied_head || streamed {
                         if !allow.is_empty() {
                             allow.push_str(", ");
                         }
@@ -419,6 +519,32 @@ impl Service for Router {
                 }
                 Response::new(StatusCode::METHOD_NOT_ALLOWED).header("allow", allow)
             }
+        }
+    }
+
+    fn is_stream(&self, req: &Request<'_>) -> bool {
+        if !self.has_streams || self.error.is_some() {
+            return false;
+        }
+        let mut params = Params::new();
+        req.path()
+            .strip_prefix('/')
+            .and_then(|rest| self.root.find(Some(rest), &mut params))
+            .is_some_and(|node| node.stream_for(req.method()).is_some())
+    }
+
+    async fn call_stream(&self, req: Request<'_>, body: BodyReader, response: ResponseWriter) {
+        let mut params = Params::new();
+        let stream = req
+            .path()
+            .strip_prefix('/')
+            .and_then(|rest| self.root.find(Some(rest), &mut params))
+            .and_then(|node| node.stream_for(req.method()));
+        // Without a handler the writer is dropped unused, which the
+        // client sees as a server error; `is_stream` keeps that from
+        // happening.
+        if let Some(stream) = stream {
+            stream.call(req.with_params(params), body, response).await;
         }
     }
 }

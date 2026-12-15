@@ -10,8 +10,8 @@ mod chunked;
 mod encode;
 mod parse;
 
-pub use chunked::{decode_chunked, Decoded};
-pub use encode::{encode_head, CONTINUE};
+pub use chunked::{decode_chunked, ChunkDecoder, Decoded};
+pub use encode::{encode_chunk, encode_head, encode_last_chunk, encode_stream_head, CONTINUE};
 pub use parse::{parse_head, BodyFraming, Head, Limits, ParseError, MAX_HEADERS};
 
 /// Position of the first CRLF at or after `from`.

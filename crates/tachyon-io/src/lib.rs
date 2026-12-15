@@ -9,6 +9,7 @@
 
 mod conn;
 mod date;
+mod h1_stream;
 mod h2;
 mod h3;
 mod io;

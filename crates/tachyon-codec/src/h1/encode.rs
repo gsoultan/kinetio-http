@@ -9,6 +9,15 @@ pub const CONTINUE: &[u8] = b"HTTP/1.1 100 Continue\r\n\r\n";
 /// the framing cannot be contradicted.
 const RESERVED: [&str; 4] = ["content-length", "connection", "date", "transfer-encoding"];
 
+/// How the body that follows a head is delimited.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Framing {
+    Length(usize),
+    Chunked,
+    /// By the end of the connection.
+    Close,
+}
+
 /// Append a response head to `out`.
 ///
 /// `content_length` is the size of the body the resource has, even when the
@@ -19,6 +28,81 @@ pub fn encode_head(
     status: StatusCode,
     headers: &HeaderList,
     content_length: usize,
+    keep_alive: bool,
+    date: &[u8; DATE_LEN],
+) {
+    head(
+        out,
+        status,
+        headers,
+        Framing::Length(content_length),
+        keep_alive,
+        date,
+    );
+}
+
+/// Append the head of a response whose body is written in pieces: as
+/// chunks if `chunked`, or else until the connection closes, which is all
+/// an HTTP/1.0 client understands.
+pub fn encode_stream_head(
+    out: &mut Vec<u8>,
+    status: StatusCode,
+    headers: &HeaderList,
+    chunked: bool,
+    keep_alive: bool,
+    date: &[u8; DATE_LEN],
+) {
+    let framing = if chunked {
+        Framing::Chunked
+    } else {
+        Framing::Close
+    };
+    head(out, status, headers, framing, keep_alive && chunked, date);
+}
+
+/// Append one chunk of a chunked body. An empty `data` adds nothing,
+/// since an empty chunk would end the body.
+pub fn encode_chunk(out: &mut Vec<u8>, data: &[u8]) {
+    if data.is_empty() {
+        return;
+    }
+    let mut digits = [0u8; 16];
+    let mut used = 0;
+    let mut n = data.len();
+    for slot in digits.iter_mut().rev() {
+        *slot = b"0123456789abcdef".get(n & 0xf).copied().unwrap_or(b'0');
+        used += 1;
+        n >>= 4;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(digits.get(16 - used..).unwrap_or(b"0"));
+    out.extend_from_slice(b"\r\n");
+    out.extend_from_slice(data);
+    out.extend_from_slice(b"\r\n");
+}
+
+/// Append the end of a chunked body, with `trailers` if given.
+pub fn encode_last_chunk(out: &mut Vec<u8>, trailers: Option<&HeaderList>) {
+    out.extend_from_slice(b"0\r\n");
+    for (name, value) in trailers.iter().flat_map(|t| t.iter()) {
+        if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(name)) {
+            continue;
+        }
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+}
+
+fn head(
+    out: &mut Vec<u8>,
+    status: StatusCode,
+    headers: &HeaderList,
+    framing: Framing,
     keep_alive: bool,
     date: &[u8; DATE_LEN],
 ) {
@@ -35,9 +119,15 @@ pub fn encode_head(
     out.extend_from_slice(date);
     out.extend_from_slice(b"\r\n");
     if !status.is_bodyless() {
-        out.extend_from_slice(b"content-length: ");
-        write_usize(out, content_length);
-        out.extend_from_slice(b"\r\n");
+        match framing {
+            Framing::Length(length) => {
+                out.extend_from_slice(b"content-length: ");
+                write_usize(out, length);
+                out.extend_from_slice(b"\r\n");
+            }
+            Framing::Chunked => out.extend_from_slice(b"transfer-encoding: chunked\r\n"),
+            Framing::Close => {}
+        }
     }
     if !keep_alive {
         out.extend_from_slice(b"connection: close\r\n");
@@ -119,5 +209,35 @@ mod tests {
         assert!(!s.contains("content-length"));
         let s = encode(Response::new(StatusCode::OK), 0, true);
         assert!(s.contains("content-length: 0\r\n"));
+    }
+
+    #[test]
+    fn streamed_framing() {
+        let date = format_http_date(0);
+        let mut out = Vec::new();
+        let headers = HeaderList::new();
+        encode_stream_head(&mut out, StatusCode::OK, &headers, true, true, &date);
+        let head = String::from_utf8(out.clone()).unwrap();
+        assert!(head.contains("transfer-encoding: chunked\r\n"), "{head}");
+        assert!(!head.contains("content-length") && !head.contains("connection"));
+
+        out.clear();
+        encode_stream_head(&mut out, StatusCode::OK, &headers, false, true, &date);
+        let head = String::from_utf8(out.clone()).unwrap();
+        assert!(head.contains("connection: close\r\n"), "{head}");
+        assert!(!head.contains("transfer-encoding") && !head.contains("content-length"));
+
+        out.clear();
+        encode_chunk(&mut out, b"");
+        encode_chunk(&mut out, b"hello");
+        encode_chunk(&mut out, &[b'x'; 0x1a2]);
+        let mut trailers = HeaderList::new();
+        trailers.insert("x-sum", "7").unwrap();
+        trailers.insert("Content-Length", "9").unwrap();
+        encode_last_chunk(&mut out, Some(&trailers));
+        let mut expected = b"5\r\nhello\r\n1a2\r\n".to_vec();
+        expected.extend_from_slice(&[b'x'; 0x1a2]);
+        expected.extend_from_slice(b"\r\n0\r\nx-sum: 7\r\n\r\n");
+        assert_eq!(out, expected);
     }
 }

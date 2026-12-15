@@ -48,10 +48,12 @@ Run the example with `cargo run --release --example hello`.
   coding, CONTINUATION, trailers, `GOAWAY` on shutdown, per-request and idle
   timeouts. A client reset cancels its handler. Tested against curl
   (nghttp2) and the RFC 7541 vectors.
-* Streamed exchanges over HTTP/2: a service can read a request body as it
-  arrives and write the response in pieces with trailers
-  (`Service::call_stream`), with backpressure in both directions and no
-  body size limit.
+* Streamed exchanges over HTTP/1.1, HTTP/2 and HTTP/3: a handler can read
+  a request body as it arrives and write the response in pieces with
+  trailers, with backpressure in both directions and no body size limit.
+  Register one with `routing::stream(Method::Post, handler)`. Over
+  HTTP/1.1 the response is chunked.
+* Server-sent events on top of that: `tachyon::sse`.
 * HTTP/2 abuse limits: concurrent streams, header list and header block
   size, rapid reset (CVE-2023-44487), CONTINUATION and control-frame
   floods, stalled flow-control windows.
@@ -158,7 +160,7 @@ What HTTP/3 does not do yet:
 
 ## Not built yet
 
-Streaming over HTTP/1.1, an HTTP client, WebSocket and compression. A
+An HTTP client, WebSocket and compression. A
 request over HTTP/2 or HTTP/3 costs one task allocation, so the
 zero-allocation claim covers HTTP/1.1 over cleartext only.
 
