@@ -81,6 +81,13 @@ name = "tachyon-protobuf"
 version = "0.1.0"
 
 [[package]]
+name = "tachyon-quic"
+version = "0.1.0"
+dependencies = [
+ "tachyon-crypto",
+]
+
+[[package]]
 name = "tachyon-service"
 version = "0.1.0"
 dependencies = [
