@@ -4,7 +4,8 @@ A thread-per-core HTTP framework for Rust, built from scratch on the
 [kinetio](https://github.com/gsoultan/kinetio) io_uring runtime. The HTTP/1.1,
 HTTP/2, HTTP/3, QUIC, gRPC, JSON and protobuf code is all written here: no
 tokio, hyper, quinn, tower or serde. The two dependencies are kinetio for I/O and
-[rustls](https://github.com/rustls/rustls) for TLS and cryptography.
+[rustls](https://github.com/rustls/rustls), with its aws-lc-rs library,
+for TLS and cryptography.
 
 ```rust
 use tachyon::{routing::get, Request, Router, Server};
@@ -54,6 +55,10 @@ Run the example with `cargo run --release --example hello`.
   Register one with `routing::stream(Method::Post, handler)`. Over
   HTTP/1.1 the response is chunked.
 * Server-sent events on top of that: `tachyon::sse`.
+* WebSocket (RFC 6455) over HTTP/1.1: `tachyon::ws`, with fragmented
+  messages, automatic pongs, the closing handshake, subprotocols and a
+  message size limit. Tested against gorilla/websocket. No compression
+  extension, and not over HTTP/2 or HTTP/3.
 * HTTP/2 abuse limits: concurrent streams, header list and header block
   size, rapid reset (CVE-2023-44487), CONTINUATION and control-frame
   floods, stalled flow-control windows.
@@ -160,7 +165,7 @@ What HTTP/3 does not do yet:
 
 ## Not built yet
 
-An HTTP client, WebSocket and compression. A
+An HTTP client and compression. A
 request over HTTP/2 or HTTP/3 costs one task allocation, so the
 zero-allocation claim covers HTTP/1.1 over cleartext only.
 
@@ -178,7 +183,7 @@ been measured; HTTP/2 and HTTP/3 have not.
 | Crate | Contains | Depends on |
 |---|---|---|
 | `tachyon-core` | `Request`, `Response`, headers, status, method | std |
-| `tachyon-codec` | Sans-I/O HTTP/1.1 parser and encoder; HTTP/2 frames, HPACK and connection state machine | core |
+| `tachyon-codec` | Sans-I/O HTTP/1.1 parser and encoder; HTTP/2 frames, HPACK and connection state machine; WebSocket frames | core |
 | `tachyon-service` | `Service` and `Layer` traits without `Send` bounds | core |
 | `tachyon-quic` | Sans-I/O QUIC transport: packets, streams, loss recovery | rustls |
 | `tachyon-h3` | Sans-I/O HTTP/3 connection and QPACK | core, codec, quic |

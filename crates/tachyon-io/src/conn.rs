@@ -280,10 +280,15 @@ impl Conn<'_> {
             chunked: head.version == Version::Http11,
             head_only: head.method == Method::Head,
             keep_alive: head.keep_alive && !state.draining.get(),
+            upgrade: false,
             write_timeout: self.config.request_timeout,
         };
         let Some(request) = self.head_request(head, index, peer) else {
             return false;
+        };
+        let mode = Mode {
+            upgrade: mode.chunked && request.header("upgrade").is_some(),
+            ..mode
         };
         let rest = crate::h1_stream::serve(
             self.stream,
