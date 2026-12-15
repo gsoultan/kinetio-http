@@ -9,6 +9,7 @@
 
 mod conn;
 mod date;
+mod h2;
 mod layer;
 mod server;
 

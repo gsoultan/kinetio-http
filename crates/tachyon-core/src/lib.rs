@@ -27,6 +27,8 @@ pub enum Version {
     Http10,
     /// HTTP/1.1
     Http11,
+    /// HTTP/2
+    Http2,
 }
 
 /// Whether `b` may appear in a header name or method (RFC 9110 `tchar`).

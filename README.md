@@ -38,13 +38,24 @@ Run the example with `cargo run --release --example hello`.
   `req.param_as()`, `req.query_as()`) and a `Json<T>` response.
 * Middleware as generic layers: `Timeout`, `ConcurrencyLimit`,
   `SetResponseHeader`, `Trace`, `MapResponse`.
-* Zero heap allocations per request after warmup, checked by
+* Zero heap allocations per HTTP/1.1 request after warmup, checked by
   `crates/tachyon/tests/zero_alloc.rs`.
+* HTTP/2 server (RFC 9113) on the same port as HTTP/1.1, picked by the
+  client preface ("prior knowledge"): multiplexed streams with one task per
+  request, flow control in both directions, HPACK (RFC 7541) with Huffman
+  coding, CONTINUATION, trailers, `GOAWAY` on shutdown, per-request and idle
+  timeouts. A client reset cancels its handler. Tested against curl
+  (nghttp2) and the RFC 7541 vectors.
+* HTTP/2 abuse limits: concurrent streams, header list and header block
+  size, rapid reset (CVE-2023-44487), CONTINUATION and control-frame
+  floods, stalled flow-control windows.
 
 ## Not built yet
 
-Streaming bodies, an HTTP client, HTTP/2, gRPC, TLS and HTTP/3. Until TLS
-lands, put a TLS-terminating proxy in front. No benchmarks against other
+Streaming bodies, an HTTP client, gRPC, TLS and HTTP/3. Until TLS lands,
+HTTP/2 is cleartext only, which browsers do not speak: put a TLS-terminating
+proxy in front. An HTTP/2 request costs one task allocation, so the
+zero-allocation claim covers HTTP/1.1 only. No benchmarks against other
 frameworks have been run yet.
 
 ## Crates
@@ -52,7 +63,7 @@ frameworks have been run yet.
 | Crate | Contains | Depends on |
 |---|---|---|
 | `tachyon-core` | `Request`, `Response`, headers, status, method | std |
-| `tachyon-codec` | Sans-I/O HTTP/1.1 parser, chunked decoder, encoder | core |
+| `tachyon-codec` | Sans-I/O HTTP/1.1 parser and encoder; HTTP/2 frames, HPACK and connection state machine | core |
 | `tachyon-service` | `Service` and `Layer` traits without `Send` bounds | core |
 | `tachyon-io` | kinetio connection driver and server; the only crate that does I/O | core, codec, service, kinetio |
 | `tachyon-json` | JSON reader, writer and `Value` | std |

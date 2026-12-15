@@ -8,3 +8,4 @@
 
 pub mod date;
 pub mod h1;
+pub mod h2;
