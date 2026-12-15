@@ -73,6 +73,10 @@ func main() {
 		serve(os.Args[2:])
 		return
 	}
+	if len(os.Args) > 2 && os.Args[1] == "web" {
+		web(os.Args[2])
+		return
+	}
 	// With a second argument, speak TLS and trust that certificate.
 	creds := insecure.NewCredentials()
 	target := os.Args[1]

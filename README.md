@@ -186,7 +186,15 @@ let app = Routes::new()
 ```
 
 The descriptors match protoc's, field for field, apart from file and
-field options. gRPC-Web is not built yet.
+field options.
+
+### gRPC-Web
+
+The same `Routes` answer gRPC-Web, binary and base64 text, over
+HTTP/1.1 and HTTP/2, so browsers can call the services with no
+proxy in front. `Routes::grpc_web_cors(origin)` answers the browsers'
+CORS preflight for pages on another origin. The tests call it with
+connect-go's gRPC-Web client.
 
 ## TLS
 
