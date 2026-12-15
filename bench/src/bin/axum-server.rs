@@ -1,0 +1,41 @@
+//! The axum side of the comparison: the same three routes on tokio's
+//! multi-threaded runtime. Usage: axum-server PORT WORKERS
+
+use axum::extract::Path;
+use axum::routing::get;
+use axum::{Json, Router};
+
+#[derive(serde::Serialize)]
+struct Message {
+    message: &'static str,
+    id: u64,
+}
+
+fn main() -> std::io::Result<()> {
+    let mut args = std::env::args().skip(1);
+    let port: u16 = args.next().and_then(|a| a.parse().ok()).unwrap_or(8081);
+    let workers: usize = args.next().and_then(|a| a.parse().ok()).unwrap_or(2);
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .enable_all()
+        .build()?
+        .block_on(async move {
+            let app = Router::new()
+                .route("/", get(|| async { "Hello, World!" }))
+                .route(
+                    "/json",
+                    get(|| async {
+                        Json(Message {
+                            message: "Hello, World!",
+                            id: 42,
+                        })
+                    }),
+                )
+                .route(
+                    "/hello/{name}",
+                    get(|Path(name): Path<String>| async move { format!("Hello, {name}!") }),
+                );
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+            axum::serve(listener, app).await
+        })
+}

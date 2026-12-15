@@ -1,0 +1,22 @@
+# Benchmarks against other frameworks. Kept out of the workspace so that
+# tachyon itself keeps kinetio as its only dependency: nothing here is
+# built by `cargo build` or `cargo test` at the repository root.
+[package]
+name = "tachyon-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+tachyon = { path = "../crates/tachyon" }
+kinetio = { git = "https://github.com/gsoultan/kinetio" }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros"] }
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+
+[workspace]
