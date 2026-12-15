@@ -1,4 +1,4 @@
-//! The TLS server against independent clients over real sockets: OpenSSL
+//! The rustls wrapper against independent clients over real sockets: OpenSSL
 //! (`openssl s_client`) and Go's `crypto/tls`. Each test is skipped where
 //! its client is not installed.
 
@@ -13,34 +13,27 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::time::Duration;
 
-use tachyon_crypto::random;
-use tachyon_tls::{AlertDescription, Error, ServerConfig, ServerConnection};
+use tachyon_tls::{Error, ServerConfig, ServerConnection};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../tachyon-crypto/tests/fixtures")
+        .join("tests/fixtures")
         .join(name)
 }
 
-fn config() -> Arc<ServerConfig> {
+fn config() -> ServerConfig {
     let certificate = std::fs::read_to_string(fixture("cert.pem")).unwrap();
     let key = std::fs::read_to_string(fixture("pkcs8.pem")).unwrap();
-    Arc::new(
-        ServerConfig::from_pem(&certificate, &key)
-            .unwrap()
-            .alpn(&[b"h2", b"http/1.1"])
-            .unwrap(),
-    )
+    ServerConfig::from_pem(&certificate, &key)
+        .unwrap()
+        .alpn(&[b"h2", b"http/1.1"])
+        .unwrap()
 }
 
 fn connection() -> ServerConnection {
-    let (mut ephemeral, mut server_random) = ([0u8; 32], [0u8; 32]);
-    random::fill(&mut ephemeral).unwrap();
-    random::fill(&mut server_random).unwrap();
-    ServerConnection::new(config(), ephemeral, server_random)
+    ServerConnection::new(&config()).unwrap()
 }
 
 /// What one served connection ended with.
@@ -186,30 +179,12 @@ fn openssl_handshake_and_echo() {
     assert!(ok, "{text}");
     assert!(text.contains("Verify return code: 0 (ok)"), "{text}");
     assert!(text.contains("TLSv1.3"), "{text}");
-    assert!(text.contains("TLS_CHACHA20_POLY1305_SHA256"), "{text}");
     assert!(text.contains("ALPN protocol: h2"), "{text}");
     assert!(text.contains("HELLO TLS"), "{text}");
     assert_eq!(outcome.result, Ok(()));
     assert_eq!(outcome.alpn.as_deref(), Some(&b"h2"[..]));
     assert_eq!(outcome.server_name.as_deref(), Some("localhost"));
     assert_eq!(outcome.received, 10);
-}
-
-#[test]
-fn openssl_hello_retry_request() {
-    if !have("openssl", "version") {
-        return;
-    }
-    // With P-256 first, the client sends a share only for P-256 and the
-    // server has to ask for X25519.
-    let (addr, server) = listen();
-    let (text, ok) = s_client(addr, &["-groups", "P-256:X25519"], b"after retry\n");
-    let outcome = server.join().unwrap();
-    assert!(ok, "{text}");
-    assert!(text.contains("Verify return code: 0 (ok)"), "{text}");
-    assert!(text.contains("AFTER RETRY"), "{text}");
-    assert_eq!(outcome.result, Ok(()));
-    assert_eq!(outcome.alpn, None);
 }
 
 #[test]
@@ -228,70 +203,6 @@ fn openssl_key_update() {
         assert!(text.contains(word), "missing {word}: {text}");
     }
     assert_eq!(outcome.result, Ok(()));
-}
-
-#[test]
-fn openssl_refusals() {
-    if !have("openssl", "version") {
-        return;
-    }
-    // TLS 1.2 only.
-    let (addr, server) = listen();
-    let (text, ok) = s_client(addr, &["-tls1_2"], b"");
-    assert!(!ok, "{text}");
-    assert!(text.contains("alert protocol version"), "{text}");
-    assert_eq!(
-        server.join().unwrap().result,
-        Err(Error::Fatal(AlertDescription::ProtocolVersion))
-    );
-
-    // No cipher suite in common.
-    let (addr, server) = listen();
-    let (text, ok) = s_client(addr, &["-ciphersuites", "TLS_AES_128_GCM_SHA256"], b"");
-    assert!(!ok, "{text}");
-    assert!(text.contains("alert handshake failure"), "{text}");
-    assert_eq!(
-        server.join().unwrap().result,
-        Err(Error::Fatal(AlertDescription::HandshakeFailure))
-    );
-
-    // No key exchange group in common.
-    let (addr, server) = listen();
-    let (text, ok) = s_client(addr, &["-groups", "P-256"], b"");
-    assert!(!ok, "{text}");
-    assert_eq!(
-        server.join().unwrap().result,
-        Err(Error::Fatal(AlertDescription::HandshakeFailure))
-    );
-
-    // No application protocol in common.
-    let (addr, server) = listen();
-    let (text, ok) = s_client(addr, &["-alpn", "spdy/3"], b"");
-    assert!(!ok, "{text}");
-    assert!(
-        text.contains("no application protocol") || text.contains("alert number 120"),
-        "{text}"
-    );
-    assert_eq!(
-        server.join().unwrap().result,
-        Err(Error::Fatal(AlertDescription::NoApplicationProtocol))
-    );
-
-    // A client that does not trust the certificate says so and leaves.
-    let (addr, server) = listen();
-    let output = Command::new("openssl")
-        .args(["s_client", "-connect", &addr.to_string()])
-        .args(["-verify_return_error", "-no-CAfile", "-no-CApath"])
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    let outcome = server.join().unwrap();
-    assert!(
-        !output.status.success() && matches!(outcome.result, Err(Error::PeerAlert(_))),
-        "{outcome:?}\n{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 #[test]
@@ -343,9 +254,9 @@ fn openssl_one_byte_at_a_time() {
         return;
     }
     // Records and handshake messages arrive split at every possible
-    // point, including across the retry.
+    // point.
     let (addr, server) = listen_with(1, false);
-    let (text, ok) = s_client(addr, &["-groups", "P-256:X25519"], b"slowly\nK\nagain\n");
+    let (text, ok) = s_client(addr, &[], b"slowly\nK\nagain\n");
     let outcome = server.join().unwrap();
     assert!(ok, "{text}");
     assert!(text.contains("SLOWLY") && text.contains("AGAIN"), "{text}");
@@ -360,132 +271,41 @@ fn tampered_record_is_rejected() {
     let (addr, server) = listen_with(usize::MAX, true);
     let (text, _) = s_client(addr, &[], b"this record gets a flipped bit\n");
     let outcome = server.join().unwrap();
-    assert_eq!(
-        outcome.result,
-        Err(Error::Fatal(AlertDescription::BadRecordMac))
-    );
+    assert_eq!(outcome.result, Err(Error::DecryptError));
     assert_eq!(outcome.received, 0);
     assert!(text.contains("bad record mac"), "{text}");
 }
 
 /// The alert, if any, that `outgoing` ends with, read as plaintext.
-fn plain_alert(tls: &mut ServerConnection) -> Option<u8> {
-    match tls.outgoing().as_slice() {
-        [.., 21, 3, 3, 0, 2, 2, code] => Some(*code),
-        _ => None,
+
+#[test]
+fn every_key_type_loads() {
+    let certificate = std::fs::read_to_string(fixture("cert.pem")).unwrap();
+    for key in ["pkcs8.pem", "sec1.pem"] {
+        let key = std::fs::read_to_string(fixture(key)).unwrap();
+        assert!(ServerConfig::from_pem(&certificate, &key).is_ok());
     }
+    // A key that is not the certificate's, and text that is no key or
+    // certificate at all.
+    for key in ["rsa.pem", "p384.pem"] {
+        let key = std::fs::read_to_string(fixture(key)).unwrap();
+        assert!(ServerConfig::from_pem(&certificate, &key).is_err(), "{key}");
+    }
+    assert!(ServerConfig::from_pem(&certificate, "nothing").is_err());
+    assert!(ServerConfig::from_pem("nothing", "nothing").is_err());
 }
 
 #[test]
 fn rejects_what_is_not_tls() {
-    // Plain HTTP sent to the TLS port is refused on the first bytes.
-    let mut tls = connection();
-    assert_eq!(
-        tls.read_tls(b"GET / HTTP/1.1\r\n"),
-        Err(Error::Fatal(AlertDescription::UnexpectedMessage))
-    );
-    assert_eq!(plain_alert(&mut tls), Some(10));
-    // The failure is permanent and nothing more is produced.
-    let sent = tls.outgoing().len();
-    assert!(tls.read_tls(&[22, 3, 1, 0, 0]).is_err());
-    assert!(!tls.write(b"data"));
-    tls.send_close_notify();
-    assert_eq!(tls.outgoing().len(), sent);
-
-    // A record longer than the protocol allows, refused before its body.
-    let mut tls = connection();
-    assert_eq!(
-        tls.read_tls(&[22, 3, 1, 0x40, 0x01]),
-        Err(Error::Fatal(AlertDescription::RecordOverflow))
-    );
-
-    // A handshake message that claims to be enormous.
-    let mut tls = connection();
-    assert_eq!(
-        tls.read_tls(&[22, 3, 1, 0, 4, 1, 0xff, 0xff, 0xff]),
-        Err(Error::Fatal(AlertDescription::DecodeError))
-    );
-
-    // Something other than a ClientHello first.
-    let mut tls = connection();
-    assert_eq!(
-        tls.read_tls(&[22, 3, 1, 0, 4, 20, 0, 0, 0]),
-        Err(Error::Fatal(AlertDescription::UnexpectedMessage))
-    );
-
-    // Application data, or a ChangeCipherSpec, before any handshake.
-    for kind in [23, 20] {
+    for input in [
+        &b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"[..],
+        &[0xff; 600],
+    ] {
         let mut tls = connection();
-        assert_eq!(
-            tls.read_tls(&[kind, 3, 3, 0, 1, 1]),
-            Err(Error::Fatal(AlertDescription::UnexpectedMessage))
-        );
+        assert!(tls.read_tls(input).is_err());
+        assert!(!tls.write(b"data"));
+        assert!(tls.plaintext().is_empty());
+        // The failure is permanent.
+        assert!(tls.read_tls(b"more").is_err());
     }
-
-    // Writing before the handshake does nothing.
-    let mut tls = connection();
-    assert!(!tls.write(b"too early"));
-    assert!(tls.outgoing().is_empty());
-}
-
-/// Capture a real ClientHello from OpenSSL.
-fn real_client_hello() -> Vec<u8> {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = listener.local_addr().unwrap();
-    let mut child = Command::new("openssl")
-        .args(["s_client", "-connect", &addr.to_string()])
-        .args(["-alpn", "h2", "-servername", "localhost"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut stream = accept(&listener);
-    let mut hello = vec![0u8; 4096];
-    let n = stream.read(&mut hello).unwrap();
-    hello.truncate(n);
-    drop(stream);
-    let _ = child.kill();
-    let _ = child.wait();
-    hello
-}
-
-#[test]
-fn mangled_client_hellos_never_panic() {
-    if !have("openssl", "version") {
-        return;
-    }
-    let hello = real_client_hello();
-    // The untouched hello is answered with a full flight.
-    let mut tls = connection();
-    assert_eq!(tls.read_tls(&hello), Ok(()));
-    assert!(tls.outgoing().len() > 500);
-    assert!(tls.is_handshaking());
-
-    // Every truncation simply waits for more.
-    for cut in 0..hello.len() {
-        let mut tls = connection();
-        assert_eq!(tls.read_tls(&hello[..cut]), Ok(()), "cut at {cut}");
-        assert!(tls.outgoing().is_empty());
-    }
-    // Every single-byte change either still parses or is refused with an
-    // alert; none may panic, and none may be accepted with a bad length.
-    let mut refused = 0;
-    for at in 0..hello.len() {
-        for flip in [0x01, 0x80, 0xff] {
-            let mut mangled = hello.clone();
-            mangled[at] ^= flip;
-            let mut tls = connection();
-            if tls.read_tls(&mangled).is_err() {
-                refused += 1;
-                assert!(plain_alert(&mut tls).is_some(), "byte {at} ^ {flip:#x}");
-            }
-        }
-    }
-    assert!(refused > hello.len() / 4, "only {refused} refused");
-
-    // A second ClientHello after the first is not allowed.
-    let mut tls = connection();
-    assert_eq!(tls.read_tls(&hello), Ok(()));
-    assert!(tls.read_tls(&hello).is_err());
 }

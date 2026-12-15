@@ -1,8 +1,10 @@
 # tachyon
 
 A thread-per-core HTTP framework for Rust, built from scratch on the
-[kinetio](https://github.com/gsoultan/kinetio) io_uring runtime. kinetio is
-the only dependency: no tokio, hyper, tower, serde or any other crate.
+[kinetio](https://github.com/gsoultan/kinetio) io_uring runtime. The HTTP,
+gRPC, JSON and protobuf code is all written here: no tokio, hyper, tower or
+serde. The two dependencies are kinetio for I/O and
+[rustls](https://github.com/rustls/rustls) for TLS and cryptography.
 
 ```rust
 use tachyon::{routing::get, Request, Router, Server};
@@ -97,8 +99,9 @@ above.
 
 ## TLS
 
-`tachyon::tls` is a TLS 1.3 server written in this repository, cryptography
-included: SHA-2, HMAC, HKDF, ChaCha20-Poly1305, X25519 and ECDSA P-256.
+TLS is provided by [rustls](https://github.com/rustls/rustls) with the
+aws-lc-rs cryptography provider. tachyon contains no cryptography of its
+own; `tachyon::tls` is a thin wrapper that connects rustls to the server.
 
 ```rust
 use std::sync::Arc;
@@ -111,25 +114,17 @@ Server::bind("0.0.0.0:8443")?
     .serve(|_core| app())
 ```
 
-**The cryptography has not been audited.** It matches OpenSSL on about
-1,400 test vectors and the server interoperates with OpenSSL, curl, Go's
-`crypto/tls` and grpc-go, but passing tests is not a security review, and
-constant-time behaviour is written for, not verified. Until someone
-qualified has reviewed it, terminate TLS in front of tachyon for anything
-that matters.
-
-It is also narrow on purpose: TLS 1.3 only, one cipher suite
-(`TLS_CHACHA20_POLY1305_SHA256`), X25519 key exchange, and ECDSA P-256
-certificates. That covers current browsers, curl, Go and OpenSSL. It does
-not cover clients limited to AES-GCM, RSA certificates, session
-resumption, 0-RTT or client certificates. A handshake costs about one
-P-256 signature, which is not yet optimised.
+TLS 1.3 and 1.2 are served with rustls's default cipher suites and key
+exchange groups, and ECDSA, Ed25519 or RSA certificates. For any other
+setting, build a `rustls::ServerConfig` yourself and wrap it with
+`ServerConfig::from_rustls`. The tests run it against OpenSSL, curl, Go's
+`crypto/tls` and grpc-go.
 
 ## Not built yet
 
 Streaming over HTTP/1.1, an HTTP client and HTTP/3. An HTTP/2 request costs
 one task allocation, so the zero-allocation claim covers HTTP/1.1 over
-cleartext only. 
+cleartext only.
 
 ## Performance
 
@@ -152,8 +147,7 @@ been measured.
 | `tachyon-macros` | JSON and protobuf derives on `proc_macro` alone | none |
 | `tachyon-protobuf` | Protobuf wire format and field codecs | std |
 | `tachyon-grpc` | gRPC framing, status, call shapes, routing, health | core, service, io, protobuf |
-| `tachyon-crypto` | Hashes, HMAC, HKDF, ChaCha20-Poly1305, X25519, ECDSA P-256, DER, PEM | std |
-| `tachyon-tls` | Sans-I/O TLS 1.3 server | crypto |
+| `tachyon-tls` | Sans-I/O wrapper around rustls | rustls |
 | `tachyon` | Router, extractors and the public facade | all of the above |
 
 Every crate forbids `unsafe` except one module, `tachyon/src/router/slot.rs`,

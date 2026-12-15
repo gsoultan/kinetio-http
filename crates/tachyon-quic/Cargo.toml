@@ -1,6 +1,6 @@
 [package]
 name = "tachyon-quic"
-description = "A sans-I/O QUIC server (RFC 9000), from scratch. Not audited."
+description = "A sans-I/O QUIC server (RFC 9000). Cryptography by rustls."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-tachyon-crypto.workspace = true
+rustls.workspace = true
 
 [lints]
 workspace = true

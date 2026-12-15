@@ -165,8 +165,9 @@ fn plain_http_on_the_tls_port_is_refused() {
         .unwrap();
     let mut reply = Vec::new();
     stream.read_to_end(&mut reply).unwrap();
-    // A TLS alert (unexpected_message), then the connection closes.
-    assert_eq!(reply, [21, 3, 3, 0, 2, 2, 10]);
+    // A fatal TLS alert, then the connection closes.
+    assert_eq!(reply.len(), 7);
+    assert_eq!(reply[..6], [21, 3, 3, 0, 2, 2]);
 
     // A connection that says nothing is dropped when its time is up.
     let idle = TcpStream::connect(server.addr).unwrap();

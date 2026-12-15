@@ -1,5 +1,5 @@
 # Benchmarks against other frameworks. Kept out of the workspace so that
-# tachyon itself keeps kinetio as its only dependency: nothing here is
+# tachyon itself depends only on kinetio and rustls: nothing here is
 # built by `cargo build` or `cargo test` at the repository root.
 [package]
 name = "tachyon-bench"

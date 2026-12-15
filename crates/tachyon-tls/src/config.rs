@@ -1,21 +1,20 @@
 //! What a server needs to accept connections.
 
-use tachyon_crypto::p256::{KeyError, SigningKey};
-use tachyon_crypto::pem;
+use std::sync::Arc;
 
-use crate::wire::with_len;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 /// The certificate or key could not be used.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum ConfigError {
-    /// The certificate file holds no `CERTIFICATE` block, or is not PEM.
+    /// The certificate text holds no `CERTIFICATE` block, or is not PEM.
     NoCertificate,
-    /// The private key could not be loaded.
-    Key(KeyError),
-    /// The private key does not belong to the first certificate.
-    KeyMismatch,
-    /// The certificate chain is too large to send.
-    ChainTooLarge,
+    /// The private key text holds no private key, or is not PEM.
+    NoKey,
+    /// The key or certificate was refused: an unsupported key type, or a
+    /// key that does not belong to the certificate.
+    Rejected(rustls::Error),
     /// An ALPN protocol name is empty or longer than 255 bytes.
     BadProtocol,
 }
@@ -24,11 +23,8 @@ impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ConfigError::NoCertificate => f.write_str("no certificate found"),
-            ConfigError::Key(error) => error.fmt(f),
-            ConfigError::KeyMismatch => {
-                f.write_str("the private key does not match the certificate")
-            }
-            ConfigError::ChainTooLarge => f.write_str("the certificate chain is too large"),
+            ConfigError::NoKey => f.write_str("no private key found"),
+            ConfigError::Rejected(error) => write!(f, "certificate or key refused: {error}"),
             ConfigError::BadProtocol => f.write_str("invalid ALPN protocol name"),
         }
     }
@@ -40,63 +36,42 @@ impl std::error::Error for ConfigError {}
 /// once and share it between connections.
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
-    /// The body of the Certificate handshake message, encoded once.
-    pub(crate) certificate_message: Vec<u8>,
-    pub(crate) key: SigningKey,
-    pub(crate) alpn: Vec<Vec<u8>>,
+    inner: Arc<rustls::ServerConfig>,
 }
-
-/// The largest chain accepted: far above real chains, far below what the
-/// three-byte lengths can carry.
-const MAX_CHAIN: usize = 1 << 20;
 
 impl ServerConfig {
     /// A configuration from PEM text: the certificate chain, the server's
-    /// own certificate first, and its ECDSA P-256 private key.
+    /// own certificate first, and its private key (PKCS#8, SEC1 or
+    /// PKCS#1).
     ///
     /// # Errors
     /// If either cannot be read, or they do not belong together.
     pub fn from_pem(certificates: &str, key: &str) -> Result<ServerConfig, ConfigError> {
-        let chain: Vec<Vec<u8>> = pem::parse(certificates)
-            .map_err(|_| ConfigError::NoCertificate)?
-            .into_iter()
-            .filter(|block| block.label == "CERTIFICATE")
-            .map(|block| block.data)
-            .collect();
-        let key = SigningKey::from_pem(key).map_err(ConfigError::Key)?;
-        ServerConfig::from_der(&chain, key)
+        let chain: Vec<CertificateDer<'static>> =
+            CertificateDer::pem_slice_iter(certificates.as_bytes())
+                .collect::<Result<_, _>>()
+                .map_err(|_| ConfigError::NoCertificate)?;
+        if chain.is_empty() {
+            return Err(ConfigError::NoCertificate);
+        }
+        let key = PrivateKeyDer::from_pem_slice(key.as_bytes()).map_err(|_| ConfigError::NoKey)?;
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(ConfigError::Rejected)?
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .map_err(ConfigError::Rejected)?;
+        Ok(ServerConfig::from_rustls(config))
     }
 
-    /// A configuration from DER certificates, the server's own first, and
-    /// its key.
-    ///
-    /// # Errors
-    /// If the chain is empty or oversized, or the key is not the first
-    /// certificate's.
-    pub fn from_der(chain: &[Vec<u8>], key: SigningKey) -> Result<ServerConfig, ConfigError> {
-        let leaf = chain.first().ok_or(ConfigError::NoCertificate)?;
-        // The certificate carries the public key verbatim; a full X.509
-        // parse is not needed to catch a mismatched pair.
-        let public = key.verifying_key().to_sec1();
-        if !leaf.windows(public.len()).any(|window| window == public) {
-            return Err(ConfigError::KeyMismatch);
+    /// Wrap a rustls configuration built elsewhere, for the settings this
+    /// type has no method for.
+    #[must_use]
+    pub fn from_rustls(config: rustls::ServerConfig) -> ServerConfig {
+        ServerConfig {
+            inner: Arc::new(config),
         }
-        if chain.iter().map(Vec::len).sum::<usize>() > MAX_CHAIN || chain.iter().any(Vec::is_empty)
-        {
-            return Err(ConfigError::ChainTooLarge);
-        }
-        let mut message = vec![0]; // An empty certificate_request_context.
-        with_len(&mut message, 3, |out| {
-            for certificate in chain {
-                with_len(out, 3, |out| out.extend_from_slice(certificate));
-                out.extend_from_slice(&[0, 0]); // No extensions.
-            }
-        });
-        Ok(ServerConfig {
-            certificate_message: message,
-            key,
-            alpn: Vec::new(),
-        })
     }
 
     /// Set the application protocols to negotiate with ALPN, most
@@ -108,7 +83,14 @@ impl ServerConfig {
         if protocols.iter().any(|p| p.is_empty() || p.len() > 255) {
             return Err(ConfigError::BadProtocol);
         }
-        self.alpn = protocols.iter().map(|p| p.to_vec()).collect();
+        Arc::make_mut(&mut self.inner).alpn_protocols =
+            protocols.iter().map(|p| p.to_vec()).collect();
         Ok(self)
+    }
+
+    /// The rustls configuration underneath.
+    #[must_use]
+    pub fn rustls(&self) -> &Arc<rustls::ServerConfig> {
+        &self.inner
     }
 }

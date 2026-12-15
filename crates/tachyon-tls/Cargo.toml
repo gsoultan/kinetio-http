@@ -1,6 +1,6 @@
 [package]
 name = "tachyon-tls"
-description = "A sans-I/O TLS 1.3 server, from scratch. Not audited."
+description = "TLS for tachyon: a small sans-I/O wrapper around rustls."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-tachyon-crypto.workspace = true
+rustls.workspace = true
 
 [lints]
 workspace = true
