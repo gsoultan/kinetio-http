@@ -1,0 +1,44 @@
+// The route guide example from grpc.io, with all four call shapes.
+syntax = "proto3";
+
+package routeguide;
+
+// Interface exported by the server.
+service RouteGuide {
+  // A simple RPC: the feature at a point.
+  rpc GetFeature(Point) returns (Feature) {}
+  // Server streaming: the features inside a rectangle.
+  rpc ListFeatures(Rectangle) returns (stream Feature) {}
+  // Client streaming: a summary of a route.
+  rpc RecordRoute(stream Point) returns (RouteSummary) {}
+  // Bidirectional: notes left at points.
+  rpc RouteChat(stream RouteNote) returns (stream RouteNote) {}
+}
+
+// A latitude-longitude pair in E7 degrees.
+message Point {
+  int32 latitude = 1;
+  int32 longitude = 2;
+}
+
+message Rectangle {
+  Point lo = 1;
+  Point hi = 2;
+}
+
+message Feature {
+  string name = 1;
+  Point location = 2;
+}
+
+message RouteNote {
+  Point location = 1;
+  string message = 2;
+}
+
+message RouteSummary {
+  int32 point_count = 1;
+  int32 feature_count = 2;
+  int32 distance = 3;
+  int32 elapsed_time = 4;
+}

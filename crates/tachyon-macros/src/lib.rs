@@ -76,7 +76,8 @@ fn emit(source: Result<String, String>) -> TokenStream {
 /// Every field carries its number: `#[proto(1)]`. The Rust type picks the
 /// protobuf type: `i32`/`i64`/`u32`/`u64`/`bool`/`f32`/`f64`/`String`,
 /// `Vec<u8>` for `bytes`, another message, or an `Enumeration`. Add `sint`
-/// or `fixed` for those encodings: `#[proto(2, sint)]`. `Option<T>` is an
+/// or `fixed` for those encodings: `#[proto(2, sint)]`, and `key_sint` or
+/// `key_fixed` for map keys. `Option<T>` is an
 /// optional field, `Vec<T>` a repeated one, `HashMap`/`BTreeMap` a map, and
 /// `#[proto(oneof)]` on an `Option<E>` field embeds a `Oneof` enum. The
 /// struct must also implement `Default`.
