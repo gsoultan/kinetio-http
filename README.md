@@ -129,7 +129,16 @@ P-256 signature, which is not yet optimised.
 
 Streaming over HTTP/1.1, an HTTP client and HTTP/3. An HTTP/2 request costs
 one task allocation, so the zero-allocation claim covers HTTP/1.1 over
-cleartext only. No benchmarks against other frameworks have been run yet.
+cleartext only. 
+
+## Performance
+
+On a 4 vCPU machine over loopback, with two cores for the server, tachyon
+serves about 1.4 to 1.6 times as many small HTTP/1.1 requests per second
+as axum, using about 30% less CPU per request, and about 2.3 times as many
+on a single connection. The method, the full table and the limits of the
+measurement are in [bench/README.md](bench/README.md). Only HTTP/1.1 has
+been measured.
 
 ## Crates
 
