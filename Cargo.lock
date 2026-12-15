@@ -246,6 +246,8 @@ dependencies = [
  "kinetio",
  "tachyon-codec",
  "tachyon-core",
+ "tachyon-h3",
+ "tachyon-quic",
  "tachyon-service",
  "tachyon-tls",
 ]

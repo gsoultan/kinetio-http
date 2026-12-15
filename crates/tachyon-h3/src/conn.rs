@@ -541,13 +541,10 @@ impl Connection {
 
     /// Read what has arrived on a request stream and act on it.
     fn pump_request(&mut self, id: u64, streamed: &mut dyn FnMut(&RequestBuf) -> bool) {
-        if !self.requests.contains_key(&id) {
-            // A stream at or below the highest seen is one already dealt
-            // with.
-            if self.highest_request.is_some_and(|highest| id <= highest) {
-                return;
-            }
-            self.highest_request = Some(id);
+        // Streams need not become readable in the order they were opened.
+        let fresh = !self.requests.contains_key(&id);
+        if fresh {
+            self.highest_request = Some(self.highest_request.map_or(id, |h| h.max(id)));
             if self.refuse_from.is_some_and(|from| id >= from) {
                 let _ = self.quic.stream_reset(id, error::REQUEST_REJECTED);
                 let _ = self.quic.stream_stop(id, error::REQUEST_REJECTED);
@@ -571,7 +568,13 @@ impl Connection {
                     let _ = self.quic.stream_reset(id, error::REQUEST_CANCELLED);
                     return self.abandon(id);
                 }
-                Err(_) => return,
+                Err(_) => {
+                    // A late event for a stream that is finished with.
+                    if fresh {
+                        self.requests.remove(&id);
+                    }
+                    return;
+                }
             };
             if let Err(code) = self.parse_request_frames(id, streamed) {
                 return self.fail(code);

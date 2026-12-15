@@ -93,4 +93,29 @@ impl ServerConfig {
     pub fn rustls(&self) -> &Arc<rustls::ServerConfig> {
         &self.inner
     }
+
+    /// A rustls configuration for QUIC from this one: the same
+    /// certificate and key, TLS 1.3, and `protocols` for ALPN (`h3` for
+    /// HTTP/3).
+    #[must_use]
+    pub fn for_quic(&self, protocols: &[&[u8]]) -> Arc<rustls::ServerConfig> {
+        let mut config = (*self.inner).clone();
+        config.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
+        // QUIC allows early data only all or nothing; this server takes
+        // none.
+        config.max_early_data_size = 0;
+        Arc::new(config)
+    }
+
+    /// Fill `buf` with random bytes from the cryptography provider.
+    ///
+    /// # Errors
+    /// If the provider's generator fails.
+    pub fn fill_random(&self, buf: &mut [u8]) -> Result<(), rustls::Error> {
+        self.inner
+            .crypto_provider()
+            .secure_random
+            .fill(buf)
+            .map_err(|_| rustls::Error::FailedToGetRandomBytes)
+    }
 }

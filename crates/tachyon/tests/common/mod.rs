@@ -15,7 +15,7 @@ use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use tachyon::{serve_on, serve_tls_on, Config, Service, Shutdown};
+use tachyon::{serve_h3_on, serve_on, serve_tls_on, Config, Service, Shutdown};
 
 /// A test-only key or certificate.
 pub fn fixture(name: &str) -> PathBuf {
@@ -54,6 +54,36 @@ impl TestServer {
             .alpn(&[b"h2", b"http/1.1"])
             .unwrap();
         TestServer::start_with(config, Some(Arc::new(tls)), make)
+    }
+
+    /// Serve HTTP/3 over UDP with the test certificate for `localhost`.
+    pub fn start_h3<S, F>(config: Config, make: F) -> TestServer
+    where
+        S: Service + 'static,
+        F: FnOnce() -> S + Send + 'static,
+    {
+        let certificate = std::fs::read_to_string(fixture("cert.pem")).unwrap();
+        let key = std::fs::read_to_string(fixture("pkcs8.pem")).unwrap();
+        let tls = Arc::new(tachyon::tls::ServerConfig::from_pem(&certificate, &key).unwrap());
+        let shutdown = Shutdown::new();
+        let handle = shutdown.clone();
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let runtime = kinetio::Runtime::new().unwrap();
+            runtime.block_on(async move {
+                let socket = kinetio::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                tx.send(socket.local_addr().unwrap()).unwrap();
+                serve_h3_on(socket, make(), config, tls, Some(handle))
+                    .await
+                    .unwrap();
+            });
+        });
+        let addr = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        TestServer {
+            addr,
+            shutdown,
+            thread: Some(thread),
+        }
     }
 
     fn start_with<S, F>(

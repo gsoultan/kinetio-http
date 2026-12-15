@@ -12,6 +12,8 @@ tachyon-core.workspace = true
 tachyon-codec.workspace = true
 tachyon-service.workspace = true
 tachyon-tls.workspace = true
+tachyon-quic.workspace = true
+tachyon-h3.workspace = true
 kinetio.workspace = true
 
 [lints]

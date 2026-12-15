@@ -31,7 +31,7 @@ pub use tachyon_core::{
     Body, Header, HeaderList, Headers, IntoResponse, InvalidHeader, Method, Params, Request,
     Response, StatusCode, Version,
 };
-pub use tachyon_io::{serve_on, serve_tls_on, Config, Server, Shutdown};
+pub use tachyon_io::{serve_h3_on, serve_on, serve_tls_on, Config, Server, Shutdown};
 pub use tachyon_service::{service_fn, Layer, Service, ServiceExt, ServiceFn};
 
 /// JSON reading and writing, with `#[derive(ToJson, FromJson)]`.
