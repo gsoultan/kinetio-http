@@ -7,9 +7,12 @@
 
 #![forbid(unsafe_code)]
 
+pub mod layer;
+
 use std::future::Future;
 use std::rc::Rc;
 
+pub use layer::ServiceExt;
 pub use tachyon_core::{IntoResponse, Request, Response};
 
 /// An asynchronous function from a request to a response.

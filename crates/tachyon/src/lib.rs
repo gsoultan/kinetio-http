@@ -20,6 +20,10 @@
 
 #![deny(unsafe_code)]
 
+// Lets the derive macros' `::tachyon::json` paths resolve inside this crate.
+extern crate self as tachyon;
+
+pub mod extract;
 mod router;
 
 pub use router::{routing, MethodRouter, RouteError, Router};
@@ -28,7 +32,19 @@ pub use tachyon_core::{
     Response, StatusCode, Version,
 };
 pub use tachyon_io::{serve_on, Config, Server, Shutdown};
-pub use tachyon_service::{service_fn, Layer, Service, ServiceFn};
+pub use tachyon_service::{service_fn, Layer, Service, ServiceExt, ServiceFn};
+
+/// JSON reading and writing, with `#[derive(ToJson, FromJson)]`.
+pub mod json {
+    pub use tachyon_json::*;
+    pub use tachyon_macros::{FromJson, ToJson};
+}
+
+/// Middleware layers.
+pub mod layer {
+    pub use tachyon_io::{Timeout, TimeoutService};
+    pub use tachyon_service::layer::*;
+}
 
 /// The sans-I/O protocol code, for users who want only the codecs.
 pub use tachyon_codec as codec;

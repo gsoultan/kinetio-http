@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::net::SocketAddr;
 
 use crate::{Headers, Method, Version};
@@ -147,6 +148,22 @@ impl<'a> Request<'a> {
     #[must_use]
     pub fn query(&self) -> Option<&'a str> {
         self.target.split_once('?').map(|(_, q)| q)
+    }
+
+    /// The first query parameter named `name`, percent-decoded (`+` is a
+    /// space). `None` if absent or not decodable.
+    #[must_use]
+    pub fn query_param(&self, name: &str) -> Option<Cow<'a, str>> {
+        crate::uri::query_pairs(self.query()?)
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value)
+    }
+
+    /// The path parameter `name`, percent-decoded. `None` if absent or not
+    /// decodable.
+    #[must_use]
+    pub fn param_decoded(&self, name: &str) -> Option<Cow<'a, str>> {
+        crate::uri::percent_decode(self.params.get(name)?, false)
     }
 
     /// The HTTP version.
