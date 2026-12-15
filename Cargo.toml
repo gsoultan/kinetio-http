@@ -21,6 +21,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", 
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 tachyon-core = { path = "crates/tachyon-core", version = "0.1.0" }
 tachyon-codec = { path = "crates/tachyon-codec", version = "0.1.0" }
+tachyon-compress = { path = "crates/tachyon-compress", version = "0.1.0" }
 tachyon-service = { path = "crates/tachyon-service", version = "0.1.0" }
 tachyon-io = { path = "crates/tachyon-io", version = "0.1.0" }
 tachyon-json = { path = "crates/tachyon-json", version = "0.1.0" }
