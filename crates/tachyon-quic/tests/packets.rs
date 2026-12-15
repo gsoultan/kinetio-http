@@ -59,8 +59,15 @@ fn matches_the_reference() {
         if is_long {
             assert_eq!(parsed.scid, scid);
         }
-        let opened =
-            packet::open(&mut datagram[..len], pn_offset, is_long, &keys, largest).unwrap();
+        let opened = packet::open(
+            &mut datagram[..len],
+            pn_offset,
+            is_long,
+            &keys,
+            largest,
+            None,
+        )
+        .unwrap();
         assert_eq!(opened.packet_number, pn, "{line}");
         assert_eq!(&datagram[opened.payload.clone()], payload);
         assert_eq!(&datagram[..pn_offset], header);
@@ -71,7 +78,7 @@ fn matches_the_reference() {
             forged[at] ^= 0x10;
             let shape = packet::parse(&forged, dcid.len()).map(|h| (h.len, h.pn_offset()));
             let outcome = shape.and_then(|(len, pn_offset)| {
-                packet::open(&mut forged[..len], pn_offset, is_long, &keys, largest)
+                packet::open(&mut forged[..len], pn_offset, is_long, &keys, largest, None)
             });
             assert!(outcome.is_err(), "flip at {at}: {line}");
         }

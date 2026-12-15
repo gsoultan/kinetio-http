@@ -3,6 +3,8 @@
 
 use std::ops::Range;
 
+use rustls::quic::PacketKey;
+
 use crate::keys::Keys;
 use crate::varint;
 
@@ -204,6 +206,12 @@ pub struct Opened {
 /// must be exactly the bytes `header` describes, and `largest` the
 /// largest packet number received so far in its space.
 ///
+/// `update` serves key updates (RFC 9001, section 6): the packet key
+/// that follows `keys` and the key phase `keys` belongs to. A short
+/// header packet of the other phase is opened with that next key, and
+/// the caller, seeing the other phase in [`Opened::key_phase`], makes the
+/// next keys current.
+///
 /// # Errors
 /// If the packet is not authentic, or is authentic but invalid. On
 /// failure the bytes of `packet` are left scrambled.
@@ -213,6 +221,7 @@ pub fn open(
     is_long: bool,
     keys: &Keys,
     largest: Option<u64>,
+    update: Option<(&dyn PacketKey, bool)>,
 ) -> Result<Opened, PacketError> {
     let malformed = PacketError::Malformed;
     let (head, rest) = packet.split_at_mut_checked(header_len).ok_or(malformed)?;
@@ -234,8 +243,12 @@ pub fn open(
     let (head, payload) = packet
         .split_at_mut_checked(header_len + pn_len)
         .ok_or(malformed)?;
-    let plaintext = keys
-        .packet
+    let key_phase = !is_long && first & 0x04 != 0;
+    let packet_key = match update {
+        Some((next, phase)) if !is_long && phase != key_phase => next,
+        _ => keys.packet.as_ref(),
+    };
+    let plaintext = packet_key
         .decrypt_in_place(packet_number, head, payload)
         .map_err(|_| PacketError::Authentication)?;
     let reserved = if is_long { 0x0c } else { 0x18 };
@@ -246,7 +259,7 @@ pub fn open(
     Ok(Opened {
         packet_number,
         payload: start..start + plaintext.len(),
-        key_phase: !is_long && first & 0x04 != 0,
+        key_phase,
     })
 }
 
