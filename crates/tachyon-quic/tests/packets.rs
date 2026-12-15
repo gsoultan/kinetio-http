@@ -1,4 +1,4 @@
-//! Packet protection against a reference built on OpenSSL (see
+//! Packet protection, which rustls performs, against a reference built on OpenSSL (see
 //! `generate_vectors.py`) and against RFC 9001's worked examples.
 
 #![allow(
@@ -8,7 +8,7 @@
     clippy::indexing_slicing
 )]
 
-use tachyon_quic::keys::{Keys, Side, Suite};
+use tachyon_quic::keys::{Keys, Side};
 use tachyon_quic::packet::{self, Kind, PacketError};
 
 fn unhex(text: &str) -> Vec<u8> {
@@ -26,13 +26,12 @@ fn matches_the_reference() {
     let mut kinds = [0usize; 3];
     for line in include_str!("vectors.txt").lines() {
         let f: Vec<&str> = line.split(' ').collect();
-        let suite = if f[0] == "aes" {
-            Suite::Aes128Gcm
+        let side = if f[0] == "client" {
+            Side::Client
         } else {
-            Suite::ChaCha20Poly1305
+            Side::Server
         };
-        let secret: [u8; 32] = unhex(f[1]).try_into().unwrap();
-        let keys = Keys::from_secret(suite, &secret);
+        let keys = Keys::initial(&unhex(f[1]), side).unwrap();
         let largest: Option<u64> = f[2].parse().ok();
         let pn: u64 = f[3].parse().unwrap();
         let pn_len: usize = f[4].parse().unwrap();
@@ -104,25 +103,6 @@ fn expected_header_len(kind: Kind, dcid: &[u8], scid: &[u8]) -> usize {
     }
 }
 
-/// RFC 9001, appendix A.1: the keys derived from a connection ID.
-#[test]
-fn rfc_9001_initial_keys() {
-    let dcid = unhex("8394c8f03e515708");
-    // The header protection mask of appendix A.2 depends on the client
-    // key; the sample and mask are the RFC's.
-    let client = Keys::initial(&dcid, Side::Client);
-    let sample: [u8; 16] = unhex("d1b1c98dd7689fb8ec11d242b123dc9b")
-        .try_into()
-        .unwrap();
-    assert_eq!(client.header_mask(&sample)[..], unhex("437b9aec36"));
-    // And of appendix A.3 on the server key.
-    let server = Keys::initial(&dcid, Side::Server);
-    let sample: [u8; 16] = unhex("2cd0991cd25b0aac406a5816b6394100")
-        .try_into()
-        .unwrap();
-    assert_eq!(server.header_mask(&sample)[..], unhex("2ec0d8356a"));
-}
-
 /// RFC 9000, appendix A.3.
 #[test]
 fn packet_number_decoding() {
@@ -168,7 +148,7 @@ fn rejects_malformed_headers() {
 
     // Every truncation of a valid Initial header is refused, not read
     // out of bounds.
-    let keys = Keys::initial(&[1; 8], Side::Server);
+    let keys = Keys::initial(&[1; 8], Side::Server).unwrap();
     let mut out = Vec::new();
     let building = packet::begin_long(&mut out, Kind::Initial, &[1; 8], &[2; 8]);
     out.extend_from_slice(&[0; 30]);

@@ -3,7 +3,10 @@ written here on top of OpenSSL (through the `cryptography` package).
 
     python3 tests/generate_vectors.py > tests/vectors.txt
 
-Each line: suite, direction secret, largest packet number received before
+The keys are QUIC version 1 Initial keys, derived from a connection ID.
+
+Each line: whose packets the keys protect, the connection ID the keys are
+derived from, largest packet number received before
 this one ("-" for none), packet number, packet number length, header up to
 the packet number, plaintext payload, and the protected packet."""
 
@@ -27,6 +30,14 @@ def label(secret, name, n):
     full = b"tls13 " + name
     info = n.to_bytes(2, "big") + bytes([len(full)]) + full + b"\x00"
     return HKDFExpand(hashes.SHA256(), n, info).derive(secret)
+
+
+SALT = bytes.fromhex("38762cf7f55934b34d179ae6a4c80cadccbb7f0a")
+
+
+def initial_secret(connection_id, side):
+    initial = hmac.new(SALT, connection_id, hashlib.sha256).digest()
+    return label(initial, b"client in" if side == "client" else b"server in", 32)
 
 
 def varint(value, size=None):
@@ -63,8 +74,9 @@ def emit(*fields):
 
 
 for case in range(240):
-    suite = "aes" if case % 2 else "chacha"
-    secret = rand(32)
+    side = "client" if case % 2 else "server"
+    key_id = rand(rng.choice([8, 12, 20]))
+    secret = initial_secret(key_id, side)
     pn_len = rng.choice([1, 2, 3, 4]) if case % 3 else 4
     largest = rng.choice([None, 0, 5, 200, 70000, 2**32 + 9, 2**40])
     # A packet number the receiver can recover: within reach of `largest`.
@@ -89,6 +101,6 @@ for case in range(240):
         size = 2 if pn_len == 4 else rng.choice([None, 2, 4])
         header += varint(pn_len + len(payload) + 16, size)
         long_header = True
-    packet = protect(suite, secret, header, pn, pn_len, payload, long_header)
-    emit(suite, secret, "-" if largest is None else str(largest), str(pn), str(pn_len),
+    packet = protect("aes", secret, header, pn, pn_len, payload, long_header)
+    emit(side, key_id, "-" if largest is None else str(largest), str(pn), str(pn_len),
          bytes([header[0] | (pn_len - 1)]) + header[1:], payload, packet, dcid, scid)

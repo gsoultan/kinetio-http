@@ -9,10 +9,13 @@ rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/gsoultan/tachyon"
 
-# kinetio is the only dependency of the whole workspace, and only
-# `tachyon-io` (plus the `tachyon` facade's tests) may name it.
+# kinetio is the runtime, and only `tachyon-io` (plus the `tachyon`
+# facade's tests) may name it. rustls, with the aws-lc-rs provider, supplies
+# TLS and all cryptography; only `tachyon-tls` and `tachyon-quic` name it.
+# Everything else is written here.
 [workspace.dependencies]
 kinetio = { git = "https://github.com/gsoultan/kinetio" }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 tachyon-core = { path = "crates/tachyon-core", version = "0.1.0" }
 tachyon-codec = { path = "crates/tachyon-codec", version = "0.1.0" }
 tachyon-service = { path = "crates/tachyon-service", version = "0.1.0" }
@@ -20,7 +23,6 @@ tachyon-io = { path = "crates/tachyon-io", version = "0.1.0" }
 tachyon-json = { path = "crates/tachyon-json", version = "0.1.0" }
 tachyon-quic = { path = "crates/tachyon-quic", version = "0.1.0" }
 tachyon-tls = { path = "crates/tachyon-tls", version = "0.1.0" }
-tachyon-crypto = { path = "crates/tachyon-crypto", version = "0.1.0" }
 tachyon-grpc = { path = "crates/tachyon-grpc", version = "0.1.0" }
 tachyon-protobuf = { path = "crates/tachyon-protobuf", version = "0.1.0" }
 tachyon-macros = { path = "crates/tachyon-macros", version = "0.1.0" }

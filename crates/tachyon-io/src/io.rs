@@ -3,7 +3,6 @@
 use std::cell::{Cell, RefCell};
 use std::future::poll_fn;
 use std::io;
-use std::sync::Arc;
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
@@ -31,14 +30,12 @@ impl Io {
     /// read performs it.
     ///
     /// # Errors
-    /// If the system's random number generator fails.
-    pub(crate) fn tls(tcp: TcpStream, config: Arc<ServerConfig>) -> io::Result<Io> {
-        let (mut ephemeral, mut random) = ([0u8; 32], [0u8; 32]);
-        tachyon_crypto::random::fill(&mut ephemeral)?;
-        tachyon_crypto::random::fill(&mut random)?;
+    /// If the configuration cannot serve connections.
+    pub(crate) fn tls(tcp: TcpStream, config: &ServerConfig) -> io::Result<Io> {
+        let tls = ServerConnection::new(config).map_err(io::Error::other)?;
         Ok(Io::Tls(Box::new(TlsStream {
             tcp,
-            tls: RefCell::new(ServerConnection::new(config, ephemeral, random)),
+            tls: RefCell::new(tls),
             scratch: Cell::new(Vec::new()),
             writing: Cell::new(false),
             waiters: RefCell::new(Vec::new()),

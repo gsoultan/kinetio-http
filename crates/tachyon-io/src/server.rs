@@ -270,7 +270,7 @@ where
                 drop(kinetio::spawn(async move {
                     let io = match tls {
                         None => Io::Plain(stream),
-                        Some(tls) => match Io::tls(stream, tls) {
+                        Some(tls) => match Io::tls(stream, &tls) {
                             Ok(io) => io,
                             // Without random numbers there can be no
                             // handshake; refuse the connection.

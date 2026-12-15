@@ -20,7 +20,7 @@ use tachyon::{serve_on, serve_tls_on, Config, Service, Shutdown};
 /// A test-only key or certificate.
 pub fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../tachyon-crypto/tests/fixtures")
+        .join("../tachyon-tls/tests/fixtures")
         .join(name)
 }
 

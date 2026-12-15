@@ -30,7 +30,7 @@ func dial(addr string, roots *x509.CertPool, protos []string) *tls.Conn {
 		fail("dial: %v", err)
 	}
 	state := conn.ConnectionState()
-	if state.Version != tls.VersionTLS13 || state.CipherSuite != tls.TLS_CHACHA20_POLY1305_SHA256 {
+	if state.Version != tls.VersionTLS13 {
 		fail("negotiated %x %x", state.Version, state.CipherSuite)
 	}
 	return conn

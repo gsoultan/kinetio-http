@@ -1,10 +1,10 @@
-//! QUIC version 1 (RFC 9000, 9001, 9002), server side, written from
-//! scratch and free of I/O.
+//! QUIC version 1 (RFC 9000, 9001, 9002), server side, free of I/O. The
+//! protocol is written here; all cryptography and the TLS handshake are
+//! rustls's.
 //!
-//! **Work in progress and not audited.** What exists so far is the packet
-//! layer: variable-length integers, headers, packet numbers, and packet
-//! and header protection for the Initial keys and for both TLS cipher
-//! suites QUIC is used with here.
+//! **Work in progress.** What exists so far is the packet layer:
+//! variable-length integers, headers, packet numbers, packet protection
+//! with rustls's keys, frames and transport parameters.
 
 #![forbid(unsafe_code)]
 

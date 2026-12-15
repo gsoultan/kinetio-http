@@ -215,29 +215,28 @@ pub fn open(
     largest: Option<u64>,
 ) -> Result<Opened, PacketError> {
     let malformed = PacketError::Malformed;
-    let sample: [u8; SAMPLE_LEN] = packet
-        .get(header_len + PN_LEN..header_len + PN_LEN + SAMPLE_LEN)
-        .and_then(|sample| sample.try_into().ok())
-        .ok_or(malformed)?;
-    let mask = keys.header_mask(&sample);
-    let [first_mask, pn_mask @ ..] = mask;
-
-    let first = packet.first_mut().ok_or(malformed)?;
-    *first ^= first_mask & if is_long { 0x0f } else { 0x1f };
+    let (head, rest) = packet.split_at_mut_checked(header_len).ok_or(malformed)?;
+    let (pn_bytes, sample) = rest.split_at_mut_checked(PN_LEN).ok_or(malformed)?;
+    let sample = sample.get(..SAMPLE_LEN).ok_or(malformed)?;
+    let first = head.first_mut().ok_or(malformed)?;
+    // Unmasks the first byte and as many packet number bytes as it says.
+    keys.header
+        .decrypt_in_place(sample, first, pn_bytes)
+        .map_err(|_| malformed)?;
     let first = *first;
     let pn_len = usize::from(first & 3) + 1;
+    let truncated = pn_bytes
+        .iter()
+        .take(pn_len)
+        .fold(0u64, |n, &byte| (n << 8) | u64::from(byte));
+    let packet_number = decode_packet_number(largest, truncated, 8 * pn_len as u32);
 
     let (head, payload) = packet
         .split_at_mut_checked(header_len + pn_len)
         .ok_or(malformed)?;
-    let mut truncated = 0u64;
-    for (byte, mask) in head.iter_mut().skip(header_len).zip(pn_mask) {
-        *byte ^= mask;
-        truncated = (truncated << 8) | u64::from(*byte);
-    }
-    let packet_number = decode_packet_number(largest, truncated, 8 * pn_len as u32);
     let plaintext = keys
-        .open(packet_number, head, payload)
+        .packet
+        .decrypt_in_place(packet_number, head, payload)
         .map_err(|_| PacketError::Authentication)?;
     let reserved = if is_long { 0x0c } else { 0x18 };
     if first & reserved != 0 {
@@ -334,31 +333,29 @@ pub fn finish(out: &mut Vec<u8>, building: Building, packet_number: u64, keys: &
     if let Some(slot) = out.get_mut(pn_offset..payload_start) {
         slot.copy_from_slice(&(packet_number as u32).to_be_bytes());
     }
-    // The header is authenticated with the payload. It is copied out so
-    // the buffer can be encrypted in place; the longest is 54 bytes.
-    let mut header = [0u8; 64];
-    let header_len = (payload_start - start).min(header.len());
-    if let (Some(copy), Some(source)) =
-        (header.get_mut(..header_len), out.get(start..payload_start))
-    {
-        copy.copy_from_slice(source);
-    }
-    keys.seal(
-        packet_number,
-        header.get(..header_len).unwrap_or(&[]),
-        out,
-        payload_start,
-    );
+    // The header is authenticated with the payload, which is encrypted
+    // in place; the tag follows it.
+    let split = payload_start.min(out.len());
+    let (head, payload) = out.split_at_mut(split);
+    let header = head.get(start..).unwrap_or(&[]);
+    let Ok(tag) = keys.packet.encrypt_in_place(packet_number, header, payload) else {
+        // Only a nonsensical key can fail; send nothing rather than
+        // plaintext.
+        out.truncate(start);
+        return;
+    };
+    out.extend_from_slice(tag.as_ref());
 
-    let sample: [u8; SAMPLE_LEN] = out
-        .get(payload_start..payload_start + SAMPLE_LEN)
-        .and_then(|sample| sample.try_into().ok())
-        .unwrap_or([0; SAMPLE_LEN]);
-    let [first_mask, pn_mask @ ..] = keys.header_mask(&sample);
-    if let Some(first) = out.get_mut(start) {
-        *first ^= first_mask & if is_long { 0x0f } else { 0x1f };
-    }
-    for (byte, mask) in out.iter_mut().skip(pn_offset).zip(pn_mask) {
-        *byte ^= mask;
+    let (head, sample) = out.split_at_mut(split);
+    let sample = sample.get(..SAMPLE_LEN).unwrap_or(&[]);
+    let (head, pn_bytes) = head.split_at_mut(pn_offset.min(head.len()));
+    if let Some(first) = head.get_mut(start) {
+        if keys
+            .header
+            .encrypt_in_place(sample, first, pn_bytes)
+            .is_err()
+        {
+            out.truncate(start);
+        }
     }
 }
