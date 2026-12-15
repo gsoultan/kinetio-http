@@ -1,4 +1,5 @@
-//! The HTTP/1.1 connection driver: reads requests with kinetio, runs the
+//! The HTTP/1.1 connection driver (which also spots HTTP/2 connections
+//! and hands them over): reads requests with kinetio, runs the
 //! service, writes responses.
 
 use std::future::{poll_fn, Future};
@@ -13,6 +14,7 @@ use tachyon_codec::h1::{
     decode_chunked, encode_head, parse_head, BodyFraming, Head, Limits, ParseError, CONTINUE,
     MAX_HEADERS,
 };
+use tachyon_codec::h2::frame::PREFACE;
 use tachyon_core::{Body, HeaderIndex, Headers, Method, Request, Response, StatusCode};
 use tachyon_service::Service;
 
@@ -228,7 +230,7 @@ impl Conn {
 }
 
 /// Serve one connection until it closes.
-pub(crate) async fn serve<S: Service>(
+pub(crate) async fn serve<S: Service + 'static>(
     stream: TcpStream,
     peer: SocketAddr,
     service: Rc<S>,
@@ -245,6 +247,26 @@ pub(crate) async fn serve<S: Service>(
             max_body: config.max_body_size,
         },
     };
+    // An HTTP/2 client that knows the server speaks HTTP/2 opens with a
+    // fixed preface no HTTP/1 request can start with (RFC 9113 section
+    // 3.3). Wait just long enough to tell the two apart.
+    loop {
+        let n = conn.buf.len().min(PREFACE.len());
+        if conn.buf.get(..n) != PREFACE.get(..n) {
+            break;
+        }
+        if n == PREFACE.len() {
+            return crate::h2::serve(conn.stream, peer, service, config, state, conn.buf).await;
+        }
+        if conn
+            .fill(Instant::now() + conn.config.keep_alive_timeout)
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+
     let mut index = [HeaderIndex::default(); MAX_HEADERS];
 
     loop {
@@ -303,7 +325,7 @@ pub(crate) async fn serve<S: Service>(
 
 /// Run the service, turning a panic into `500 Internal Server Error`.
 /// Returns the response and whether the service panicked.
-async fn call<S: Service>(service: &S, request: Request<'_>) -> (Response, bool) {
+pub(crate) async fn call<S: Service>(service: &S, request: Request<'_>) -> (Response, bool) {
     let mut future = pin!(service.call(request));
     let result = poll_fn(
         |cx| match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {

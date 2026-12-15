@@ -38,6 +38,9 @@ pub struct Config {
     pub shutdown_grace: Duration,
     /// Initial size of each connection's read buffer. Default 8 KiB.
     pub read_buffer_size: usize,
+    /// Most requests in progress at once on one HTTP/2 connection; more
+    /// are refused and retried by the client. Default 100.
+    pub max_concurrent_streams: u32,
 }
 
 impl Default for Config {
@@ -49,6 +52,7 @@ impl Default for Config {
             request_timeout: Duration::from_secs(30),
             shutdown_grace: Duration::from_secs(5),
             read_buffer_size: 8 * 1024,
+            max_concurrent_streams: 100,
         }
     }
 }
