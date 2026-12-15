@@ -25,6 +25,7 @@ dependencies = [
  "tachyon-io",
  "tachyon-json",
  "tachyon-macros",
+ "tachyon-protobuf",
  "tachyon-service",
 ]
 
@@ -55,6 +56,10 @@ version = "0.1.0"
 
 [[package]]
 name = "tachyon-macros"
+version = "0.1.0"
+
+[[package]]
+name = "tachyon-protobuf"
 version = "0.1.0"
 
 [[package]]
