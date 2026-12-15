@@ -431,6 +431,24 @@ fn requests_that_cannot_be_sent() {
             matches!(refused, Err(ClientError::Connect(_))),
             "{refused:?}"
         );
+        // A name with several addresses falls back from those that
+        // refuse to one that answers: where `localhost` resolves to `::1`
+        // first, as on GitHub's runners, the IPv4 server is still found.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nv4")
+                .unwrap();
+        });
+        let answered = client
+            .get(&format!("http://localhost:{port}/"))
+            .send()
+            .await;
+        assert_eq!(answered.unwrap().text(), Some("v4"));
         let unknown = client.get("http://no-such-host.invalid/").send().await;
         assert!(
             matches!(unknown, Err(ClientError::Resolve(_))),

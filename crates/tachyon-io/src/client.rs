@@ -360,18 +360,18 @@ impl Client {
 
     async fn connect(&self, url: &Url<'_>) -> Result<Io, ClientError> {
         let settings = &self.inner.settings;
-        let addr = match url.host.parse::<IpAddr>() {
-            Ok(ip) => SocketAddr::new(ip, url.port),
+        let addrs = match url.host.parse::<IpAddr>() {
+            Ok(ip) => vec![SocketAddr::new(ip, url.port)],
             Err(_) => {
                 // Name lookups block, so they go to the blocking pool.
                 let target = (url.host.to_owned(), url.port);
                 let found = kinetio::spawn_blocking(move || {
-                    target.to_socket_addrs().map(|mut addrs| addrs.next())
+                    target.to_socket_addrs().map(Iterator::collect::<Vec<_>>)
                 })
                 .await;
                 match found {
-                    Ok(Some(addr)) => addr,
-                    Ok(None) => return Err(ClientError::Resolve(io::ErrorKind::NotFound.into())),
+                    Ok(addrs) if !addrs.is_empty() => addrs,
+                    Ok(_) => return Err(ClientError::Resolve(io::ErrorKind::NotFound.into())),
                     Err(error) => return Err(ClientError::Resolve(error)),
                 }
             }
@@ -382,9 +382,21 @@ impl Client {
             None
         };
         let connect = async {
-            let tcp = TcpStream::connect(addr)
-                .await
-                .map_err(ClientError::Connect)?;
+            // A name may resolve to addresses the server does not listen
+            // on, `localhost` to `::1` before `127.0.0.1` for one: try
+            // each in turn.
+            let mut last = io::Error::from(io::ErrorKind::NotFound);
+            let mut connected = None;
+            for addr in addrs {
+                match TcpStream::connect(addr).await {
+                    Ok(tcp) => {
+                        connected = Some(tcp);
+                        break;
+                    }
+                    Err(error) => last = error,
+                }
+            }
+            let tcp = connected.ok_or(ClientError::Connect(last))?;
             let _ = tcp.set_nodelay(true);
             match tls {
                 None => Ok(Io::Plain(tcp)),
