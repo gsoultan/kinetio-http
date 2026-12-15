@@ -86,7 +86,7 @@ impl TestServer {
         }
     }
 
-    fn start_with<S, F>(
+    pub fn start_with<S, F>(
         config: Config,
         tls: Option<Arc<tachyon::tls::ServerConfig>>,
         make: F,

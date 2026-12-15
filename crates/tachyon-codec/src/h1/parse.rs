@@ -344,7 +344,7 @@ fn origin_form(target: &[u8], at: usize, method: Method) -> Result<(usize, usize
     Ok((at + scheme_len + slash, end))
 }
 
-fn parse_content_length(value: &[u8]) -> Result<usize, ParseError> {
+pub(super) fn parse_content_length(value: &[u8]) -> Result<usize, ParseError> {
     if value.is_empty() {
         return Err(ParseError::Malformed);
     }

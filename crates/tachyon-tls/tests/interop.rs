@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-use tachyon_tls::{Error, ServerConfig, ServerConnection};
+use tachyon_tls::{Connection, Error, ServerConfig};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -32,8 +32,8 @@ fn config() -> ServerConfig {
         .unwrap()
 }
 
-fn connection() -> ServerConnection {
-    ServerConnection::new(&config()).unwrap()
+fn connection() -> Connection {
+    Connection::server(&config()).unwrap()
 }
 
 /// What one served connection ended with.
@@ -307,5 +307,16 @@ fn rejects_what_is_not_tls() {
         assert!(tls.plaintext().is_empty());
         // The failure is permanent.
         assert!(tls.read_tls(b"more").is_err());
+    }
+}
+
+#[test]
+fn client_roots_load() {
+    let ca = std::fs::read_to_string(fixture("ca.pem")).unwrap();
+    assert!(tachyon_tls::ClientConfig::with_roots_pem(&ca).is_ok());
+    assert!(tachyon_tls::ClientConfig::with_roots_pem("no certificates here").is_err());
+    // Wherever the system keeps a bundle, it loads.
+    if std::path::Path::new("/etc/ssl/certs/ca-certificates.crt").exists() {
+        tachyon_tls::ClientConfig::system().unwrap();
     }
 }

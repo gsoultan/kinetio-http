@@ -23,6 +23,7 @@
 // Lets the derive macros' `::tachyon::json` paths resolve inside this crate.
 extern crate self as tachyon;
 
+mod compression;
 pub mod extract;
 mod router;
 pub mod sse;
@@ -34,6 +35,11 @@ pub use tachyon_core::{
     Response, StatusCode, Version,
 };
 pub use tachyon_io::{serve_h3_on, serve_on, serve_tls_on, Config, Server, Shutdown};
+
+/// An HTTP/1.1 client on the same runtime.
+pub mod client {
+    pub use tachyon_io::{Client, ClientBuilder, ClientError, ClientResponse, RequestBuilder};
+}
 pub use tachyon_service::{service_fn, Layer, Service, ServiceExt, ServiceFn};
 
 /// JSON reading and writing, with `#[derive(ToJson, FromJson)]`.
@@ -56,7 +62,7 @@ pub mod grpc {
 /// TLS 1.3: the certificate and key a server presents. Pass it to
 /// [`Server::with_tls`] or [`serve_tls_on`].
 pub mod tls {
-    pub use tachyon_tls::{ConfigError, ServerConfig};
+    pub use tachyon_tls::{ClientConfig, ConfigError, ServerConfig};
 }
 
 /// Timers on the current core's runtime.
@@ -72,9 +78,13 @@ pub mod stream {
 
 /// Middleware layers.
 pub mod layer {
+    pub use crate::compression::{Compression, CompressionService};
     pub use tachyon_io::{Timeout, TimeoutService};
     pub use tachyon_service::layer::*;
 }
 
 /// The sans-I/O protocol code, for users who want only the codecs.
 pub use tachyon_codec as codec;
+
+/// DEFLATE and gzip, for bodies compressed by hand.
+pub use tachyon_compress as compress;

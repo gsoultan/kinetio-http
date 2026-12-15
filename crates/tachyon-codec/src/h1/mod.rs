@@ -7,10 +7,12 @@
 //! `Content-Length` and `Transfer-Encoding`.
 
 mod chunked;
+mod client;
 mod encode;
 mod parse;
 
 pub use chunked::{decode_chunked, ChunkDecoder, Decoded};
+pub use client::{encode_request_head, parse_response_head, ResponseFraming, ResponseHead, Url};
 pub use encode::{
     encode_chunk, encode_head, encode_last_chunk, encode_stream_head, encode_upgrade_head, CONTINUE,
 };
