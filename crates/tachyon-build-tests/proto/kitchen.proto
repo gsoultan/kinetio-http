@@ -1,0 +1,71 @@
+/* Every proto3 feature the generator supports, in one place. */
+syntax = "proto3";
+
+package kitchen;
+
+import "nested/common.proto";
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/struct.proto";
+import "google/protobuf/wrappers.proto";
+
+option java_package = "com.example.kitchen";
+
+message Sink {
+  double f_double = 1;
+  float f_float = 2;
+  int32 f_int32 = 3;
+  int64 f_int64 = 4;
+  uint32 f_uint32 = 5;
+  uint64 f_uint64 = 6;
+  sint32 f_sint32 = 7;
+  sint64 f_sint64 = 8;
+  fixed32 f_fixed32 = 9;
+  fixed64 f_fixed64 = 10;
+  sfixed32 f_sfixed32 = 11;
+  sfixed64 f_sfixed64 = 12;
+  bool f_bool = 13;
+  string f_string = 14;
+  bytes f_bytes = 15;
+
+  optional int32 maybe = 16;
+  repeated sint64 many = 17 [packed = true];
+  repeated string names = 18;
+  repeated bytes blobs = 19;
+  kitchen.common.Color color = 20;
+  repeated .kitchen.common.Color colors = 21;
+  common.Tag tag = 22;
+  repeated common.Tag tags = 23;
+
+  map<string, int64> counts = 24;
+  map<sint32, common.Tag> by_id = 25;
+  map<fixed64, common.Color> by_code = 26;
+
+  oneof choice {
+    string text = 30;
+    sint32 number = 31;
+    Inner inner = 32;
+    Sink recursive = 33;
+  }
+
+  Inner.Deeper deeper = 34;
+  Sink child = 35;
+  google.protobuf.Timestamp at = 36;
+  google.protobuf.Struct meta = 37;
+  google.protobuf.Int32Value wrapped = 38;
+  string type = 39;
+
+  message Inner {
+    enum Mode { MODE_UNKNOWN = 0; MODE_ON = 1; MODE_OFF = 2; }
+    Mode mode = 1;
+    message Deeper { repeated Mode modes = 1; }
+  }
+
+  reserved 40 to 45;
+  reserved "old";
+}
+
+service Kitchen {
+  rpc Ping(google.protobuf.Empty) returns (google.protobuf.Empty);
+  rpc Echo(Sink) returns (Sink);
+}

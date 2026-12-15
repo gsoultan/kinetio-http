@@ -25,6 +25,19 @@ extern crate self as tachyon;
 
 mod compression;
 pub mod extract;
+
+/// Include the code `tachyon-build` generated in `build.rs`: one module
+/// per protobuf package, with its messages, enums and services. Use it
+/// once, at the root of a module.
+#[macro_export]
+macro_rules! include_protos {
+    () => {
+        ::core::include!(::core::concat!(
+            ::core::env!("OUT_DIR"),
+            "/tachyon_protos.rs"
+        ));
+    };
+}
 mod router;
 pub mod sse;
 pub mod ws;

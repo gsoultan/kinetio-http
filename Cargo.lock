@@ -212,6 +212,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tachyon-build"
+version = "0.1.0"
+
+[[package]]
+name = "tachyon-build-tests"
+version = "0.1.0"
+dependencies = [
+ "kinetio",
+ "tachyon",
+ "tachyon-build",
+]
+
+[[package]]
 name = "tachyon-codec"
 version = "0.1.0"
 dependencies = [

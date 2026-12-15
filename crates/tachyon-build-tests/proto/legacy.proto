@@ -1,0 +1,16 @@
+syntax = "proto2";
+
+package legacy;
+
+message Old {
+  required string id = 1;
+  optional int32 count = 2 [default = 7];
+  repeated int32 values = 3;
+  optional Kind kind = 4;
+  enum Kind { A = 1; B = 2; }
+  extensions 100 to max;
+}
+
+extend Old {
+  optional string extra = 100;
+}

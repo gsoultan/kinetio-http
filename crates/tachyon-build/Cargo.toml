@@ -1,0 +1,13 @@
+[package]
+name = "tachyon-build"
+description = "Generate tachyon messages and gRPC services from .proto files, in build.rs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

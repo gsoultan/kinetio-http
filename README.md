@@ -107,9 +107,63 @@ Unary, server streaming, client streaming and bidirectional calls are
 supported, as is the standard `grpc.health.v1.Health` service
 (`tachyon::grpc::Health`). A `grpc-timeout` deadline or a reset from the
 caller drops the handler. The test suite runs grpc-go against a tachyon
-server. Message compression, code generation from `.proto` files,
-reflection and gRPC-Web are not built yet; services are written by hand as
-above.
+server.
+
+### Code generation from `.proto` files
+
+`tachyon-build` reads proto2 and proto3 files with its own parser and
+writes the messages, enums, oneofs and services, as tonic-build does for
+tonic. In `build.rs`:
+
+```rust
+fn main() {
+    tachyon_build::compile_protos("proto/routeguide.proto").unwrap();
+}
+```
+
+Then include the result and implement the generated trait:
+
+```rust
+tachyon::include_protos!();
+use routeguide::{Feature, Point, RouteGuide, RouteGuideServer};
+
+struct Guide;
+
+impl RouteGuide for Guide {
+    async fn get_feature(&self, _meta: Request<'_>, p: Point) -> Result<Feature, Status> {
+        Ok(Feature { name: "here".into(), location: Some(p) })
+    }
+    // ... list_features, record_route, route_chat
+}
+
+let app = Routes::new().add_service(RouteGuideServer(Guide));
+```
+
+Each package is a module, each message a struct with public fields,
+nested types live in a module named after their message, and a message
+that contains itself is boxed. The usual well-known types
+(`google/protobuf/empty.proto`, `timestamp`, `duration`, `wrappers`,
+`any`, `field_mask`, `struct`) can be imported without being on the
+include path. The tests compile the same files with protocompile in Go and
+check that every field type and all four call shapes agree through
+grpc-go.
+
+### Reflection
+
+`tachyon::grpc::Reflection` serves `grpc.reflection.v1` (and `v1alpha`)
+from the `FILE_DESCRIPTOR_SET` that `tachyon-build` generates, so grpcurl
+and similar tools can list and call services without the `.proto` files:
+
+```rust
+let reflection = Reflection::new(&[FILE_DESCRIPTOR_SET]).unwrap();
+let app = Routes::new()
+    .add_service(RouteGuideServer(Guide))
+    .add_service(reflection.v1alpha())
+    .add_service(reflection);
+```
+
+The descriptors match protoc's, field for field, apart from file and
+field options. gRPC-Web is not built yet.
 
 ## TLS
 
@@ -220,7 +274,8 @@ been measured; HTTP/2 and HTTP/3 have not.
 | `tachyon-json` | JSON reader, writer and `Value` | std |
 | `tachyon-macros` | JSON and protobuf derives on `proc_macro` alone | none |
 | `tachyon-protobuf` | Protobuf wire format and field codecs | std |
-| `tachyon-grpc` | gRPC framing, status, call shapes, routing, health | core, service, io, protobuf |
+| `tachyon-grpc` | gRPC framing, status, call shapes, routing, health, reflection | core, service, io, protobuf |
+| `tachyon-build` | `.proto` parser and code generator, for `build.rs` | none |
 | `tachyon-tls` | Sans-I/O wrapper around rustls, for servers and clients | rustls |
 | `tachyon` | Router, extractors and the public facade | all of the above |
 

@@ -1,0 +1,15 @@
+syntax = "proto3";
+
+package kitchen.common;
+
+enum Color {
+  COLOR_UNSPECIFIED = 0;
+  COLOR_RED = 1;
+  COLOR_GREEN = 2;
+  COLOR_BLUE = -3;
+}
+
+message Tag {
+  string key = 1;
+  string value = 2;
+}

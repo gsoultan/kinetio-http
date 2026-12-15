@@ -14,10 +14,12 @@
 
 mod call;
 mod health;
+mod reflection;
 mod routes;
 mod status;
 
 pub use call::{Call, Sink, Streaming};
 pub use health::Health;
+pub use reflection::{Reflection, ReflectionV1Alpha};
 pub use routes::{Cons, Dispatch, GrpcService, Nil, NotFound, Routes};
 pub use status::{Code, Status};
