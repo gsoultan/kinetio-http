@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/gsoultan/tachyon"
+
+# kinetio is the only dependency of the whole workspace, and only
+# `tachyon-io` (plus the `tachyon` facade's tests) may name it.
+[workspace.dependencies]
+kinetio = { git = "https://github.com/gsoultan/kinetio" }
+tachyon-core = { path = "crates/tachyon-core", version = "0.1.0" }
+tachyon-codec = { path = "crates/tachyon-codec", version = "0.1.0" }
+tachyon-service = { path = "crates/tachyon-service", version = "0.1.0" }
+tachyon-io = { path = "crates/tachyon-io", version = "0.1.0" }
+
+[workspace.lints.rust]
+missing_docs = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+
+# Library code must not be able to panic on the request path.
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "unwind"

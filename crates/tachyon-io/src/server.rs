@@ -1,0 +1,229 @@
+use std::cell::Cell;
+use std::future::{poll_fn, Future};
+use std::io;
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::pin::pin;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::task::Poll;
+use std::time::{Duration, Instant};
+
+use kinetio::net::TcpListener;
+use tachyon_service::Service;
+
+use crate::conn;
+
+/// How often an accept loop checks its [`Shutdown`] handle.
+const SHUTDOWN_POLL: Duration = Duration::from_millis(100);
+
+/// Pause after `accept` fails, for example when out of file descriptors.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Limits and timeouts for a server.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct Config {
+    /// Most bytes in a request line plus headers. Default 16 KiB.
+    pub max_head_size: usize,
+    /// Most bytes in a request body. Default 1 MiB.
+    pub max_body_size: usize,
+    /// How long an idle keep-alive connection may wait for its next
+    /// request. Default 75 s.
+    pub keep_alive_timeout: Duration,
+    /// How long a client may take to send one whole request, from its first
+    /// byte. Default 30 s.
+    pub request_timeout: Duration,
+    /// How long shutdown waits for requests in flight. Default 5 s.
+    pub shutdown_grace: Duration,
+    /// Initial size of each connection's read buffer. Default 8 KiB.
+    pub read_buffer_size: usize,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            max_head_size: 16 * 1024,
+            max_body_size: 1024 * 1024,
+            keep_alive_timeout: Duration::from_secs(75),
+            request_timeout: Duration::from_secs(30),
+            shutdown_grace: Duration::from_secs(5),
+            read_buffer_size: 8 * 1024,
+        }
+    }
+}
+
+/// Asks a running server to stop. Cloneable and usable from any thread.
+#[derive(Clone, Debug, Default)]
+pub struct Shutdown(Arc<AtomicBool>);
+
+impl Shutdown {
+    /// A handle that has not been triggered.
+    #[must_use]
+    pub fn new() -> Shutdown {
+        Shutdown::default()
+    }
+
+    /// Stop accepting connections, let requests in flight finish (up to
+    /// [`Config::shutdown_grace`]), then return from `serve`.
+    pub fn shutdown(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// Whether [`Shutdown::shutdown`] has been called.
+    #[must_use]
+    pub fn is_shutdown(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// Per-core state shared by the accept loop and its connections.
+#[derive(Default)]
+pub(crate) struct CoreState {
+    /// Requests currently being handled or answered.
+    pub(crate) busy: Cell<usize>,
+    /// Set once shutdown starts; connections then close after their
+    /// current response.
+    pub(crate) draining: Cell<bool>,
+}
+
+/// An HTTP server that runs one copy of the application per core.
+#[derive(Debug)]
+#[must_use = "a server does nothing until `serve` is called"]
+pub struct Server {
+    addr: SocketAddr,
+    workers: usize,
+    config: Config,
+    shutdown: Option<Shutdown>,
+}
+
+impl Server {
+    /// Prepare a server for `addr`. The sockets are bound by
+    /// [`Server::serve`], one per core.
+    ///
+    /// # Errors
+    /// If `addr` does not resolve to an address.
+    pub fn bind(addr: impl ToSocketAddrs) -> io::Result<Server> {
+        let addr = addr.to_socket_addrs()?.next().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "address resolved to nothing")
+        })?;
+        Ok(Server {
+            addr,
+            workers: std::thread::available_parallelism().map_or(1, usize::from),
+            config: Config::default(),
+            shutdown: None,
+        })
+    }
+
+    /// Number of cores to run on. Defaults to all available; at least 1.
+    pub fn workers(mut self, workers: usize) -> Server {
+        self.workers = workers.max(1);
+        self
+    }
+
+    /// Replace the limits and timeouts.
+    pub fn config(mut self, config: Config) -> Server {
+        self.config = config;
+        self
+    }
+
+    /// Stop the server when `shutdown` is triggered.
+    pub fn with_shutdown(mut self, shutdown: Shutdown) -> Server {
+        self.shutdown = Some(shutdown);
+        self
+    }
+
+    /// Run until shut down. `make_service` is called once on every core, on
+    /// that core's thread, so the service it returns need not be `Send`.
+    ///
+    /// # Errors
+    /// If a runtime cannot start or a listener cannot bind.
+    pub fn serve<F, S>(self, make_service: F) -> io::Result<()>
+    where
+        F: Fn(usize) -> S + Sync,
+        S: Service + 'static,
+    {
+        let Server {
+            addr,
+            workers,
+            config,
+            shutdown,
+        } = self;
+        let (make_service, shutdown) = (&make_service, &shutdown);
+        let results = kinetio::Builder::new()
+            .workers(workers)
+            .run(move |core| async move {
+                let listener = TcpListener::bind_reuseport(addr)?;
+                serve_on(listener, make_service(core), config, shutdown.clone()).await
+            })?;
+        results.into_iter().collect()
+    }
+}
+
+/// Serve connections from `listener` on the current core until `shutdown`
+/// is triggered (forever if `None`).
+///
+/// This is the single-core building block behind [`Server::serve`]; use it
+/// to run tachyon inside a kinetio runtime you manage yourself.
+///
+/// # Errors
+/// Currently never; accept failures are retried after a short pause.
+pub async fn serve_on<S>(
+    listener: TcpListener,
+    service: S,
+    config: Config,
+    shutdown: Option<Shutdown>,
+) -> io::Result<()>
+where
+    S: Service + 'static,
+{
+    let service = Rc::new(service);
+    let state = Rc::new(CoreState::default());
+
+    // The tick only exists to notice a shutdown request; a server without a
+    // shutdown handle arms no timer and sleeps in the kernel while idle.
+    let mut tick = pin!(kinetio::time::sleep(SHUTDOWN_POLL));
+    loop {
+        let accepted = {
+            let mut accept = pin!(listener.accept());
+            poll_fn(|cx| {
+                if let Poll::Ready(result) = accept.as_mut().poll(cx) {
+                    return Poll::Ready(Some(result));
+                }
+                let Some(shutdown) = &shutdown else {
+                    return Poll::Pending;
+                };
+                loop {
+                    if shutdown.is_shutdown() {
+                        return Poll::Ready(None);
+                    }
+                    if tick.as_mut().poll(cx).is_pending() {
+                        return Poll::Pending;
+                    }
+                    tick.as_mut().reset(Instant::now() + SHUTDOWN_POLL);
+                }
+            })
+            .await
+        };
+        match accepted {
+            None => break,
+            Some(Ok((stream, peer))) => {
+                // Responses are written in one piece, so Nagle only adds delay.
+                let _ = stream.set_nodelay(true);
+                let (service, state) = (service.clone(), state.clone());
+                drop(kinetio::spawn(conn::serve(
+                    stream, peer, service, config, state,
+                )));
+            }
+            Some(Err(_)) => kinetio::time::sleep(ACCEPT_BACKOFF).await,
+        }
+    }
+
+    // Drain: connections close after the response they are working on.
+    state.draining.set(true);
+    let deadline = Instant::now() + config.shutdown_grace;
+    while state.busy.get() > 0 && Instant::now() < deadline {
+        kinetio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Ok(())
+}
