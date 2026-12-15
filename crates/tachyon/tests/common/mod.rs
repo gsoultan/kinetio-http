@@ -1,0 +1,158 @@
+//! A test server on its own thread and a minimal blocking HTTP client.
+
+#![allow(
+    dead_code,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use tachyon::{serve_on, Config, Service, Shutdown};
+
+pub struct TestServer {
+    pub addr: SocketAddr,
+    pub shutdown: Shutdown,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl TestServer {
+    /// Run `make()` on a single-core kinetio runtime in a new thread.
+    pub fn start<S, F>(config: Config, make: F) -> TestServer
+    where
+        S: Service + 'static,
+        F: FnOnce() -> S + Send + 'static,
+    {
+        let shutdown = Shutdown::new();
+        let handle = shutdown.clone();
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let runtime = kinetio::Runtime::new().unwrap();
+            runtime.block_on(async move {
+                let listener = kinetio::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                tx.send(listener.local_addr().unwrap()).unwrap();
+                serve_on(listener, make(), config, Some(handle))
+                    .await
+                    .unwrap();
+            });
+        });
+        let addr = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        TestServer {
+            addr,
+            shutdown,
+            thread: Some(thread),
+        }
+    }
+
+    pub fn connect(&self) -> Client {
+        Client::connect(self.addr)
+    }
+
+    /// Trigger shutdown and wait for the server thread to finish.
+    pub fn stop(mut self) {
+        self.shutdown.shutdown();
+        self.thread.take().unwrap().join().unwrap();
+    }
+}
+
+impl Drop for TestServer {
+    fn drop(&mut self) {
+        self.shutdown.shutdown();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Reply {
+    pub status: u16,
+    pub head: String,
+    pub body: Vec<u8>,
+}
+
+impl Reply {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.head.lines().skip(1).find_map(|line| {
+            let (n, v) = line.split_once(':')?;
+            n.eq_ignore_ascii_case(name).then(|| v.trim())
+        })
+    }
+
+    pub fn text(&self) -> &str {
+        std::str::from_utf8(&self.body).unwrap()
+    }
+}
+
+pub struct Client {
+    pub stream: TcpStream,
+    pending: Vec<u8>,
+}
+
+impl Client {
+    pub fn connect(addr: SocketAddr) -> Client {
+        let stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        stream.set_nodelay(true).unwrap();
+        Client {
+            stream,
+            pending: Vec::new(),
+        }
+    }
+
+    pub fn send(&mut self, bytes: &[u8]) {
+        self.stream.write_all(bytes).unwrap();
+    }
+
+    fn fill(&mut self) -> usize {
+        let mut chunk = [0u8; 4096];
+        let n = self.stream.read(&mut chunk).unwrap_or(0);
+        self.pending.extend_from_slice(&chunk[..n]);
+        n
+    }
+
+    /// Read one response. `head_only` is for responses to HEAD.
+    pub fn read_reply(&mut self, head_only: bool) -> Reply {
+        let head_end = loop {
+            if let Some(p) = self.pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                break p + 4;
+            }
+            assert!(self.fill() > 0, "connection closed before a response head");
+        };
+        let head = String::from_utf8(self.pending[..head_end].to_vec()).unwrap();
+        let status: u16 = head[9..12].parse().unwrap();
+        let mut reply = Reply {
+            status,
+            head,
+            body: Vec::new(),
+        };
+        let length: usize = reply
+            .header("content-length")
+            .map_or(0, |v| v.parse().unwrap());
+        let body_len = if head_only { 0 } else { length };
+        while self.pending.len() < head_end + body_len {
+            assert!(self.fill() > 0, "connection closed inside a response body");
+        }
+        reply.body = self.pending[head_end..head_end + body_len].to_vec();
+        self.pending.drain(..head_end + body_len);
+        reply
+    }
+
+    pub fn request(&mut self, bytes: &[u8]) -> Reply {
+        self.send(bytes);
+        self.read_reply(false)
+    }
+
+    /// Whether the server has closed the connection (no further bytes).
+    pub fn is_closed(&mut self) -> bool {
+        self.pending.is_empty() && self.fill() == 0
+    }
+}

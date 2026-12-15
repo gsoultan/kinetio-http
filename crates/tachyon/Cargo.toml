@@ -1,0 +1,20 @@
+[package]
+name = "tachyon"
+description = "A thread-per-core HTTP framework on the kinetio runtime."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tachyon-core.workspace = true
+tachyon-codec.workspace = true
+tachyon-service.workspace = true
+tachyon-io.workspace = true
+
+[dev-dependencies]
+kinetio.workspace = true
+
+[lints]
+workspace = true

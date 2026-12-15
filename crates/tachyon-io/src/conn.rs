@@ -1,0 +1,319 @@
+//! The HTTP/1.1 connection driver: reads requests with kinetio, runs the
+//! service, writes responses.
+
+use std::future::{poll_fn, Future};
+use std::net::SocketAddr;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::pin::pin;
+use std::rc::Rc;
+use std::time::Instant;
+
+use kinetio::net::TcpStream;
+use tachyon_codec::h1::{
+    decode_chunked, encode_head, parse_head, BodyFraming, Head, Limits, ParseError, CONTINUE,
+    MAX_HEADERS,
+};
+use tachyon_core::{Body, HeaderIndex, Headers, Method, Request, Response, StatusCode};
+use tachyon_service::Service;
+
+use crate::server::{Config, CoreState};
+
+/// Bodies up to this size are copied next to the head and sent in one write.
+const INLINE_BODY: usize = 16 * 1024;
+
+/// Least free space in the read buffer before a read.
+const MIN_READ: usize = 2048;
+
+/// Read buffers that grew beyond this are shrunk between requests.
+const KEEP_CAPACITY: usize = 64 * 1024;
+
+enum ReadError {
+    /// The peer closed the connection or the read failed.
+    Closed,
+    /// The deadline passed.
+    TimedOut,
+}
+
+/// Why the connection stops reading requests.
+enum Stop {
+    /// Close without a response.
+    Close,
+    /// Answer with this status, then close.
+    Reject(StatusCode),
+}
+
+impl From<ParseError> for Stop {
+    fn from(e: ParseError) -> Stop {
+        Stop::Reject(e.status())
+    }
+}
+
+/// Counts a request in `CoreState::busy` while it is alive.
+struct Busy<'a>(&'a CoreState);
+
+impl<'a> Busy<'a> {
+    fn new(state: &'a CoreState) -> Busy<'a> {
+        state.busy.set(state.busy.get().saturating_add(1));
+        Busy(state)
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.busy.set(self.0.busy.get().saturating_sub(1));
+    }
+}
+
+struct Conn {
+    stream: TcpStream,
+    /// Bytes received and not yet consumed; requests are parsed in place.
+    buf: Vec<u8>,
+    /// Reused for every response head (and small bodies).
+    out: Vec<u8>,
+    config: Config,
+    limits: Limits,
+}
+
+impl Conn {
+    /// Read more bytes into `buf`, giving up at `deadline`.
+    async fn fill(&mut self, deadline: Instant) -> Result<(), ReadError> {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or(ReadError::TimedOut)?;
+        let mut buf = std::mem::take(&mut self.buf);
+        if buf.capacity() - buf.len() < MIN_READ {
+            buf.reserve(MIN_READ.max(buf.len()));
+        }
+        // On timeout the read is cancelled and kinetio frees the buffer once
+        // the kernel lets go of it; the connection is closed either way.
+        match kinetio::time::timeout(remaining, self.stream.read(buf)).await {
+            Ok((Ok(n), buf)) if n > 0 => {
+                self.buf = buf;
+                Ok(())
+            }
+            Ok(_) => Err(ReadError::Closed),
+            Err(_) => Err(ReadError::TimedOut),
+        }
+    }
+
+    async fn write(&mut self, out: Vec<u8>) -> (bool, Vec<u8>) {
+        let (result, out) = self.stream.write_all(out).await;
+        (result.is_ok(), out)
+    }
+
+    /// Send `response`. Returns whether the connection is still usable.
+    async fn respond(&mut self, response: Response, head_only: bool, keep_alive: bool) -> bool {
+        let (status, headers, body) = response.into_parts();
+        let mut out = std::mem::take(&mut self.out);
+        out.clear();
+        encode_head(
+            &mut out,
+            status,
+            &headers,
+            body.len(),
+            keep_alive,
+            &crate::date::now(),
+        );
+        let send_body = !head_only && !status.is_bodyless() && !body.is_empty();
+        if send_body && body.len() <= INLINE_BODY {
+            out.extend_from_slice(body.as_bytes());
+        }
+        let (mut ok, out) = self.write(out).await;
+        self.out = out;
+        if ok && send_body && body.len() > INLINE_BODY {
+            // Large bodies go to the kernel from their own memory, uncopied.
+            ok = match body {
+                Body::Static(bytes) => self.stream.write_all(bytes).await.0.is_ok(),
+                Body::Owned(bytes) => self.stream.write_all(bytes).await.0.is_ok(),
+                _ => true,
+            };
+        }
+        ok
+    }
+
+    /// Wait until `buf` holds a complete request head.
+    async fn read_head(
+        &mut self,
+        index: &mut [HeaderIndex; MAX_HEADERS],
+    ) -> Result<(Head, Instant), Stop> {
+        // An idle connection waits for the keep-alive timeout; once a
+        // request has started, the whole of it must arrive in time.
+        let mut deadline = None;
+        loop {
+            if !self.buf.is_empty() {
+                let started =
+                    *deadline.get_or_insert_with(|| Instant::now() + self.config.request_timeout);
+                if let Some(head) = parse_head(&self.buf, index, &self.limits)? {
+                    return Ok((head, started));
+                }
+            }
+            let until = deadline.unwrap_or_else(|| Instant::now() + self.config.keep_alive_timeout);
+            let idle = self.buf.is_empty();
+            match self.fill(until).await {
+                Ok(()) => {}
+                Err(ReadError::TimedOut) if !idle => {
+                    return Err(Stop::Reject(StatusCode::REQUEST_TIMEOUT))
+                }
+                Err(_) => return Err(Stop::Close),
+            }
+        }
+    }
+
+    /// Wait until the body described by `head` is in `buf`. Returns the
+    /// body's range and the total bytes the request occupies.
+    async fn read_body(
+        &mut self,
+        head: &Head,
+        deadline: Instant,
+    ) -> Result<((usize, usize), usize), Stop> {
+        let start = head.head_len;
+        let complete = match head.framing {
+            BodyFraming::None => true,
+            BodyFraming::Length(n) => self.buf.len() >= start.saturating_add(n),
+            BodyFraming::Chunked => false,
+        };
+        if head.expect_continue && !complete {
+            let (ok, _) = self.stream.write_all(CONTINUE).await;
+            if ok.is_err() {
+                return Err(Stop::Close);
+            }
+        }
+        match head.framing {
+            BodyFraming::None => Ok(((start, start), start)),
+            BodyFraming::Length(n) => {
+                let end = start.saturating_add(n);
+                while self.buf.len() < end {
+                    self.fill_body(deadline).await?;
+                }
+                Ok(((start, end), end))
+            }
+            BodyFraming::Chunked => {
+                // The raw encoding may be larger than the decoded body;
+                // bound it so tiny chunks cannot grow the buffer forever.
+                let raw_limit = self.limits.max_body.saturating_mul(2).saturating_add(4096);
+                loop {
+                    let raw = self.buf.get_mut(start..).unwrap_or(&mut []);
+                    if let Some(done) = decode_chunked(raw, self.limits.max_body)? {
+                        let end = start.saturating_add(done.body_len);
+                        return Ok(((start, end), start.saturating_add(done.consumed)));
+                    }
+                    if raw.len() > raw_limit {
+                        return Err(Stop::Reject(StatusCode::PAYLOAD_TOO_LARGE));
+                    }
+                    self.fill_body(deadline).await?;
+                }
+            }
+        }
+    }
+
+    async fn fill_body(&mut self, deadline: Instant) -> Result<(), Stop> {
+        self.fill(deadline).await.map_err(|e| match e {
+            ReadError::TimedOut => Stop::Reject(StatusCode::REQUEST_TIMEOUT),
+            ReadError::Closed => Stop::Close,
+        })
+    }
+
+    /// Drop the first `consumed` bytes, keeping any pipelined request.
+    fn consume(&mut self, consumed: usize) {
+        if consumed >= self.buf.len() {
+            self.buf.clear();
+        } else {
+            self.buf.drain(..consumed);
+        }
+        if self.buf.is_empty() && self.buf.capacity() > KEEP_CAPACITY {
+            self.buf = Vec::with_capacity(self.config.read_buffer_size);
+        }
+    }
+}
+
+/// Serve one connection until it closes.
+pub(crate) async fn serve<S: Service>(
+    stream: TcpStream,
+    peer: SocketAddr,
+    service: Rc<S>,
+    config: Config,
+    state: Rc<CoreState>,
+) {
+    let mut conn = Conn {
+        stream,
+        buf: Vec::with_capacity(config.read_buffer_size),
+        out: Vec::with_capacity(1024),
+        config,
+        limits: Limits {
+            max_head: config.max_head_size,
+            max_body: config.max_body_size,
+        },
+    };
+    let mut index = [HeaderIndex::default(); MAX_HEADERS];
+
+    loop {
+        if state.draining.get() {
+            return;
+        }
+        let request = async {
+            let (head, deadline) = conn.read_head(&mut index).await?;
+            let (body, consumed) = conn.read_body(&head, deadline).await?;
+            Ok::<_, Stop>((head, body, consumed))
+        }
+        .await;
+        let (head, body, consumed) = match request {
+            Ok(parts) => parts,
+            Err(Stop::Close) => return,
+            Err(Stop::Reject(status)) => {
+                let _busy = Busy::new(&state);
+                conn.respond(Response::new(status), false, false).await;
+                return;
+            }
+        };
+
+        let busy = Busy::new(&state);
+        let (response, panicked) = {
+            let target = conn
+                .buf
+                .get(head.target.0..head.target.1)
+                .and_then(|t| std::str::from_utf8(t).ok());
+            let head_bytes = conn.buf.get(..head.head_len).unwrap_or(&[]);
+            let headers = Headers::new(head_bytes, index.get(..head.header_count).unwrap_or(&[]));
+            let body = conn.buf.get(body.0..body.1).unwrap_or(&[]);
+            match target {
+                Some(target) => {
+                    let request = Request::new(head.method, target, head.version, headers, body)
+                        .with_peer(Some(peer));
+                    call(&*service, request).await
+                }
+                // Unreachable: the parser only accepts ASCII targets.
+                None => (Response::new(StatusCode::BAD_REQUEST), true),
+            }
+        };
+
+        // A panicking handler may have left shared state half-updated for
+        // this connection, so the connection is not reused.
+        let keep_alive = head.keep_alive && !panicked && !state.draining.get();
+        let ok = conn
+            .respond(response, head.method == Method::Head, keep_alive)
+            .await;
+        drop(busy);
+        if !ok || !keep_alive {
+            return;
+        }
+        conn.consume(consumed);
+    }
+}
+
+/// Run the service, turning a panic into `500 Internal Server Error`.
+/// Returns the response and whether the service panicked.
+async fn call<S: Service>(service: &S, request: Request<'_>) -> (Response, bool) {
+    let mut future = pin!(service.call(request));
+    let result = poll_fn(
+        |cx| match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
+            Ok(poll) => poll.map(Ok),
+            Err(_) => std::task::Poll::Ready(Err(())),
+        },
+    )
+    .await;
+    match result {
+        Ok(response) => (response, false),
+        Err(()) => (Response::new(StatusCode::INTERNAL_SERVER_ERROR), true),
+    }
+}

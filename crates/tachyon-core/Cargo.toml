@@ -1,0 +1,13 @@
+[package]
+name = "tachyon-core"
+description = "HTTP types shared by every tachyon crate: method, status, headers, request, response."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
