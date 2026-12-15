@@ -9,6 +9,7 @@
 )]
 
 use tachyon_crypto::aead::ChaCha20Poly1305;
+use tachyon_crypto::aes::{Aes128, Aes128Gcm};
 use tachyon_crypto::hash::{Hash, Sha256, Sha384, Sha512};
 use tachyon_crypto::hmac::Hmac;
 use tachyon_crypto::p256::{Signature, SigningKey, VerifyingKey};
@@ -140,11 +141,37 @@ fn differential_vectors() {
                 let other = SigningKey::from_bytes(&[7; 32]).unwrap().verifying_key();
                 assert!(!other.verify(&f[2], &theirs));
             }
+            "aes128" => {
+                let cipher = Aes128::new(&array(&f[0]));
+                assert_eq!(cipher.encrypt_block(&array(&f[1])), f[2][..]);
+            }
+            "aes128gcm" => {
+                let cipher = Aes128Gcm::new(&array(&f[0]));
+                let nonce = array(&f[1]);
+                let mut buf = b"prefix".to_vec();
+                buf.extend_from_slice(&f[3]);
+                cipher.seal(&nonce, &f[2], &mut buf, 6);
+                assert_eq!(&buf[6..], f[4]);
+
+                let mut sealed = f[4].clone();
+                assert_eq!(cipher.open(&nonce, &f[2], &mut sealed).unwrap(), f[3]);
+                for bit in [0, f[4].len() * 4, f[4].len() * 8 - 1] {
+                    let mut forged = f[4].clone();
+                    forged[bit / 8] ^= 1 << (bit % 8);
+                    let before = forged.clone();
+                    assert!(cipher.open(&nonce, &f[2], &mut forged).is_err());
+                    assert_eq!(forged, before);
+                }
+                let mut aad = f[2].clone();
+                aad.push(0);
+                assert!(cipher.open(&nonce, &aad, &mut f[4].clone()).is_err());
+                assert!(cipher.open(&nonce, &f[2], &mut [0u8; 15]).is_err());
+            }
             other => panic!("unknown vector kind {other}"),
         }
     }
     // Guard against a truncated or partly ignored file.
-    assert_eq!(counts.len(), 10, "{counts:?}");
+    assert_eq!(counts.len(), 12, "{counts:?}");
     assert!(counts.values().all(|&n| n >= 8), "{counts:?}");
 }
 
@@ -320,4 +347,15 @@ fn loads_private_keys() {
     for cut in 0..der.len() {
         assert!(SigningKey::from_pkcs8_der(&der[..cut]).is_err());
     }
+}
+
+/// FIPS 197, appendix C.1.
+#[test]
+fn aes128_fips_197() {
+    let key = unhex("000102030405060708090a0b0c0d0e0f");
+    let block = unhex("00112233445566778899aabbccddeeff");
+    assert_eq!(
+        Aes128::new(&array(&key)).encrypt_block(&array(&block))[..],
+        unhex("69c4e0d86a7b0430d8cdb78070b4c55a")
+    );
 }

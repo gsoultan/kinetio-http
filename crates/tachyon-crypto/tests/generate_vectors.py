@@ -131,3 +131,16 @@ for i in range(60):
     emit("ecdsa", d.to_bytes(32, "big"), sec1, message,
          r.to_bytes(32, "big") + s.to_bytes(32, "big"), encode_dss_signature(r, s),
          openssl_r.to_bytes(32, "big") + openssl_s.to_bytes(32, "big"))
+
+# AES-128: single blocks, then GCM.
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+for _ in range(100):
+    key, block = rand(16), rand(16)
+    encryptor = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
+    emit("aes128", key, block, encryptor.update(block) + encryptor.finalize())
+
+for n in list(range(0, 70)) + [255, 256, 257, 1200, 1500]:
+    key, nonce, aad, msg = rand(16), rand(12), rand(rng.randrange(0, 40)), rand(n)
+    emit("aes128gcm", key, nonce, aad, msg, AESGCM(key).encrypt(nonce, msg, aad))

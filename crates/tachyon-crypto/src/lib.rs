@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 pub mod aead;
+pub mod aes;
 pub mod chacha20;
 pub mod der;
 pub mod hash;
