@@ -60,6 +60,28 @@ pub fn encode_stream_head(
     head(out, status, headers, framing, keep_alive && chunked, date);
 }
 
+/// Append a `101 Switching Protocols` head. After it the connection is
+/// no longer HTTP: both sides send whatever the new protocol says. The
+/// `connection` and `upgrade` headers are the caller's to set.
+pub fn encode_upgrade_head(out: &mut Vec<u8>, headers: &HeaderList, date: &[u8; DATE_LEN]) {
+    out.extend_from_slice(b"HTTP/1.1 101 Switching Protocols\r\ndate: ");
+    out.extend_from_slice(date);
+    out.extend_from_slice(b"\r\n");
+    for (name, value) in headers.iter() {
+        if ["content-length", "date", "transfer-encoding"]
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+    out.extend_from_slice(b"\r\n");
+}
+
 /// Append one chunk of a chunked body. An empty `data` adds nothing,
 /// since an empty chunk would end the body.
 pub fn encode_chunk(out: &mut Vec<u8>, data: &[u8]) {

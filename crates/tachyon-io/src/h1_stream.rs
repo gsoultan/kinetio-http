@@ -10,8 +10,8 @@ use std::task::Poll;
 use std::time::Duration;
 
 use tachyon_codec::h1::{
-    encode_chunk, encode_head, encode_last_chunk, encode_stream_head, BodyFraming, ChunkDecoder,
-    CONTINUE,
+    encode_chunk, encode_head, encode_last_chunk, encode_stream_head, encode_upgrade_head,
+    BodyFraming, ChunkDecoder, CONTINUE,
 };
 use tachyon_core::{HeaderList, Request, StatusCode};
 use tachyon_service::stream::{exchange, Transport};
@@ -37,6 +37,10 @@ pub(crate) struct Mode {
     pub(crate) head_only: bool,
     /// The connection may serve another request afterwards.
     pub(crate) keep_alive: bool,
+    /// The client asked to switch protocols. Whatever it sends after its
+    /// request is then not HTTP, and goes to the handler as it comes
+    /// until the client closes.
+    pub(crate) upgrade: bool,
     /// How long one write may take.
     pub(crate) write_timeout: Duration,
 }
@@ -78,7 +82,8 @@ pub(crate) async fn serve<S: Service>(
 
     let (reader, writer, transport) = exchange();
     let mut handler = pin!(catch(service.call_stream(request, reader, writer)));
-    let mut inbound = pin!(read_body(stream, &transport, framing, rest));
+    let raw = mode.upgrade && framing == BodyFraming::None;
+    let mut inbound = pin!(read_body(stream, &transport, framing, raw, rest));
     let mut outbound = pin!(write_response(stream, &transport, mode));
     let mut handler_done = false;
     let mut received = None;
@@ -129,13 +134,17 @@ async fn read_body(
     stream: &Io,
     transport: &Transport,
     framing: BodyFraming,
+    raw: bool,
     mut buf: Vec<u8>,
 ) -> Result<Vec<u8>, Lost> {
     enum Left {
         Bytes(usize),
         Chunks(ChunkDecoder),
+        /// Everything, until the client closes.
+        Raw,
     }
     let mut left = match framing {
+        BodyFraming::None if raw => Left::Raw,
         BodyFraming::None => Left::Bytes(0),
         BodyFraming::Length(n) => Left::Bytes(n),
         BodyFraming::Chunked => Left::Chunks(ChunkDecoder::new()),
@@ -159,6 +168,11 @@ async fn read_body(
                         Ok(n)
                     }
                     Left::Chunks(decoder) => decoder.decode(&buf, into, budget),
+                    Left::Raw => {
+                        let n = buf.len().min(budget);
+                        into.extend_from_slice(buf.get(..n).unwrap_or(&[]));
+                        Ok(n)
+                    }
                 };
                 delivered = into.len() - before;
             });
@@ -173,6 +187,7 @@ async fn read_body(
         let done = match &left {
             Left::Bytes(left) => *left == 0,
             Left::Chunks(decoder) => decoder.is_done(),
+            Left::Raw => false,
         };
         if done {
             transport.end();
@@ -192,6 +207,12 @@ async fn read_body(
         }
         let (result, back) = stream.read(buf).await;
         buf = back;
+        if matches!((&left, &result), (Left::Raw, Ok(0))) {
+            // The client has said all it will; the handler may still
+            // have things to send.
+            transport.end();
+            return Ok(buf);
+        }
         if !matches!(result, Ok(n) if n > 0) {
             transport.close();
             return Err(Lost);
@@ -232,7 +253,13 @@ async fn write_response(stream: &Io, transport: &Transport, mode: Mode) -> Resul
             if let Some(head) = transport.take_head() {
                 head_sent = true;
                 let date = crate::date::now();
-                if head.end {
+                if head.status == StatusCode::SWITCHING_PROTOCOLS {
+                    // From here on the bytes are the new protocol's,
+                    // until one side closes.
+                    encode_upgrade_head(&mut out, &head.headers, &date);
+                    (body, chunked, delimited) = (true, false, false);
+                    finished = head.end;
+                } else if head.end {
                     encode_head(
                         &mut out,
                         head.status,

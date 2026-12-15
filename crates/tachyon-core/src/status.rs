@@ -22,6 +22,8 @@ macro_rules! statuses {
 statuses! {
     /// 100 Continue
     CONTINUE = 100, "Continue";
+    /// 101 Switching Protocols
+    SWITCHING_PROTOCOLS = 101, "Switching Protocols";
     /// 200 OK
     OK = 200, "OK";
     /// 201 Created
@@ -66,6 +68,8 @@ statuses! {
     UNSUPPORTED_MEDIA_TYPE = 415, "Unsupported Media Type";
     /// 422 Unprocessable Content
     UNPROCESSABLE_ENTITY = 422, "Unprocessable Content";
+    /// 426 Upgrade Required
+    UPGRADE_REQUIRED = 426, "Upgrade Required";
     /// 429 Too Many Requests
     TOO_MANY_REQUESTS = 429, "Too Many Requests";
     /// 431 Request Header Fields Too Large

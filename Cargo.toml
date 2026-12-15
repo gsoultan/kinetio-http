@@ -16,6 +16,9 @@ repository = "https://github.com/gsoultan/tachyon"
 [workspace.dependencies]
 kinetio = { git = "https://github.com/gsoultan/kinetio" }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+# The cryptography library rustls already uses, for the one hash the
+# WebSocket handshake needs.
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 tachyon-core = { path = "crates/tachyon-core", version = "0.1.0" }
 tachyon-codec = { path = "crates/tachyon-codec", version = "0.1.0" }
 tachyon-service = { path = "crates/tachyon-service", version = "0.1.0" }

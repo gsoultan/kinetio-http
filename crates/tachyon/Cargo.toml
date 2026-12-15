@@ -17,6 +17,7 @@ tachyon-protobuf.workspace = true
 tachyon-grpc.workspace = true
 tachyon-tls.workspace = true
 tachyon-macros.workspace = true
+aws-lc-rs.workspace = true
 
 [dev-dependencies]
 kinetio.workspace = true
