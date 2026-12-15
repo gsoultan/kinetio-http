@@ -9,7 +9,7 @@ use super::HpackError;
 const MAX_CODE_LEN: usize = 30;
 
 /// Number of bytes `input` takes when Huffman-coded.
-pub(super) fn encoded_len(input: &[u8]) -> usize {
+pub(crate) fn encoded_len(input: &[u8]) -> usize {
     let bits: usize = input
         .iter()
         .map(|&b| {
@@ -22,7 +22,7 @@ pub(super) fn encoded_len(input: &[u8]) -> usize {
 }
 
 /// Append the Huffman coding of `input` to `out`.
-pub(super) fn encode(input: &[u8], out: &mut Vec<u8>) {
+pub(crate) fn encode(input: &[u8], out: &mut Vec<u8>) {
     let mut acc: u64 = 0;
     let mut bits: u32 = 0;
     for &b in input {
@@ -48,7 +48,7 @@ pub(super) fn encode(input: &[u8], out: &mut Vec<u8>) {
 ///
 /// The code is canonical, so each bit either completes a code of the
 /// current length or extends it; no tree is needed.
-pub(super) fn decode(input: &[u8], out: &mut Vec<u8>) -> Result<(), HpackError> {
+pub(crate) fn decode(input: &[u8], out: &mut Vec<u8>) -> Result<(), HpackError> {
     let mut code: u32 = 0;
     let mut len: usize = 0;
     for &byte in input {

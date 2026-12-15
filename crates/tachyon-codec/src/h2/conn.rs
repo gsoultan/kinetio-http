@@ -9,17 +9,15 @@
 
 use std::collections::VecDeque;
 
-use tachyon_core::{
-    is_token_byte, is_value_byte, Body, HeaderIndex, HeaderList, Headers, Method, Response,
-    StatusCode,
-};
+use tachyon_core::{Body, HeaderList, Response, StatusCode};
 
 use super::frame::{
     self, flag, kind, setting, ErrorCode, FrameHeader, DEFAULT_MAX_FRAME, DEFAULT_WINDOW,
     HEADER_LEN, MAX_WINDOW, PREFACE,
 };
-use super::hpack::{Decoder, Encoder, HpackError, ENTRY_OVERHEAD};
+use super::hpack::{Decoder, Encoder};
 use crate::date::DATE_LEN;
+use crate::request::{FieldParser, Parsed, RequestBuf};
 
 /// The connection-level receive window kept open for the peer.
 const CONN_WINDOW: i64 = 1 << 20;
@@ -73,74 +71,6 @@ impl Default for Config {
             request_timeout_ms: 30_000,
             idle_timeout_ms: 75_000,
         }
-    }
-}
-
-/// A complete request, owned so it can outlive the frames it arrived in.
-/// Give it back with [`Connection::recycle`] to reuse its buffers.
-#[derive(Debug, Default)]
-pub struct RequestBuf {
-    stream: u32,
-    method: Option<Method>,
-    target: (u32, u32),
-    head: Vec<u8>,
-    index: Vec<HeaderIndex>,
-    body: Vec<u8>,
-}
-
-impl RequestBuf {
-    /// The stream the request arrived on; pass it to [`Connection::respond`].
-    #[must_use]
-    pub fn stream(&self) -> u32 {
-        self.stream
-    }
-
-    /// The request method.
-    #[must_use]
-    pub fn method(&self) -> Method {
-        self.method.unwrap_or(Method::Get)
-    }
-
-    /// The `:path` pseudo-header: path and optional query.
-    #[must_use]
-    pub fn target(&self) -> &str {
-        self.head
-            .get(self.target.0 as usize..self.target.1 as usize)
-            .and_then(|t| std::str::from_utf8(t).ok())
-            .unwrap_or("/")
-    }
-
-    /// The headers. `:authority` appears as `host`, and split `cookie`
-    /// fields are joined into one.
-    #[must_use]
-    pub fn headers(&self) -> Headers<'_> {
-        Headers::new(&self.head, &self.index)
-    }
-
-    /// The whole request body.
-    #[must_use]
-    pub fn body(&self) -> &[u8] {
-        &self.body
-    }
-
-    fn clear(&mut self) {
-        self.stream = 0;
-        self.method = None;
-        self.target = (0, 0);
-        self.head.clear();
-        self.index.clear();
-        self.body.clear();
-    }
-
-    fn push_header(&mut self, name: &[u8], value: &[u8]) {
-        let name_start = self.head.len() as u32;
-        self.head.extend_from_slice(name);
-        let value_start = self.head.len() as u32;
-        self.head.extend_from_slice(value);
-        self.index.push(HeaderIndex::new(
-            (name_start, value_start),
-            (value_start, self.head.len() as u32),
-        ));
     }
 }
 
@@ -224,18 +154,6 @@ enum BlockKind {
     Trailers,
     /// Its stream is gone or refused; decode it only to keep HPACK in sync.
     Discard,
-}
-
-/// How a request's header block turned out.
-enum Parsed {
-    Accept {
-        content_length: Option<u64>,
-        expect_continue: bool,
-    },
-    /// Malformed (RFC 9113 section 8.1.1): reset the stream.
-    Malformed,
-    /// Well-formed but refused with this status.
-    Reject(StatusCode),
 }
 
 /// The server side of an HTTP/2 connection.
@@ -1107,13 +1025,16 @@ impl Connection {
         let mut req = self.pool.pop().unwrap_or_default();
         req.clear();
         req.stream = id;
-        let parsed = parse_request(
-            &mut self.decoder,
-            block,
-            &mut req,
-            &mut self.scratch,
-            &self.config,
-        );
+        let parsed = {
+            let mut parser =
+                FieldParser::new(&mut req, &mut self.scratch, self.config.max_header_list);
+            self.decoder
+                .decode(block, |name, value| {
+                    parser.field(name, value);
+                    true
+                })
+                .map(|()| parser.finish())
+        };
         let mut stream = Stream {
             id,
             req: None,
@@ -1427,147 +1348,4 @@ fn format_usize(mut n: usize, digits: &mut [u8; 20]) -> &[u8] {
         }
     }
     digits.get(20 - used..).unwrap_or(b"0")
-}
-
-fn parse_u64(digits: &[u8]) -> Option<u64> {
-    if digits.is_empty() {
-        return None;
-    }
-    digits.iter().try_fold(0u64, |n, &b| {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        n.checked_mul(10)?.checked_add(u64::from(b - b'0'))
-    })
-}
-
-/// Decode a request's header block into `req`, validating it as RFC 9113
-/// section 8 requires. The block is always decoded to its end, so the
-/// HPACK table stays in sync even when the request is refused.
-fn parse_request(
-    decoder: &mut Decoder,
-    block: &[u8],
-    req: &mut RequestBuf,
-    cookie: &mut Vec<u8>,
-    config: &Config,
-) -> Result<Parsed, HpackError> {
-    let mut malformed = false;
-    let mut too_large = false;
-    let mut size = 0usize;
-    let mut seen_regular = false;
-    let mut method_seen = false;
-    let mut scheme_seen = false;
-    let mut path_seen = false;
-    let mut authority_seen = false;
-    let mut content_length: Option<u64> = None;
-    let mut expect_continue = false;
-    cookie.clear();
-
-    decoder.decode(block, |name, value| {
-        size = size.saturating_add(name.len() + value.len() + ENTRY_OVERHEAD);
-        if size > config.max_header_list {
-            too_large = true;
-        }
-        if too_large || malformed {
-            return true;
-        }
-        if !value.iter().all(|&b| is_value_byte(b))
-            || matches!(value.first(), Some(b' ' | b'\t'))
-            || matches!(value.last(), Some(b' ' | b'\t'))
-        {
-            malformed = true;
-            return true;
-        }
-        if name.first() == Some(&b':') {
-            let seen = match name {
-                b":method" => &mut method_seen,
-                b":scheme" => &mut scheme_seen,
-                b":path" => &mut path_seen,
-                b":authority" => &mut authority_seen,
-                _ => {
-                    malformed = true;
-                    return true;
-                }
-            };
-            if *seen || seen_regular {
-                malformed = true;
-                return true;
-            }
-            *seen = true;
-            match name {
-                b":method" => req.method = Method::from_bytes(value),
-                b":path" => {
-                    let valid = (value.first() == Some(&b'/') || value == b"*")
-                        && value.iter().all(|b| (0x21..=0x7e).contains(b));
-                    if !valid {
-                        malformed = true;
-                        return true;
-                    }
-                    let start = req.head.len() as u32;
-                    req.head.extend_from_slice(value);
-                    req.target = (start, req.head.len() as u32);
-                }
-                b":authority" => req.push_header(b"host", value),
-                _ => malformed |= value.is_empty(),
-            }
-            return true;
-        }
-        seen_regular = true;
-        let valid_name = !name.is_empty()
-            && name
-                .iter()
-                .all(|&b| is_token_byte(b) && !b.is_ascii_uppercase());
-        if !valid_name {
-            malformed = true;
-            return true;
-        }
-        match name {
-            b"connection" | b"keep-alive" | b"proxy-connection" | b"transfer-encoding"
-            | b"upgrade" => malformed = true,
-            b"te" if value != b"trailers" => malformed = true,
-            // `:authority` already became the host header.
-            b"host" if authority_seen => {}
-            b"cookie" => {
-                if !cookie.is_empty() {
-                    cookie.extend_from_slice(b"; ");
-                }
-                cookie.extend_from_slice(value);
-            }
-            b"content-length" => match (parse_u64(value), content_length) {
-                (Some(n), None) => {
-                    content_length = Some(n);
-                    req.push_header(name, value);
-                }
-                (Some(n), Some(previous)) if n == previous => {}
-                _ => malformed = true,
-            },
-            _ => {
-                expect_continue |= name == b"expect" && value.eq_ignore_ascii_case(b"100-continue");
-                req.push_header(name, value);
-            }
-        }
-        true
-    })?;
-
-    if !cookie.is_empty() && !too_large {
-        req.push_header(b"cookie", cookie);
-    }
-    if too_large {
-        return Ok(Parsed::Reject(StatusCode::HEADER_FIELDS_TOO_LARGE));
-    }
-    if malformed || !method_seen {
-        return Ok(Parsed::Malformed);
-    }
-    // Unknown methods, and CONNECT (which has its own pseudo-header rules
-    // and would need tunnelling), are refused.
-    if matches!(req.method, None | Some(Method::Connect)) {
-        return Ok(Parsed::Reject(StatusCode::NOT_IMPLEMENTED));
-    }
-    if !scheme_seen || !path_seen {
-        return Ok(Parsed::Malformed);
-    }
-    Ok(Parsed::Accept {
-        content_length,
-        expect_continue,
-    })
 }
