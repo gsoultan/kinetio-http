@@ -33,14 +33,19 @@ Run the example with `cargo run --release --example hello`.
   request timeout (408), idle keep-alive timeout.
 * A panicking handler becomes a `500`; the server keeps running.
 * Graceful shutdown that waits for requests in flight.
+* JSON from scratch: a strict RFC 8259 reader and writer with
+  `#[derive(ToJson, FromJson)]`, typed request access (`req.json()`,
+  `req.param_as()`, `req.query_as()`) and a `Json<T>` response.
+* Middleware as generic layers: `Timeout`, `ConcurrencyLimit`,
+  `SetResponseHeader`, `Trace`, `MapResponse`.
 * Zero heap allocations per request after warmup, checked by
   `crates/tachyon/tests/zero_alloc.rs`.
 
 ## Not built yet
 
-Typed extractors and JSON, middleware layers, streaming bodies, an HTTP
-client, HTTP/2, gRPC, TLS and HTTP/3. Until TLS lands, put a TLS-terminating
-proxy in front. No benchmarks against other frameworks have been run yet.
+Streaming bodies, an HTTP client, HTTP/2, gRPC, TLS and HTTP/3. Until TLS
+lands, put a TLS-terminating proxy in front. No benchmarks against other
+frameworks have been run yet.
 
 ## Crates
 
@@ -50,7 +55,9 @@ proxy in front. No benchmarks against other frameworks have been run yet.
 | `tachyon-codec` | Sans-I/O HTTP/1.1 parser, chunked decoder, encoder | core |
 | `tachyon-service` | `Service` and `Layer` traits without `Send` bounds | core |
 | `tachyon-io` | kinetio connection driver and server; the only crate that does I/O | core, codec, service, kinetio |
-| `tachyon` | Router and the public facade | all of the above |
+| `tachyon-json` | JSON reader, writer and `Value` | std |
+| `tachyon-macros` | `ToJson` / `FromJson` derives on `proc_macro` alone | none |
+| `tachyon` | Router, extractors and the public facade | all of the above |
 
 Every crate forbids `unsafe` except one module, `tachyon/src/router/slot.rs`,
 which reuses storage for type-erased handler futures and is tested under

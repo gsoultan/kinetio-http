@@ -9,6 +9,8 @@
 
 mod conn;
 mod date;
+mod layer;
 mod server;
 
+pub use layer::{Timeout, TimeoutService};
 pub use server::{serve_on, Config, Server, Shutdown};

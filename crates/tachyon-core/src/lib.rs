@@ -11,6 +11,7 @@ mod method;
 mod request;
 mod response;
 mod status;
+pub mod uri;
 
 pub use header::{Header, HeaderIndex, HeaderIter, Headers};
 pub use method::Method;

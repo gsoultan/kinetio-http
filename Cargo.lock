@@ -23,6 +23,8 @@ dependencies = [
  "tachyon-codec",
  "tachyon-core",
  "tachyon-io",
+ "tachyon-json",
+ "tachyon-macros",
  "tachyon-service",
 ]
 
@@ -46,6 +48,14 @@ dependencies = [
  "tachyon-core",
  "tachyon-service",
 ]
+
+[[package]]
+name = "tachyon-json"
+version = "0.1.0"
+
+[[package]]
+name = "tachyon-macros"
+version = "0.1.0"
 
 [[package]]
 name = "tachyon-service"
