@@ -22,6 +22,7 @@ tachyon-service = { path = "crates/tachyon-service", version = "0.1.0" }
 tachyon-io = { path = "crates/tachyon-io", version = "0.1.0" }
 tachyon-json = { path = "crates/tachyon-json", version = "0.1.0" }
 tachyon-quic = { path = "crates/tachyon-quic", version = "0.1.0" }
+tachyon-h3 = { path = "crates/tachyon-h3", version = "0.1.0" }
 tachyon-tls = { path = "crates/tachyon-tls", version = "0.1.0" }
 tachyon-grpc = { path = "crates/tachyon-grpc", version = "0.1.0" }
 tachyon-protobuf = { path = "crates/tachyon-protobuf", version = "0.1.0" }

@@ -49,8 +49,11 @@ impl std::fmt::Display for HpackError {
 impl std::error::Error for HpackError {}
 
 /// Read an integer with an `prefix_bits`-bit prefix (RFC 7541 section 5.1).
-/// Returns the value and the bytes used.
-fn decode_int(input: &[u8], prefix_bits: u8) -> Result<(usize, usize), HpackError> {
+/// Returns the value and the bytes used. QPACK uses the same encoding.
+///
+/// # Errors
+/// If the input ends early or the integer is too large.
+pub fn decode_int(input: &[u8], prefix_bits: u8) -> Result<(usize, usize), HpackError> {
     let mask = (1usize << prefix_bits) - 1;
     let first = usize::from(*input.first().ok_or(HpackError::Truncated)?) & mask;
     if first < mask {
@@ -74,7 +77,7 @@ fn decode_int(input: &[u8], prefix_bits: u8) -> Result<(usize, usize), HpackErro
 
 /// Write an integer with a `prefix_bits`-bit prefix; `flags` fills the
 /// bits above the prefix in the first byte.
-fn encode_int(out: &mut Vec<u8>, flags: u8, prefix_bits: u8, mut value: usize) {
+pub fn encode_int(out: &mut Vec<u8>, flags: u8, prefix_bits: u8, mut value: usize) {
     let mask = (1usize << prefix_bits) - 1;
     if value < mask {
         out.push(flags | value as u8);
@@ -259,6 +262,15 @@ impl Decoder {
         });
         self.size += size;
     }
+}
+
+/// Decode a Huffman-coded string (RFC 7541, appendix B), appending it to
+/// `out`. QPACK uses the same code.
+///
+/// # Errors
+/// If the input is not a valid encoding.
+pub fn huffman_decode(input: &[u8], out: &mut Vec<u8>) -> Result<(), HpackError> {
+    huffman::decode(input, out)
 }
 
 /// Read a string literal into `out`, returning the rest of the block.
