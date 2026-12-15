@@ -18,6 +18,7 @@ tachyon-codec = { path = "crates/tachyon-codec", version = "0.1.0" }
 tachyon-service = { path = "crates/tachyon-service", version = "0.1.0" }
 tachyon-io = { path = "crates/tachyon-io", version = "0.1.0" }
 tachyon-json = { path = "crates/tachyon-json", version = "0.1.0" }
+tachyon-crypto = { path = "crates/tachyon-crypto", version = "0.1.0" }
 tachyon-grpc = { path = "crates/tachyon-grpc", version = "0.1.0" }
 tachyon-protobuf = { path = "crates/tachyon-protobuf", version = "0.1.0" }
 tachyon-macros = { path = "crates/tachyon-macros", version = "0.1.0" }
