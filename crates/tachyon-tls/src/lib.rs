@@ -3,17 +3,18 @@
 //! rustls to the buffer-in, buffer-out shape the rest of tachyon uses,
 //! and stays free of I/O.
 //!
-//! TLS 1.3 and TLS 1.2 are served, with the cipher suites, key exchange
+//! TLS 1.3 and TLS 1.2 are spoken, with the cipher suites, key exchange
 //! groups and certificate types (ECDSA, Ed25519, RSA) rustls enables by
-//! default.
+//! default, on both sides: [`ServerConfig`] for serving and
+//! [`ClientConfig`] for connecting.
 
 #![forbid(unsafe_code)]
 
 mod config;
 mod conn;
 
-pub use config::{ConfigError, ServerConfig};
-pub use conn::ServerConnection;
+pub use config::{ClientConfig, ConfigError, ServerConfig};
+pub use conn::Connection;
 /// rustls itself, for what this wrapper does not cover.
 pub use rustls;
 /// Why a connection failed.

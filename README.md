@@ -167,12 +167,35 @@ What HTTP/3 does not do yet:
   1200 bytes), Retry or server push.
 * gRPC has only been tested over HTTP/2.
 
+## HTTP client
+
+```rust
+use tachyon::client::Client;
+
+let client = Client::new(); // one per core, kept and reused
+let response = client.get("https://example.com/").send().await?;
+println!("{} {:?}", response.status(), response.text());
+```
+
+An HTTP/1.1 client on the same runtime, over TCP or TLS (rustls, with the
+system's root certificates unless given others). Connections are kept
+and reused, a request that met a connection the server had closed is
+retried when that is safe, and every request has a deadline. It reads
+`Content-Length`, chunked and close-delimited bodies, skips interim
+responses, and can ask for and undo gzip. Tested against tachyon's own
+server and Go's `net/http`.
+
+It does not follow redirects, speak HTTP/2 or HTTP/3, go through proxies,
+or stream bodies: requests and responses are held in memory, the latter
+up to a limit. Name lookups use the system resolver on kinetio's
+blocking pool.
+
 ## Not built yet
 
-An HTTP client. Compression is gzip only (no Brotli or zstd) and covers
-buffered responses, not streamed ones. A
-request over HTTP/2 or HTTP/3 costs one task allocation, so the
-zero-allocation claim covers HTTP/1.1 over cleartext only.
+Compression is gzip only (no Brotli or zstd) and covers buffered
+responses, not streamed ones. The client speaks HTTP/1.1 only. A request
+over HTTP/2 or HTTP/3 costs one task allocation, so the zero-allocation
+claim covers HTTP/1.1 over cleartext only.
 
 ## Performance
 
@@ -192,13 +215,13 @@ been measured; HTTP/2 and HTTP/3 have not.
 | `tachyon-service` | `Service` and `Layer` traits without `Send` bounds | core |
 | `tachyon-quic` | Sans-I/O QUIC transport: packets, streams, loss recovery | rustls |
 | `tachyon-h3` | Sans-I/O HTTP/3 connection and QPACK | core, codec, quic |
-| `tachyon-io` | kinetio connection drivers and server; the only crate that does I/O | core, codec, service, tls, quic, h3, kinetio |
+| `tachyon-io` | kinetio connection drivers, server and client; the only crate that does I/O | core, codec, compress, service, tls, quic, h3, kinetio |
 | `tachyon-compress` | DEFLATE and gzip, both directions | std |
 | `tachyon-json` | JSON reader, writer and `Value` | std |
 | `tachyon-macros` | JSON and protobuf derives on `proc_macro` alone | none |
 | `tachyon-protobuf` | Protobuf wire format and field codecs | std |
 | `tachyon-grpc` | gRPC framing, status, call shapes, routing, health | core, service, io, protobuf |
-| `tachyon-tls` | Sans-I/O wrapper around rustls | rustls |
+| `tachyon-tls` | Sans-I/O wrapper around rustls, for servers and clients | rustls |
 | `tachyon` | Router, extractors and the public facade | all of the above |
 
 Every crate forbids `unsafe` except one module, `tachyon/src/router/slot.rs`,

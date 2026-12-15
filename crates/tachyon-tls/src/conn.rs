@@ -2,47 +2,67 @@
 
 use std::io::{Read, Write};
 
-use crate::ServerConfig;
+use rustls::pki_types::ServerName;
 
-/// A server's side of one TLS connection, free of I/O.
+use crate::{ClientConfig, ServerConfig};
+
+/// One TLS connection, the server's side or the client's, free of I/O.
 ///
 /// Feed bytes from the network to [`read_tls`](Self::read_tls); send what
 /// accumulates in [`outgoing`](Self::outgoing); take decrypted data from
 /// [`plaintext`](Self::plaintext); encrypt data to send with
 /// [`write`](Self::write).
-pub struct ServerConnection {
-    tls: rustls::ServerConnection,
+pub struct Connection {
+    tls: rustls::Connection,
     outgoing: Vec<u8>,
     plaintext: Vec<u8>,
     peer_closed: bool,
     failed: bool,
 }
 
-impl std::fmt::Debug for ServerConnection {
+impl std::fmt::Debug for Connection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ServerConnection")
+        f.debug_struct("Connection")
             .field("handshaking", &self.is_handshaking())
             .finish_non_exhaustive()
     }
 }
 
-impl ServerConnection {
-    /// A connection waiting for the client's first bytes.
+impl Connection {
+    /// A server's connection, waiting for the client's first bytes.
     ///
     /// # Errors
     /// If `config` cannot serve connections.
-    pub fn new(config: &ServerConfig) -> Result<ServerConnection, rustls::Error> {
-        let mut tls = rustls::ServerConnection::new(config.rustls().clone())?;
+    pub fn server(config: &ServerConfig) -> Result<Connection, rustls::Error> {
+        let tls = rustls::ServerConnection::new(config.rustls().clone())?;
+        Ok(Connection::wrap(tls.into()))
+    }
+
+    /// A client's connection to `host`, whose certificate must name it.
+    /// Its first flight is ready in [`outgoing`](Self::outgoing) at once.
+    ///
+    /// # Errors
+    /// If `host` is neither a DNS name nor an IP address.
+    pub fn client(config: &ClientConfig, host: &str) -> Result<Connection, rustls::Error> {
+        let name = ServerName::try_from(host.to_owned())
+            .map_err(|_| rustls::Error::General(format!("not a server name: {host}")))?;
+        let tls = rustls::ClientConnection::new(config.rustls().clone(), name)?;
+        let mut connection = Connection::wrap(tls.into());
+        connection.collect_outgoing();
+        Ok(connection)
+    }
+
+    fn wrap(mut tls: rustls::Connection) -> Connection {
         // Whatever is written is moved to `outgoing` at once, so rustls
         // never holds more than one call's worth.
         tls.set_buffer_limit(None);
-        Ok(ServerConnection {
+        Connection {
             tls,
             outgoing: Vec::new(),
             plaintext: Vec::new(),
             peer_closed: false,
             failed: false,
-        })
+        }
     }
 
     /// Whether the handshake is still in progress.
@@ -57,10 +77,14 @@ impl ServerConnection {
         self.tls.alpn_protocol()
     }
 
-    /// The host name the client asked for with SNI, if it sent one.
+    /// On a server, the host name the client asked for with SNI, if it
+    /// sent one.
     #[must_use]
     pub fn server_name(&self) -> Option<&str> {
-        self.tls.server_name()
+        match &self.tls {
+            rustls::Connection::Server(server) => server.server_name(),
+            rustls::Connection::Client(_) => None,
+        }
     }
 
     /// Whether the peer has said it will send nothing more.
