@@ -12,9 +12,7 @@ use std::collections::VecDeque;
 
 use tables::STATIC_TABLE;
 
-/// Per-entry overhead HPACK adds when sizing table entries and header
-/// lists (RFC 7541 section 4.1).
-pub const ENTRY_OVERHEAD: usize = 32;
+pub use crate::request::ENTRY_OVERHEAD;
 
 /// Why a header block could not be decoded. Any of these is a connection
 /// error of type `COMPRESSION_ERROR`.

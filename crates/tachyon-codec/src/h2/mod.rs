@@ -8,4 +8,5 @@ mod conn;
 pub mod frame;
 pub mod hpack;
 
-pub use conn::{Config, Connection, Event, RequestBuf};
+pub use crate::request::RequestBuf;
+pub use conn::{Config, Connection, Event};
