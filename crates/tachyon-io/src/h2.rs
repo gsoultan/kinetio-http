@@ -3,8 +3,8 @@
 //!
 //! The connection's task both reads and writes. Requests run in their own
 //! tasks, so a slow handler never holds up the streams next to it; when
-//! one finishes it hands its response to the state machine and wakes the
-//! connection's task to write it.
+//! one has something to say it wakes the connection's task, which passes
+//! it on to the state machine and writes what comes out.
 
 use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
@@ -16,8 +16,10 @@ use std::time::{Duration, Instant};
 
 use kinetio::net::TcpStream;
 use kinetio::JoinHandle;
+use tachyon_codec::h2::frame::ErrorCode;
 use tachyon_codec::h2::{self, Connection, Event, RequestBuf};
 use tachyon_core::{Method, Request, Version};
+use tachyon_service::stream::{exchange, BodyReader, ResponseWriter, Transport};
 use tachyon_service::Service;
 
 use crate::server::{Config, CoreState};
@@ -28,18 +30,27 @@ const MIN_READ: usize = 4096;
 /// Initial read buffer: one full frame and then some.
 const READ_BUFFER: usize = 32 * 1024;
 
+/// A streamed response is held back in its handler while the state
+/// machine has this much of it queued.
+const STREAM_HIGH_WATER: usize = 64 * 1024;
+
+/// A request being handled.
+struct Handler {
+    stream: u32,
+    task: JoinHandle<()>,
+    /// The driver's end of the exchange, for a streamed request.
+    transport: Option<Rc<Transport>>,
+}
+
 struct Shared {
     conn: Connection,
     /// Wakes the connection's task.
     waker: Option<Waker>,
-    /// The state machine may have something to send.
-    dirty: bool,
     /// A write is in flight.
     writing: bool,
     /// Whether this connection is counted in `CoreState::busy`.
     counted: bool,
-    /// The task of every request being handled.
-    handlers: Vec<(u32, JoinHandle<()>)>,
+    handlers: Vec<Handler>,
 }
 
 impl Shared {
@@ -58,11 +69,56 @@ impl Shared {
         }
     }
 
-    fn wake(&mut self) {
-        self.dirty = true;
+    fn wake(&self) {
         if let Some(waker) = &self.waker {
             waker.wake_by_ref();
         }
+    }
+
+    fn transport(&self, stream: u32) -> Option<&Rc<Transport>> {
+        self.handlers
+            .iter()
+            .find(|h| h.stream == stream)
+            .and_then(|h| h.transport.as_ref())
+    }
+
+    /// Move what the streamed handlers have read and written into the
+    /// state machine, and forget the handlers that are done.
+    fn pump(&mut self, now: u64) {
+        let Shared { conn, handlers, .. } = self;
+        handlers.retain(|handler| {
+            let Some(transport) = &handler.transport else {
+                return !handler.task.is_finished();
+            };
+            let id = handler.stream;
+            let consumed = transport.take_consumed();
+            if consumed > 0 {
+                conn.release(id, consumed);
+            }
+            if transport.is_aborted() {
+                conn.cancel(id, ErrorCode::Internal);
+                transport.close();
+            }
+            if let Some(head) = transport.take_head() {
+                conn.send_head(id, head.status, &head.headers, head.end, now);
+            }
+            match conn.buffered(id) {
+                // Reset, or finished by a head that was the whole response.
+                None => transport.close(),
+                Some(queued) if queued < STREAM_HIGH_WATER => {
+                    transport.outbound(|data| {
+                        if !data.is_empty() {
+                            conn.send_data(id, data);
+                        }
+                    });
+                    if let Some(trailers) = transport.take_finish() {
+                        conn.finish(id, trailers, now);
+                    }
+                }
+                Some(_) => {}
+            }
+            !(handler.task.is_finished() && transport.is_drained())
+        });
     }
 }
 
@@ -76,8 +132,8 @@ struct Cleanup {
 impl Drop for Cleanup {
     fn drop(&mut self) {
         if let Ok(mut shared) = self.shared.try_borrow_mut() {
-            for (_, handler) in shared.handlers.drain(..) {
-                handler.abort();
+            for handler in shared.handlers.drain(..) {
+                handler.task.abort();
             }
             if shared.counted {
                 shared.counted = false;
@@ -89,6 +145,19 @@ impl Drop for Cleanup {
 
 fn millis_since(epoch: Instant) -> u64 {
     u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The view of a request head (and body, once there is one) that services
+/// are given.
+fn view<'a>(req: &'a RequestBuf, body: &'a [u8], peer: SocketAddr) -> Request<'a> {
+    Request::new(
+        req.method(),
+        req.target(),
+        Version::Http2,
+        req.headers(),
+        body,
+    )
+    .with_peer(Some(peer))
 }
 
 /// Run one request and hand its response to the connection.
@@ -103,22 +172,35 @@ async fn handle<S: Service>(
     let head_only = req.method() == Method::Head;
     // A panic becomes a 500 on this stream; the other streams of the
     // connection are unaffected.
-    let (response, _panicked) = {
-        let request = Request::new(
-            req.method(),
-            req.target(),
-            Version::Http2,
-            req.headers(),
-            req.body(),
-        )
-        .with_peer(Some(peer));
-        crate::conn::call(&*service, request).await
-    };
+    let (response, _panicked) = crate::conn::call(&*service, view(&req, req.body(), peer)).await;
     let mut shared = shared.borrow_mut();
     shared.conn.set_date(&crate::date::now());
     shared
         .conn
         .respond(stream, response, head_only, millis_since(epoch));
+    shared.conn.recycle(req);
+    shared.wake();
+}
+
+/// Run one streamed request. Its bytes travel through the exchange, which
+/// the connection's task pumps.
+async fn handle_stream<S: Service>(
+    shared: Rc<RefCell<Shared>>,
+    service: Rc<S>,
+    req: RequestBuf,
+    body: BodyReader,
+    response: ResponseWriter,
+    transport: Rc<Transport>,
+    peer: SocketAddr,
+) {
+    let outcome =
+        crate::conn::catch(service.call_stream(view(&req, &[], peer), body, response)).await;
+    if outcome.is_err() {
+        // The response may be half sent; a clean end would pass it off as
+        // complete.
+        transport.abort();
+    }
+    let mut shared = shared.borrow_mut();
     shared.conn.recycle(req);
     shared.wake();
 }
@@ -144,7 +226,6 @@ pub(crate) async fn serve<S: Service + 'static>(
     let shared = Rc::new(RefCell::new(Shared {
         conn: Connection::new(limits, 0),
         waker: None,
-        dirty: true,
         writing: false,
         counted: false,
         handlers: Vec::new(),
@@ -164,16 +245,20 @@ pub(crate) async fn serve<S: Service + 'static>(
             {
                 let mut s = shared.borrow_mut();
                 s.conn.set_date(&crate::date::now());
-                let used = s.conn.receive(&buf, millis_since(epoch));
+                let used = s.conn.receive_with(&buf, millis_since(epoch), &mut |req| {
+                    service.is_stream(&view(req, &[], peer))
+                });
                 buf.drain(..used.min(buf.len()));
-                s.dirty = true;
             }
             loop {
-                let event = shared.borrow_mut().conn.poll_event();
+                let mut s = shared.borrow_mut();
+                let Some(event) = s.conn.poll_event() else {
+                    break;
+                };
                 match event {
-                    None => break,
-                    Some(Event::Request(req)) => {
-                        let id = req.stream();
+                    Event::Request(req) => {
+                        let stream = req.stream();
+                        drop(s);
                         let task = kinetio::spawn(handle(
                             shared.clone(),
                             service.clone(),
@@ -181,14 +266,53 @@ pub(crate) async fn serve<S: Service + 'static>(
                             peer,
                             epoch,
                         ));
-                        shared.borrow_mut().handlers.push((id, task));
+                        shared.borrow_mut().handlers.push(Handler {
+                            stream,
+                            task,
+                            transport: None,
+                        });
                     }
-                    Some(Event::Reset(id)) => {
+                    Event::Open(req) => {
+                        let stream = req.stream();
+                        let waker = s.waker.clone();
+                        drop(s);
+                        let (body, response, transport) = exchange();
+                        transport.set_waker(waker);
+                        let transport = Rc::new(transport);
+                        let task = kinetio::spawn(handle_stream(
+                            shared.clone(),
+                            service.clone(),
+                            req,
+                            body,
+                            response,
+                            transport.clone(),
+                            peer,
+                        ));
+                        shared.borrow_mut().handlers.push(Handler {
+                            stream,
+                            task,
+                            transport: Some(transport),
+                        });
+                    }
+                    Event::Data(stream) => {
+                        if let Some(transport) = s.transport(stream).cloned() {
+                            transport.deliver(|into| s.conn.read(stream, into));
+                        }
+                    }
+                    Event::End(stream) => {
+                        if let Some(transport) = s.transport(stream) {
+                            transport.end();
+                        }
+                    }
+                    Event::Reset(stream) => {
                         // The client no longer wants the answer: stop
                         // working on it.
-                        let mut s = shared.borrow_mut();
-                        if let Some(at) = s.handlers.iter().position(|(h, _)| *h == id) {
-                            s.handlers.swap_remove(at).1.abort();
+                        if let Some(at) = s.handlers.iter().position(|h| h.stream == stream) {
+                            let handler = s.handlers.swap_remove(at);
+                            handler.task.abort();
+                            if let Some(transport) = handler.transport {
+                                transport.close();
+                            }
                         }
                     }
                 }
@@ -218,7 +342,6 @@ pub(crate) async fn serve<S: Service + 'static>(
                 let mut s = shared.borrow_mut();
                 s.conn.set_date(&crate::date::now());
                 s.conn.handle_timeout(millis_since(epoch).max(deadline));
-                s.dirty = true;
             })
             .await;
             buf = back;
@@ -234,13 +357,14 @@ pub(crate) async fn serve<S: Service + 'static>(
             out.clear();
             let finished = {
                 let mut s = shared.borrow_mut();
+                let now = millis_since(epoch);
                 if state.draining.get() {
                     s.conn.go_away();
                 }
-                s.handlers.retain(|(_, task)| !task.is_finished());
                 let before = s.conn.deadline();
-                s.dirty = false;
-                s.conn.transmit(&mut out, millis_since(epoch));
+                s.conn.set_date(&crate::date::now());
+                s.pump(now);
+                s.conn.transmit(&mut out, now);
                 if s.conn.deadline() != before {
                     rearm.set(true);
                 }
@@ -252,8 +376,11 @@ pub(crate) async fn serve<S: Service + 'static>(
                 if finished {
                     return;
                 }
+                // Sleep until the task is woken: by a handler, or by the
+                // reader making progress in this same task.
+                let mut woken = false;
                 poll_fn(|_| {
-                    if shared.borrow().dirty {
+                    if std::mem::replace(&mut woken, true) {
                         Poll::Ready(())
                     } else {
                         Poll::Pending
@@ -277,6 +404,11 @@ pub(crate) async fn serve<S: Service + 'static>(
             let mut s = shared.borrow_mut();
             if !s.waker.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
                 s.waker = Some(cx.waker().clone());
+                for handler in &s.handlers {
+                    if let Some(transport) = &handler.transport {
+                        transport.set_waker(s.waker.clone());
+                    }
+                }
             }
         }
         loop {

@@ -22,7 +22,8 @@ use common::TestServer;
 use tachyon::codec::h2::frame::{self, flag, kind, FrameHeader, PREFACE};
 use tachyon::codec::h2::hpack::{Decoder, Encoder};
 use tachyon::routing::{get, post};
-use tachyon::{Config, Request, Response, Router, StatusCode, Version};
+use tachyon::stream::{BodyReader, ResponseWriter};
+use tachyon::{Config, HeaderList, Request, Response, Router, Service, StatusCode, Version};
 
 static BIG: [u8; 200_000] = [b'x'; 200_000];
 
@@ -220,6 +221,7 @@ struct H2Client {
 struct H2Reply {
     status: u16,
     headers: Vec<(String, String)>,
+    trailers: Vec<(String, String)>,
     body: Vec<u8>,
 }
 
@@ -306,6 +308,7 @@ impl H2Client {
                         H2Reply {
                             status: 0,
                             headers: Vec::new(),
+                            trailers: Vec::new(),
                             body: Vec::new(),
                         },
                     ));
@@ -314,7 +317,11 @@ impl H2Client {
             let reply = &mut self.partial[at].1;
             if h.kind == kind::HEADERS {
                 assert!(h.has(flag::END_HEADERS));
-                let headers = &mut reply.headers;
+                let headers = if reply.status == 0 {
+                    &mut reply.headers
+                } else {
+                    &mut reply.trailers
+                };
                 self.decoder
                     .decode(&payload, |n, v| {
                         headers.push((
@@ -324,7 +331,9 @@ impl H2Client {
                         true
                     })
                     .unwrap();
-                reply.status = reply.headers[0].1.parse().unwrap();
+                if reply.status == 0 {
+                    reply.status = reply.headers[0].1.parse().unwrap();
+                }
             } else {
                 reply.body.extend_from_slice(&payload);
             }
@@ -509,4 +518,232 @@ fn protocol_errors_close_the_connection() {
     let mut h2 = H2Client::connect(server.addr);
     h2.get(1, "/");
     assert_eq!(h2.reply().1.status, 200);
+}
+
+// ----- streamed exchanges -----------------------------------------------
+
+/// The plain routes, plus streamed handlers under `/stream/`.
+struct Streams {
+    routes: Router,
+}
+
+fn streams() -> Streams {
+    Streams { routes: app() }
+}
+
+impl Service for Streams {
+    async fn call(&self, req: Request<'_>) -> Response {
+        self.routes.call(req).await
+    }
+
+    fn is_stream(&self, req: &Request<'_>) -> bool {
+        req.path().starts_with("/stream/")
+    }
+
+    async fn call_stream(
+        &self,
+        req: Request<'_>,
+        mut body: BodyReader,
+        mut response: ResponseWriter,
+    ) {
+        match req.path() {
+            // Send every chunk back as it arrives, then a trailer with the
+            // total.
+            "/stream/echo" => {
+                let mut headers = HeaderList::new();
+                let _ = headers.insert("content-type", "application/octet-stream");
+                response.send_head(StatusCode::OK, headers);
+                let mut total = 0;
+                let mut chunk = Vec::new();
+                loop {
+                    chunk.clear();
+                    match body.read(&mut chunk).await {
+                        Ok(0) => break,
+                        Ok(n) => total += n,
+                        Err(_) => return,
+                    }
+                    if response.write(&chunk).await.is_err() {
+                        return;
+                    }
+                }
+                let mut trailers = HeaderList::new();
+                let _ = trailers.insert("x-total", total.to_string());
+                response.finish(Some(trailers));
+            }
+            "/stream/ticks" => {
+                for i in 0..5 {
+                    if response
+                        .write(format!("tick {i}\n").as_bytes())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    kinetio::time::sleep(Duration::from_millis(40)).await;
+                }
+            }
+            "/stream/big" => {
+                let chunk = [b'z'; 10_000];
+                for _ in 0..500 {
+                    if response.write(&chunk).await.is_err() {
+                        return;
+                    }
+                }
+                response.finish(None);
+            }
+            "/stream/panic" => {
+                let _ = response.write(b"so far so good").await;
+                kinetio::time::sleep(Duration::from_millis(20)).await;
+                panic!("stream handler panic (expected in tests)");
+            }
+            "/stream/refuse" => response.respond(StatusCode::FORBIDDEN, HeaderList::new()),
+            // Returning without a word is a server error.
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn streamed_echo_is_interleaved() {
+    let server = TestServer::start(Config::default(), streams);
+    let mut h2 = H2Client::connect(server.addr);
+    let mut block = Vec::new();
+    for (n, v) in [
+        (":method", "POST"),
+        (":scheme", "http"),
+        (":path", "/stream/echo"),
+    ] {
+        Encoder::field(&mut block, n.as_bytes(), v.as_bytes(), false);
+    }
+    h2.send(kind::HEADERS, flag::END_HEADERS, 1, &block);
+    // Each chunk comes back before the next is sent: a conversation, not
+    // a request followed by a response.
+    for word in ["alpha", "beta", "gamma"] {
+        h2.send(kind::DATA, 0, 1, word.as_bytes());
+        let echoed = loop {
+            let (h, payload) = h2.frame().unwrap();
+            if h.kind == kind::DATA {
+                break payload;
+            }
+            if h.kind == kind::HEADERS {
+                assert!(!h.has(flag::END_STREAM));
+                h2.decoder.decode(&payload, |_, _| true).unwrap();
+            }
+        };
+        assert_eq!(echoed, word.as_bytes());
+    }
+    // A plain request on the same connection meanwhile.
+    h2.get(3, "/");
+    assert_eq!(h2.reply().0, 3);
+    h2.send(kind::DATA, flag::END_STREAM, 1, b"");
+    let (h, payload) = loop {
+        let frame = h2.frame().unwrap();
+        if frame.0.kind == kind::HEADERS {
+            break frame;
+        }
+    };
+    assert!(h.has(flag::END_STREAM));
+    let mut trailers = Vec::new();
+    h2.decoder
+        .decode(&payload, |n, v| {
+            trailers.push((n.to_vec(), v.to_vec()));
+            true
+        })
+        .unwrap();
+    assert_eq!(trailers, [(b"x-total".to_vec(), b"14".to_vec())]);
+}
+
+#[test]
+fn streamed_response_endings_over_the_wire() {
+    let server = TestServer::start(Config::default(), streams);
+    let mut h2 = H2Client::connect(server.addr);
+
+    h2.get(1, "/stream/ticks");
+    let started = Instant::now();
+    let (_, reply) = h2.reply();
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body, b"tick 0\ntick 1\ntick 2\ntick 3\ntick 4\n");
+    assert!(reply.trailers.is_empty());
+    assert!(started.elapsed() >= Duration::from_millis(150));
+
+    h2.get(3, "/stream/refuse");
+    let (_, reply) = h2.reply();
+    assert_eq!((reply.status, reply.body.len()), (403, 0));
+
+    h2.get(5, "/stream/silent");
+    let (_, reply) = h2.reply();
+    assert_eq!(reply.status, 500);
+
+    // A panic part-way resets the stream, so the client cannot mistake
+    // the half response for a whole one.
+    h2.get(7, "/stream/panic");
+    let mut reset = None;
+    while reset.is_none() {
+        let (h, payload) = h2.frame().unwrap();
+        if h.kind == kind::RST_STREAM {
+            reset = Some((h.stream, payload[3]));
+        } else if h.kind == kind::HEADERS {
+            h2.decoder.decode(&payload, |_, _| true).unwrap();
+        }
+    }
+    assert_eq!(reset, Some((7, 2)));
+    // The connection is unharmed.
+    h2.get(9, "/");
+    assert_eq!(h2.reply().1.status, 200);
+}
+
+#[test]
+fn streamed_response_waits_for_a_slow_reader() {
+    let server = TestServer::start(Config::default(), streams);
+    let mut h2 = H2Client::connect(server.addr);
+    h2.get(1, "/stream/big");
+    // The stream window stays at its 65,535 bytes while we look away.
+    std::thread::sleep(Duration::from_millis(150));
+    let mut received = 0usize;
+    let mut done = false;
+    while !done {
+        let (h, payload) = h2.frame().unwrap();
+        if h.kind != kind::DATA {
+            continue;
+        }
+        assert!(payload.iter().all(|&b| b == b'z'));
+        received += payload.len();
+        done = h.has(flag::END_STREAM);
+        // The server may never run ahead of the window it was given.
+        assert!(received <= 65_535 + (received / 30_000) * 30_000 + 30_000);
+        if !done && !payload.is_empty() {
+            let mut update = Vec::new();
+            frame::write_window_update(&mut update, 1, payload.len() as u32);
+            h2.stream.write_all(&update).unwrap();
+        }
+    }
+    assert_eq!(received, 5_000_000);
+}
+
+#[test]
+fn curl_streams() {
+    let server = TestServer::start(Config::default(), streams);
+    let Some((status, body)) = curl(server.addr, "/stream/ticks", &["--no-buffer"]) else {
+        return;
+    };
+    assert_eq!(status, "2 200");
+    assert_eq!(body.len(), 35);
+
+    let (status, body) = curl(server.addr, "/stream/big", &[]).unwrap();
+    assert_eq!(status, "2 200");
+    assert_eq!(body.len(), 5_000_000);
+
+    // 3 MB up and down at once: well past the 1 MiB limit on collected
+    // bodies, which does not apply to streams.
+    let payload: Vec<u8> = (0..3_000_000u32).map(|i| (i % 239) as u8).collect();
+    let dir = std::env::temp_dir().join(format!("tachyon-h2s-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("payload.bin");
+    std::fs::write(&file, &payload).unwrap();
+    let data = format!("@{}", file.display());
+    let (status, body) = curl(server.addr, "/stream/echo", &["--data-binary", &data]).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(status, "2 200");
+    assert_eq!(body.len(), payload.len());
+    assert!(body == payload);
 }

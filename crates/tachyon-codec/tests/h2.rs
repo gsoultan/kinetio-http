@@ -1013,3 +1013,211 @@ fn many_streams_interleave_and_buffers_are_reused() {
         assert_eq!(peer.conn.active(), 0);
     }
 }
+
+// ----- streamed requests and responses ----------------------------------
+
+fn streamed(req: &RequestBuf) -> bool {
+    req.target().starts_with("/stream")
+}
+
+impl Peer {
+    fn send_streamed(&mut self, bytes: &[u8]) {
+        assert_eq!(
+            self.conn.receive_with(bytes, self.now, &mut streamed),
+            bytes.len()
+        );
+    }
+
+    fn open_stream(&mut self, stream: u32, end_stream: bool) -> RequestBuf {
+        let fields = [
+            (":method", "POST"),
+            (":scheme", "http"),
+            (":path", "/stream/echo"),
+            ("content-type", "application/grpc"),
+        ];
+        let flags = flag::END_HEADERS | if end_stream { flag::END_STREAM } else { 0 };
+        self.send_streamed(&raw(kind::HEADERS, flags, stream, &block(&fields)));
+        // Body events of earlier streams may still be queued.
+        loop {
+            match self.conn.poll_event() {
+                Some(Event::Open(req)) => return req,
+                Some(Event::Data(_) | Event::End(_)) => {}
+                other => panic!("expected an open stream, got {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn streamed_exchange_with_trailers() {
+    let mut peer = Peer::new(Config::default());
+    let req = peer.open_stream(1, false);
+    assert_eq!(req.target(), "/stream/echo");
+    assert_eq!(
+        req.headers().get_str("content-type"),
+        Some("application/grpc")
+    );
+    // Other requests on the connection are still collected whole.
+    peer.headers(3, &GET, true);
+    assert_eq!(peer.request().stream(), 3);
+
+    peer.data(1, b"one", false);
+    peer.data(1, b"two", false);
+    assert!(matches!(peer.conn.poll_event(), Some(Event::Data(1))));
+    assert!(matches!(peer.conn.poll_event(), Some(Event::Data(1))));
+    let mut body = Vec::new();
+    peer.conn.read(1, &mut body);
+    assert_eq!(body, b"onetwo");
+    peer.conn.read(1, &mut body);
+    assert_eq!(body, b"onetwo");
+
+    // The response starts while the request is still open.
+    let mut headers = tachyon_core::HeaderList::new();
+    headers.insert("content-type", "application/grpc").unwrap();
+    peer.conn.send_head(1, StatusCode::OK, &headers, false, 0);
+    let mut chunk = b"first".to_vec();
+    assert!(peer.conn.send_data(1, &mut chunk));
+    assert!(chunk.is_empty());
+    assert_eq!(peer.conn.buffered(1), Some(5));
+    let frames = peer.frames();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(
+        (frames[0].kind, frames[0].flags),
+        (kind::HEADERS, flag::END_HEADERS)
+    );
+    let head = peer.decode(&frames[0].payload);
+    assert_eq!(status_of(&head), "200");
+    assert!(head.iter().all(|(n, _)| n != "content-length"));
+    assert_eq!((frames[1].kind, frames[1].flags), (kind::DATA, 0));
+    assert_eq!(frames[1].payload, b"first");
+    assert_eq!(peer.conn.buffered(1), Some(0));
+
+    peer.data(1, b"three", true);
+    assert!(matches!(peer.conn.poll_event(), Some(Event::Data(1))));
+    assert!(matches!(peer.conn.poll_event(), Some(Event::End(1))));
+
+    // Data queued before the trailers goes out before them.
+    let mut chunk = b"second".to_vec();
+    assert!(peer.conn.send_data(1, &mut chunk));
+    let mut trailers = tachyon_core::HeaderList::new();
+    trailers.insert("grpc-status", "0").unwrap();
+    peer.conn.finish(1, Some(trailers), 0);
+    assert!(!peer.conn.send_data(1, &mut b"late".to_vec()));
+    let frames = peer.frames();
+    assert_eq!(frames.len(), 2);
+    assert_eq!((frames[0].kind, frames[0].flags), (kind::DATA, 0));
+    assert_eq!(frames[0].payload, b"second");
+    assert_eq!(
+        (frames[1].kind, frames[1].flags),
+        (kind::HEADERS, flag::END_HEADERS | flag::END_STREAM)
+    );
+    let fields = peer.decode(&frames[1].payload);
+    assert_eq!(fields, [("grpc-status".to_owned(), "0".to_owned())]);
+    assert_eq!(peer.conn.active(), 1);
+    assert_eq!(peer.conn.buffered(1), None);
+    peer.conn.recycle(req);
+}
+
+#[test]
+fn streamed_response_endings() {
+    let mut peer = Peer::new(Config::default());
+    let headers = tachyon_core::HeaderList::new();
+
+    // Finished with nothing queued: an empty DATA frame ends the stream.
+    let _req = peer.open_stream(1, true);
+    assert!(matches!(peer.conn.poll_event(), Some(Event::End(1))));
+    peer.conn.send_head(1, StatusCode::OK, &headers, false, 0);
+    peer.conn.finish(1, None, 0);
+    let frames = peer.frames();
+    assert_eq!(
+        (frames[1].kind, frames[1].flags),
+        (kind::DATA, flag::END_STREAM)
+    );
+    assert!(frames[1].payload.is_empty());
+
+    // Finished with data queued: the last DATA frame ends it.
+    let _req = peer.open_stream(3, true);
+    peer.conn.send_head(3, StatusCode::OK, &headers, false, 0);
+    peer.conn.send_data(3, &mut b"bye".to_vec());
+    peer.conn.finish(3, None, 0);
+    let frames = peer.frames();
+    assert_eq!(
+        (frames[1].kind, frames[1].flags),
+        (kind::DATA, flag::END_STREAM)
+    );
+    assert_eq!(frames[1].payload, b"bye");
+
+    // A head that is the whole response ("trailers-only" in gRPC), sent
+    // while the request is still open, resets the rest of the request.
+    let _req = peer.open_stream(5, false);
+    let mut only = tachyon_core::HeaderList::new();
+    only.insert("grpc-status", "12").unwrap();
+    peer.conn.send_head(5, StatusCode::OK, &only, true, 0);
+    let frames = peer.frames();
+    assert_eq!(frames[0].flags, flag::END_HEADERS | flag::END_STREAM);
+    assert_eq!((frames[1].kind, frames[1].code()), (kind::RST_STREAM, 0));
+
+    // Abandoned by the application.
+    let _req = peer.open_stream(7, false);
+    peer.conn.cancel(7, ErrorCode::Internal);
+    peer.expect_rst(7, ErrorCode::Internal);
+    assert!(peer.conn.poll_event().is_none());
+    assert_eq!(peer.conn.active(), 0);
+}
+
+#[test]
+fn streamed_requests_have_no_size_limit_but_obey_flow_control() {
+    let config = Config {
+        max_body: 100_000,
+        ..Config::default()
+    };
+    let mut peer = Peer::new(config);
+    let _req = peer.open_stream(1, false);
+    let mut body = Vec::new();
+    let mut updates = 0;
+    // 1.6 MB through a 100,000 byte window, released as it is consumed.
+    for _ in 0..100 {
+        peer.data(1, &[7; 16_384], false);
+        peer.conn.read(1, &mut body);
+        peer.conn.release(1, 16_384);
+        updates += peer
+            .frames()
+            .iter()
+            .filter(|f| f.kind == kind::WINDOW_UPDATE && f.stream == 1)
+            .count();
+    }
+    assert_eq!(body.len(), 1_638_400);
+    assert!((25..=33).contains(&updates), "{updates}");
+    // A streamed request is not timed: it may stay open as long as it likes.
+    assert_eq!(peer.conn.deadline(), None);
+
+    // Consumed by nobody, the window runs out and the peer is at fault
+    // for sending past it.
+    let _req = peer.open_stream(3, false);
+    for _ in 0..6 {
+        peer.data(3, &[7; 16_384], false);
+    }
+    assert!(peer.frames().is_empty());
+    peer.data(3, &[7; 16_384], false);
+    peer.expect_rst(3, ErrorCode::FlowControl);
+}
+
+#[test]
+fn streamed_request_reset_by_peer() {
+    let mut peer = Peer::new(Config::default());
+    let _req = peer.open_stream(1, false);
+    peer.conn.send_head(
+        1,
+        StatusCode::OK,
+        &tachyon_core::HeaderList::new(),
+        false,
+        0,
+    );
+    peer.frames();
+    // Unlike a collected request, the application is still at work after
+    // the head is sent, so it is told.
+    peer.send(&raw(kind::RST_STREAM, 0, 1, &[0, 0, 0, 8]));
+    assert!(matches!(peer.conn.poll_event(), Some(Event::Reset(1))));
+    assert!(!peer.conn.send_data(1, &mut b"x".to_vec()));
+    assert_eq!(peer.conn.buffered(1), None);
+}

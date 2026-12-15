@@ -8,31 +8,84 @@
 #![forbid(unsafe_code)]
 
 pub mod layer;
+pub mod stream;
 
 use std::future::Future;
 use std::rc::Rc;
 
 pub use layer::ServiceExt;
+pub use stream::{BodyReader, ResponseWriter};
 pub use tachyon_core::{IntoResponse, Request, Response};
 
 /// An asynchronous function from a request to a response.
 pub trait Service {
     /// Handle one request.
-    ///
-    /// Errors are part of the response: a service that fails returns the
-    /// status code that describes the failure.
     fn call(&self, req: Request<'_>) -> impl Future<Output = Response>;
+
+    /// Whether the request with this head should go to
+    /// [`Service::call_stream`] instead of [`Service::call`]. Asked before
+    /// the body has arrived, so `req.body()` is empty. Defaults to no.
+    ///
+    /// Streamed exchanges need a transport that can carry them; today that
+    /// is HTTP/2. Over HTTP/1.1 every request goes to [`Service::call`].
+    fn is_stream(&self, req: &Request<'_>) -> bool {
+        let _ = req;
+        false
+    }
+
+    /// Handle one request as a stream: read the body from `body` as it
+    /// arrives and write the response to `response` in pieces. Only called
+    /// for requests [`Service::is_stream`] accepted.
+    fn call_stream(
+        &self,
+        req: Request<'_>,
+        body: BodyReader,
+        response: ResponseWriter,
+    ) -> impl Future<Output = ()> {
+        let _ = (req, body);
+        response.respond(
+            tachyon_core::StatusCode::NOT_IMPLEMENTED,
+            tachyon_core::HeaderList::new(),
+        );
+        std::future::ready(())
+    }
 }
 
 impl<S: Service + ?Sized> Service for &S {
     fn call(&self, req: Request<'_>) -> impl Future<Output = Response> {
         (**self).call(req)
     }
+
+    fn is_stream(&self, req: &Request<'_>) -> bool {
+        (**self).is_stream(req)
+    }
+
+    fn call_stream(
+        &self,
+        req: Request<'_>,
+        body: BodyReader,
+        response: ResponseWriter,
+    ) -> impl Future<Output = ()> {
+        (**self).call_stream(req, body, response)
+    }
 }
 
 impl<S: Service + ?Sized> Service for Rc<S> {
     fn call(&self, req: Request<'_>) -> impl Future<Output = Response> {
         (**self).call(req)
+    }
+
+    fn is_stream(&self, req: &Request<'_>) -> bool {
+        (**self).is_stream(req)
+    }
+
+    fn call_stream(
+        &self,
+        req: Request<'_>,
+        body: BodyReader,
+        response: ResponseWriter,
+    ) -> impl Future<Output = ()> {
+        (**self).call_stream(req, body, response)
     }
 }
 
@@ -78,4 +131,26 @@ where
     async fn call(&self, req: Request<'_>) -> Response {
         (self.f)(req).await.into_response()
     }
+}
+
+/// Implements the streaming half of [`Service`] for a middleware by
+/// passing streamed requests straight to `self.inner`. Use it inside the
+/// `impl Service` block of a layer that only cares about
+/// [`Service::call`].
+#[macro_export]
+macro_rules! forward_stream {
+    () => {
+        fn is_stream(&self, req: &$crate::Request<'_>) -> bool {
+            $crate::Service::is_stream(&self.inner, req)
+        }
+
+        fn call_stream(
+            &self,
+            req: $crate::Request<'_>,
+            body: $crate::BodyReader,
+            response: $crate::ResponseWriter,
+        ) -> impl ::std::future::Future<Output = ()> {
+            $crate::Service::call_stream(&self.inner, req, body, response)
+        }
+    };
 }

@@ -326,16 +326,20 @@ pub(crate) async fn serve<S: Service + 'static>(
 /// Run the service, turning a panic into `500 Internal Server Error`.
 /// Returns the response and whether the service panicked.
 pub(crate) async fn call<S: Service>(service: &S, request: Request<'_>) -> (Response, bool) {
-    let mut future = pin!(service.call(request));
-    let result = poll_fn(
+    match catch(service.call(request)).await {
+        Ok(response) => (response, false),
+        Err(()) => (Response::new(StatusCode::INTERNAL_SERVER_ERROR), true),
+    }
+}
+
+/// Run `future` to completion; `Err` if it panicked.
+pub(crate) async fn catch<F: Future>(future: F) -> Result<F::Output, ()> {
+    let mut future = pin!(future);
+    poll_fn(
         |cx| match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
             Ok(poll) => poll.map(Ok),
             Err(_) => std::task::Poll::Ready(Err(())),
         },
     )
-    .await;
-    match result {
-        Ok(response) => (response, false),
-        Err(()) => (Response::new(StatusCode::INTERNAL_SERVER_ERROR), true),
-    }
+    .await
 }

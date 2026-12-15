@@ -66,6 +66,8 @@ impl Drop for InFlight<'_> {
 }
 
 impl<S: Service> Service for ConcurrencyLimitService<S> {
+    crate::forward_stream!();
+
     async fn call(&self, req: Request<'_>) -> Response {
         if self.in_flight.get() >= self.max {
             return Response::new(StatusCode::SERVICE_UNAVAILABLE);
@@ -116,6 +118,8 @@ pub struct SetResponseHeaderService<S> {
 }
 
 impl<S: Service> Service for SetResponseHeaderService<S> {
+    crate::forward_stream!();
+
     async fn call(&self, req: Request<'_>) -> Response {
         let response = self.inner.call(req).await;
         if response.headers().get(&self.header.name).is_some() {
@@ -165,6 +169,8 @@ where
     S: Service,
     F: Fn(&Request<'_>, &Response, Duration),
 {
+    crate::forward_stream!();
+
     async fn call(&self, req: Request<'_>) -> Response {
         let started = Instant::now();
         let response = self.inner.call(req).await;
@@ -205,6 +211,8 @@ pub struct MapResponseService<S, F> {
 }
 
 impl<S: Service, F: Fn(Response) -> Response> Service for MapResponseService<S, F> {
+    crate::forward_stream!();
+
     async fn call(&self, req: Request<'_>) -> Response {
         (self.map)(self.inner.call(req).await)
     }

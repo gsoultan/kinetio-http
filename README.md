@@ -46,13 +46,17 @@ Run the example with `cargo run --release --example hello`.
   coding, CONTINUATION, trailers, `GOAWAY` on shutdown, per-request and idle
   timeouts. A client reset cancels its handler. Tested against curl
   (nghttp2) and the RFC 7541 vectors.
+* Streamed exchanges over HTTP/2: a service can read a request body as it
+  arrives and write the response in pieces with trailers
+  (`Service::call_stream`), with backpressure in both directions and no
+  body size limit.
 * HTTP/2 abuse limits: concurrent streams, header list and header block
   size, rapid reset (CVE-2023-44487), CONTINUATION and control-frame
   floods, stalled flow-control windows.
 
 ## Not built yet
 
-Streaming bodies, an HTTP client, gRPC, TLS and HTTP/3. Until TLS lands,
+Streaming over HTTP/1.1, an HTTP client, gRPC, TLS and HTTP/3. Until TLS lands,
 HTTP/2 is cleartext only, which browsers do not speak: put a TLS-terminating
 proxy in front. An HTTP/2 request costs one task allocation, so the
 zero-allocation claim covers HTTP/1.1 only. No benchmarks against other

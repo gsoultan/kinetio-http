@@ -39,6 +39,8 @@ pub struct TimeoutService<S> {
 }
 
 impl<S: Service> Service for TimeoutService<S> {
+    tachyon_service::forward_stream!();
+
     async fn call(&self, req: Request<'_>) -> Response {
         match kinetio::time::timeout(self.limit, self.inner.call(req)).await {
             Ok(response) => response,
