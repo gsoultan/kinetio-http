@@ -200,6 +200,7 @@ dependencies = [
  "aws-lc-rs",
  "kinetio",
  "tachyon-codec",
+ "tachyon-compress",
  "tachyon-core",
  "tachyon-grpc",
  "tachyon-io",
@@ -216,6 +217,10 @@ version = "0.1.0"
 dependencies = [
  "tachyon-core",
 ]
+
+[[package]]
+name = "tachyon-compress"
+version = "0.1.0"
 
 [[package]]
 name = "tachyon-core"
@@ -246,6 +251,7 @@ version = "0.1.0"
 dependencies = [
  "kinetio",
  "tachyon-codec",
+ "tachyon-compress",
  "tachyon-core",
  "tachyon-h3",
  "tachyon-quic",

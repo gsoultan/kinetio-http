@@ -119,3 +119,83 @@ impl ServerConfig {
             .map_err(|_| rustls::Error::FailedToGetRandomBytes)
     }
 }
+
+/// Where Linux distributions keep the bundle of trusted root
+/// certificates.
+const SYSTEM_BUNDLES: [&str; 5] = [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+];
+
+/// What a client needs to connect: the root certificates it trusts.
+/// Build it once and share it between connections.
+#[derive(Clone, Debug)]
+pub struct ClientConfig {
+    inner: Arc<rustls::ClientConfig>,
+}
+
+impl ClientConfig {
+    /// Trust the certificates in `pem`, and no others.
+    ///
+    /// # Errors
+    /// If `pem` holds no certificate that can be used.
+    pub fn with_roots_pem(pem: &str) -> Result<ClientConfig, ConfigError> {
+        let mut roots = rustls::RootCertStore::empty();
+        for certificate in CertificateDer::pem_slice_iter(pem.as_bytes()) {
+            let certificate = certificate.map_err(|_| ConfigError::NoCertificate)?;
+            // A bundle may hold certificates this library cannot use;
+            // the rest still count.
+            let _ = roots.add(certificate);
+        }
+        if roots.is_empty() {
+            return Err(ConfigError::NoCertificate);
+        }
+        ClientConfig::with_roots(roots)
+    }
+
+    /// Trust the operating system's root certificates: the bundle named
+    /// by the `SSL_CERT_FILE` environment variable, or else the first of
+    /// the usual Linux locations that exists.
+    ///
+    /// # Errors
+    /// If no bundle is found or none of its certificates can be used.
+    pub fn system() -> Result<ClientConfig, ConfigError> {
+        let named = std::env::var("SSL_CERT_FILE").ok();
+        let paths = named.iter().map(String::as_str).chain(SYSTEM_BUNDLES);
+        for path in paths {
+            if let Ok(pem) = std::fs::read_to_string(path) {
+                return ClientConfig::with_roots_pem(&pem);
+            }
+        }
+        Err(ConfigError::NoCertificate)
+    }
+
+    fn with_roots(roots: rustls::RootCertStore) -> Result<ClientConfig, ConfigError> {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let mut config = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(ConfigError::Rejected)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        Ok(ClientConfig::from_rustls(config))
+    }
+
+    /// Wrap a rustls configuration built elsewhere: for client
+    /// certificates, or roots from another source.
+    #[must_use]
+    pub fn from_rustls(config: rustls::ClientConfig) -> ClientConfig {
+        ClientConfig {
+            inner: Arc::new(config),
+        }
+    }
+
+    /// The rustls configuration underneath.
+    #[must_use]
+    pub fn rustls(&self) -> &Arc<rustls::ClientConfig> {
+        &self.inner
+    }
+}

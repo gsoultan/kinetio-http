@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 tachyon-core.workspace = true
 tachyon-codec.workspace = true
+tachyon-compress.workspace = true
 tachyon-service.workspace = true
 tachyon-tls.workspace = true
 tachyon-quic.workspace = true
