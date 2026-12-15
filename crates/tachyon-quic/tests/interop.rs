@@ -251,14 +251,14 @@ fn run(drop_every: usize) {
         String::from_utf8_lossy(&output.stderr)
     );
     let outcome = server.join().unwrap();
-    assert_eq!(
-        outcome.closed,
-        Some(Closed::ByPeer {
-            code: 0,
-            application: true
-        }),
-        "{outcome:?}"
-    );
+    let by_peer = Some(Closed::ByPeer {
+        code: 0,
+        application: true,
+    });
+    // The client says goodbye once and exits. When that one datagram is
+    // among those thrown away, the idle timeout is what ends things.
+    let lost_goodbye = drop_every != 0 && outcome.closed == Some(Closed::TimedOut);
+    assert!(outcome.closed == by_peer || lost_goodbye, "{outcome:?}");
     // The small, empty and large echoes, 350 in a row, 60 side by side
     // and the one after the cancelled stream.
     assert_eq!(outcome.streams, 3 + 350 + 60 + 1, "{outcome:?}");

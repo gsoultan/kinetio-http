@@ -10,10 +10,12 @@
 mod conn;
 mod date;
 mod h2;
+mod h3;
 mod io;
 mod layer;
 mod server;
 
+pub use h3::serve_h3_on;
 pub use layer::{Timeout, TimeoutService};
 pub use server::{serve_on, serve_tls_on, Config, Server, Shutdown};
 
