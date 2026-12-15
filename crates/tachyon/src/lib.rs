@@ -23,6 +23,7 @@
 // Lets the derive macros' `::tachyon::json` paths resolve inside this crate.
 extern crate self as tachyon;
 
+mod compression;
 pub mod extract;
 mod router;
 pub mod sse;
@@ -72,9 +73,13 @@ pub mod stream {
 
 /// Middleware layers.
 pub mod layer {
+    pub use crate::compression::{Compression, CompressionService};
     pub use tachyon_io::{Timeout, TimeoutService};
     pub use tachyon_service::layer::*;
 }
 
 /// The sans-I/O protocol code, for users who want only the codecs.
 pub use tachyon_codec as codec;
+
+/// DEFLATE and gzip, for bodies compressed by hand.
+pub use tachyon_compress as compress;

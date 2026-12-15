@@ -1,9 +1,10 @@
 # tachyon
 
 A thread-per-core HTTP framework for Rust, built from scratch on the
-[kinetio](https://github.com/gsoultan/kinetio) io_uring runtime. The HTTP/1.1,
-HTTP/2, HTTP/3, QUIC, gRPC, JSON and protobuf code is all written here: no
-tokio, hyper, quinn, tower or serde. The two dependencies are kinetio for I/O and
+[kinetio](https://github.com/gsoultan/kinetio) io_uring runtime. The
+HTTP/1.1, HTTP/2, HTTP/3, QUIC, WebSocket, gRPC, JSON, protobuf and gzip
+code is all written here: no tokio, hyper, quinn, tower or serde. The two
+dependencies are kinetio for I/O and
 [rustls](https://github.com/rustls/rustls), with its aws-lc-rs library,
 for TLS and cryptography.
 
@@ -40,7 +41,10 @@ Run the example with `cargo run --release --example hello`.
   `#[derive(ToJson, FromJson)]`, typed request access (`req.json()`,
   `req.param_as()`, `req.query_as()`) and a `Json<T>` response.
 * Middleware as generic layers: `Timeout`, `ConcurrencyLimit`,
-  `SetResponseHeader`, `Trace`, `MapResponse`.
+  `SetResponseHeader`, `Trace`, `MapResponse`, `Compression`.
+* gzip from scratch (`tachyon-compress`): a DEFLATE compressor whose
+  output is within about 5% of zlib's default level at a similar speed,
+  and the matching decompressor, both checked against zlib.
 * Zero heap allocations per HTTP/1.1 request after warmup, checked by
   `crates/tachyon/tests/zero_alloc.rs`.
 * HTTP/2 server (RFC 9113) on the same port as HTTP/1.1, picked by the
@@ -165,7 +169,8 @@ What HTTP/3 does not do yet:
 
 ## Not built yet
 
-An HTTP client and compression. A
+An HTTP client. Compression is gzip only (no Brotli or zstd) and covers
+buffered responses, not streamed ones. A
 request over HTTP/2 or HTTP/3 costs one task allocation, so the
 zero-allocation claim covers HTTP/1.1 over cleartext only.
 
@@ -188,6 +193,7 @@ been measured; HTTP/2 and HTTP/3 have not.
 | `tachyon-quic` | Sans-I/O QUIC transport: packets, streams, loss recovery | rustls |
 | `tachyon-h3` | Sans-I/O HTTP/3 connection and QPACK | core, codec, quic |
 | `tachyon-io` | kinetio connection drivers and server; the only crate that does I/O | core, codec, service, tls, quic, h3, kinetio |
+| `tachyon-compress` | DEFLATE and gzip, both directions | std |
 | `tachyon-json` | JSON reader, writer and `Value` | std |
 | `tachyon-macros` | JSON and protobuf derives on `proc_macro` alone | none |
 | `tachyon-protobuf` | Protobuf wire format and field codecs | std |
