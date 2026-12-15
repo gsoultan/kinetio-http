@@ -77,6 +77,7 @@ mod extension {
     pub(super) const ALPN: u16 = 16;
     pub(super) const SUPPORTED_VERSIONS: u16 = 43;
     pub(super) const KEY_SHARE: u16 = 51;
+    pub(super) const QUIC_TRANSPORT_PARAMETERS: u16 = 57;
 }
 
 const TLS13: u16 = 0x0304;
@@ -181,6 +182,7 @@ struct ClientHello<'a> {
     key_share: Option<[u8; 32]>,
     alpn: Option<Parser<'a>>,
     server_name: Option<&'a str>,
+    transport_parameters: Option<&'a [u8]>,
 }
 
 fn parse_client_hello(body: &[u8]) -> Option<ClientHello<'_>> {
@@ -212,6 +214,7 @@ fn parse_client_hello(body: &[u8]) -> Option<ClientHello<'_>> {
         key_share: None,
         alpn: None,
         server_name: None,
+        transport_parameters: None,
     };
     let mut extensions = p.vec16()?;
     if !p.is_empty() {
@@ -289,6 +292,11 @@ fn parse_client_hello(body: &[u8]) -> Option<ClientHello<'_>> {
                     }
                 }
             }
+            extension::QUIC_TRANSPORT_PARAMETERS => {
+                first(6)?;
+                hello.transport_parameters = Some(data.rest());
+                continue;
+            }
             _ => continue,
         }
         if !data.is_empty() {
@@ -296,6 +304,44 @@ fn parse_client_hello(body: &[u8]) -> Option<ClientHello<'_>> {
         }
     }
     Some(hello)
+}
+
+/// The level of QUIC packet protection handshake bytes travel at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuicLevel {
+    /// Initial packets: the ClientHello and ServerHello.
+    Initial,
+    /// Handshake packets: everything else.
+    Handshake,
+}
+
+/// A pair of traffic secrets: the client's and the server's.
+#[derive(Clone, Copy)]
+pub struct QuicSecrets {
+    /// Protects what the client sends.
+    pub client: [u8; 32],
+    /// Protects what the server sends.
+    pub server: [u8; 32],
+}
+
+impl std::fmt::Debug for QuicSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("QuicSecrets")
+    }
+}
+
+/// What differs when the handshake runs inside QUIC (RFC 9001): QUIC
+/// carries the handshake messages and protects packets itself, so TLS
+/// hands over bytes per level and the secrets, and writes no records.
+#[derive(Default)]
+struct Quic {
+    /// Our transport parameters, sent in EncryptedExtensions.
+    parameters: Vec<u8>,
+    peer_parameters: Option<Vec<u8>>,
+    initial: Vec<u8>,
+    handshake: Vec<u8>,
+    handshake_secrets: Option<QuicSecrets>,
+    application_secrets: Option<QuicSecrets>,
 }
 
 /// The server side of one TLS 1.3 connection, free of I/O.
@@ -328,6 +374,7 @@ pub struct ServerConnection {
     peer_closed: bool,
     close_sent: bool,
     idle_records: u32,
+    quic: Option<Box<Quic>>,
 }
 
 impl std::fmt::Debug for ServerConnection {
@@ -366,7 +413,85 @@ impl ServerConnection {
             peer_closed: false,
             close_sent: false,
             idle_records: 0,
+            quic: None,
         }
+    }
+
+    /// A connection whose handshake runs inside QUIC. `parameters` are
+    /// this endpoint's encoded transport parameters; the client's are
+    /// available from [`quic_peer_parameters`](Self::quic_peer_parameters)
+    /// once its ClientHello has been read. `ephemeral` and `random` are as
+    /// for [`new`](Self::new).
+    ///
+    /// Such a connection is driven with
+    /// [`read_handshake`](Self::read_handshake) and the `quic_*` methods
+    /// only: it reads and writes no TLS records.
+    #[must_use]
+    pub fn new_quic(
+        config: Arc<ServerConfig>,
+        ephemeral: [u8; 32],
+        random: [u8; 32],
+        parameters: Vec<u8>,
+    ) -> Self {
+        let mut connection = ServerConnection::new(config, ephemeral, random);
+        connection.quic = Some(Box::new(Quic {
+            parameters,
+            ..Quic::default()
+        }));
+        connection
+    }
+
+    /// Process handshake bytes that QUIC received, in order, at `level`.
+    ///
+    /// # Errors
+    /// If the peer broke the protocol. QUIC closes the connection with
+    /// the alert as its error code; nothing is queued here.
+    pub fn read_handshake(&mut self, level: QuicLevel, data: &[u8]) -> Result<(), Error> {
+        if let State::Failed(error) = self.state {
+            return Err(error);
+        }
+        let expected = match self.state {
+            State::Start | State::Retry => Some(QuicLevel::Initial),
+            State::AwaitFinished => Some(QuicLevel::Handshake),
+            _ => None,
+        };
+        let result = if self.quic.is_none() || expected != Some(level) || data.is_empty() {
+            Err(Error::Fatal(Alert::UnexpectedMessage))
+        } else {
+            self.handshake_bytes(data)
+        };
+        result.map_err(|error| self.fail(error))
+    }
+
+    /// Handshake bytes for QUIC to send at `level`. The caller removes
+    /// what it has taken.
+    pub fn quic_outgoing(&mut self, level: QuicLevel) -> Option<&mut Vec<u8>> {
+        let quic = self.quic.as_mut()?;
+        Some(match level {
+            QuicLevel::Initial => &mut quic.initial,
+            QuicLevel::Handshake => &mut quic.handshake,
+        })
+    }
+
+    /// The secrets for Handshake packets, once the ClientHello is read.
+    #[must_use]
+    pub fn quic_handshake_secrets(&self) -> Option<QuicSecrets> {
+        self.quic.as_ref()?.handshake_secrets
+    }
+
+    /// The secrets for 1-RTT packets, available with the handshake
+    /// secrets. Packets from the client under them must not be processed
+    /// until the handshake is complete.
+    #[must_use]
+    pub fn quic_application_secrets(&self) -> Option<QuicSecrets> {
+        self.quic.as_ref()?.application_secrets
+    }
+
+    /// The client's encoded transport parameters, once its ClientHello is
+    /// read.
+    #[must_use]
+    pub fn quic_peer_parameters(&self) -> Option<&[u8]> {
+        self.quic.as_ref()?.peer_parameters.as_deref()
     }
 
     /// Whether the handshake is still in progress.
@@ -451,7 +576,7 @@ impl ServerConnection {
         if let State::Failed(first) = self.state {
             return first;
         }
-        if let Error::Fatal(alert) = error {
+        if let (Error::Fatal(alert), None) = (error, &self.quic) {
             self.send_alert(2, alert);
         }
         self.state = State::Failed(error);
@@ -501,6 +626,14 @@ impl ServerConnection {
 
     /// Send handshake bytes, split across records as needed.
     fn send_handshake(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        if let Some(quic) = &mut self.quic {
+            let level = match quic.handshake_secrets {
+                None => &mut quic.initial,
+                Some(_) => &mut quic.handshake,
+            };
+            level.extend_from_slice(bytes);
+            return Ok(());
+        }
         if self.write.is_none() {
             self.plain_record(content::HANDSHAKE, bytes);
             return Ok(());
@@ -680,7 +813,10 @@ impl ServerConnection {
                 self.client_hello(body, message)
             }
             (State::AwaitFinished, handshake::FINISHED) => self.client_finished(body),
-            (State::Connected, handshake::KEY_UPDATE) => self.key_update(body),
+            // QUIC updates keys itself; the TLS message is forbidden there.
+            (State::Connected, handshake::KEY_UPDATE) if self.quic.is_none() => {
+                self.key_update(body)
+            }
             _ => Err(Error::Fatal(Alert::UnexpectedMessage)),
         }
     }
@@ -706,6 +842,19 @@ impl ServerConnection {
             }
         }
         self.server_name = hello.server_name.map(str::to_owned);
+        if let Some(quic) = &mut self.quic {
+            // QUIC requires both its parameters and an agreed protocol.
+            let parameters = hello
+                .transport_parameters
+                .ok_or(Error::Fatal(Alert::MissingExtension))?;
+            quic.peer_parameters = Some(parameters.to_vec());
+            if self.alpn.is_none() {
+                return Err(Error::Fatal(Alert::NoApplicationProtocol));
+            }
+        } else if hello.transport_parameters.is_some() {
+            // The extension is only meaningful inside QUIC.
+            return Err(Error::Fatal(Alert::IllegalParameter));
+        }
 
         let Some(peer_share) = hello.key_share else {
             // The client supports X25519 but sent no share for it: ask
@@ -729,7 +878,7 @@ impl ServerConnection {
         });
         self.transcript.update(&flight);
         self.send_handshake(&flight)?;
-        if self.state == State::Start {
+        if self.state == State::Start && self.quic.is_none() {
             // Sent once, for middleboxes that expect TLS 1.2's shape.
             self.plain_record(content::CHANGE_CIPHER_SPEC, &[1]);
         }
@@ -747,13 +896,27 @@ impl ServerConnection {
             &derive_secret(&handshake_secret, b"derived", &empty_hash),
             &zeros,
         );
-        self.read = Some(Keys::new(client_handshake));
-        self.write = Some(Keys::new(server_handshake));
+        match &mut self.quic {
+            Some(quic) => {
+                quic.handshake_secrets = Some(QuicSecrets {
+                    client: client_handshake,
+                    server: server_handshake,
+                });
+            }
+            None => {
+                self.read = Some(Keys::new(client_handshake));
+                self.write = Some(Keys::new(server_handshake));
+            }
+        }
 
         // EncryptedExtensions, Certificate, CertificateVerify, Finished.
         flight.clear();
         message_into(&mut flight, handshake::ENCRYPTED_EXTENSIONS, |out| {
             with_len(out, 2, |out| {
+                if let Some(quic) = &self.quic {
+                    out.extend_from_slice(&extension::QUIC_TRANSPORT_PARAMETERS.to_be_bytes());
+                    with_len(out, 2, |out| out.extend_from_slice(&quic.parameters));
+                }
                 if let Some(protocol) = self.alpn.and_then(|i| self.config.alpn.get(i)) {
                     out.extend_from_slice(&extension::ALPN.to_be_bytes());
                     with_len(out, 2, |out| {
@@ -807,11 +970,16 @@ impl ServerConnection {
         self.expected_finished =
             Hmac::<Sha256>::mac(&finished_key(&client_handshake), &finished_hash);
         self.client_application = derive_secret(&master, b"c ap traffic", &finished_hash);
-        self.write = Some(Keys::new(derive_secret(
-            &master,
-            b"s ap traffic",
-            &finished_hash,
-        )));
+        let server_application = derive_secret(&master, b"s ap traffic", &finished_hash);
+        match &mut self.quic {
+            Some(quic) => {
+                quic.application_secrets = Some(QuicSecrets {
+                    client: self.client_application,
+                    server: server_application,
+                });
+            }
+            None => self.write = Some(Keys::new(server_application)),
+        }
         self.state = State::AwaitFinished;
         Ok(())
     }
@@ -829,7 +997,9 @@ impl ServerConnection {
         });
         self.transcript.update(&retry);
         self.send_handshake(&retry)?;
-        self.plain_record(content::CHANGE_CIPHER_SPEC, &[1]);
+        if self.quic.is_none() {
+            self.plain_record(content::CHANGE_CIPHER_SPEC, &[1]);
+        }
         self.state = State::Retry;
         Ok(())
     }
@@ -838,7 +1008,9 @@ impl ServerConnection {
         if !constant_time_eq(body, &self.expected_finished) {
             return Err(Error::Fatal(Alert::DecryptError));
         }
-        self.read = Some(Keys::new(self.client_application));
+        if self.quic.is_none() {
+            self.read = Some(Keys::new(self.client_application));
+        }
         self.state = State::Connected;
         Ok(())
     }
