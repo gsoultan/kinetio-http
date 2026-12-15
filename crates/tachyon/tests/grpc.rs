@@ -136,6 +136,7 @@ fn app() -> impl tachyon::Service {
     let health = Health::new();
     Routes::new()
         .send_gzip(true)
+        .grpc_web_cors("*")
         .add_service(health.clone())
         .add_service(Echo { health })
         .fallback(Router::new().route("/", get(async |_: Request<'_>| "plain http")))
@@ -502,6 +503,161 @@ fn client_reconnects() {
                 .await
         };
         assert_eq!(call(&channel).await.unwrap().value, "hello x");
+    });
+    server.stop();
+}
+
+// ----- gRPC-Web -------------------------------------------------------
+
+/// connect-go's gRPC-Web client calls tachyon over HTTP/1.1.
+#[test]
+fn grpc_web_interop() {
+    let Some(client) = go_client() else {
+        return;
+    };
+    let server = TestServer::start(Config::default(), app);
+    run_go_client(&client, &["web", &format!("http://{}", server.addr)]);
+    server.stop();
+}
+
+/// The text form, CORS, and plain gRPC refused over HTTP/1.1, checked
+/// byte by byte with tachyon's HTTP/1.1 client.
+#[test]
+fn grpc_web_text_and_cors() {
+    use tachyon::client::Client;
+
+    fn base64(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let n = chunk
+                .iter()
+                .enumerate()
+                .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+            for i in 0..4 {
+                out.push(if i <= chunk.len() {
+                    char::from(ALPHABET[(n >> (18 - 6 * i) & 63) as usize])
+                } else {
+                    '='
+                });
+            }
+        }
+        out
+    }
+    fn unbase64(text: &[u8]) -> Vec<u8> {
+        let value = |c: u8| match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            _ => 63,
+        };
+        let mut out = Vec::new();
+        for group in text.chunks(4) {
+            let n = group
+                .iter()
+                .take_while(|&&c| c != b'=')
+                .enumerate()
+                .fold(0u32, |n, (i, &c)| n | u32::from(value(c)) << (18 - 6 * i));
+            let len = group.iter().filter(|&&c| c != b'=').count() - 1;
+            out.extend_from_slice(&n.to_be_bytes()[1..=len]);
+        }
+        out
+    }
+    fn framed(message: &impl Message) -> Vec<u8> {
+        let mut body = vec![0; 5];
+        message.encode(&mut body);
+        let len = (body.len() - 5) as u32;
+        body[1..5].copy_from_slice(&len.to_be_bytes());
+        body
+    }
+
+    let server = TestServer::start(Config::default(), app);
+    let base = format!("http://{}", server.addr);
+    kinetio::Runtime::new().unwrap().block_on(async move {
+        let client = Client::new();
+
+        // Two requests in one base64 body, padded separately; three
+        // responses and the trailer frame come back.
+        let mut body = base64(&framed(&Int32Value { value: 2 }));
+        body.push_str(&base64(&[]));
+        let response = client
+            .post(&format!("{base}/tachyon.test.Echo/Count"))
+            .header("content-type", "application/grpc-web-text")
+            .header("origin", "https://page.example")
+            .body(body.into_bytes())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(
+            response.header("content-type"),
+            Some("application/grpc-web-text+proto")
+        );
+        assert_eq!(response.header("access-control-allow-origin"), Some("*"));
+        let bytes = unbase64(response.body());
+        let mut frames = Vec::new();
+        let mut rest = &bytes[..];
+        while rest.len() >= 5 {
+            let len = u32::from_be_bytes(rest[1..5].try_into().unwrap()) as usize;
+            frames.push((rest[0], rest[5..5 + len].to_vec()));
+            rest = &rest[5 + len..];
+        }
+        assert!(rest.is_empty());
+        assert_eq!(frames.len(), 3);
+        for (i, (flag, payload)) in frames[..2].iter().enumerate() {
+            assert_eq!(*flag, 0);
+            assert_eq!(
+                Int32Value::decode(payload).unwrap(),
+                Int32Value {
+                    value: i as i32 + 1
+                }
+            );
+        }
+        assert_eq!(frames[2], (0x80, b"grpc-status:0\r\n".to_vec()));
+
+        // An error before any message: the status is in the headers.
+        let response = client
+            .post(&format!("{base}/tachyon.test.Echo/Say"))
+            .header("content-type", "application/grpc-web+proto")
+            .body(framed(&StringValue {
+                value: "fail".to_owned(),
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.header("grpc-status"), Some("5"));
+        assert!(response.body().is_empty());
+
+        // The browser's preflight.
+        let response = client
+            .request(
+                tachyon::Method::Options,
+                &format!("{base}/tachyon.test.Echo/Say"),
+            )
+            .header("origin", "https://page.example")
+            .header("access-control-request-method", "POST")
+            .header("access-control-request-headers", "content-type,x-grpc-web")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 204);
+        assert_eq!(response.header("access-control-allow-origin"), Some("*"));
+        assert!(response
+            .header("access-control-allow-headers")
+            .unwrap()
+            .contains("x-grpc-web"));
+
+        // Plain gRPC needs HTTP/2.
+        let response = client
+            .post(&format!("{base}/tachyon.test.Echo/Say"))
+            .header("content-type", "application/grpc")
+            .body(framed(&StringValue::default()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 505);
     });
     server.stop();
 }

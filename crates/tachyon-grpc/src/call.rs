@@ -47,6 +47,42 @@ impl Encoding {
     }
 }
 
+/// How a call is carried over HTTP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Protocol {
+    /// gRPC: HTTP/2 with the status in trailers.
+    Grpc,
+    /// gRPC-Web: the trailers travel at the end of the body, so it works
+    /// over HTTP/1.1 and from browsers.
+    Web,
+    /// gRPC-Web with the body in base64, for clients that cannot handle
+    /// binary bodies.
+    WebText,
+}
+
+impl Protocol {
+    /// The protocol a request's `content-type` names, if it is one.
+    pub(crate) fn from_content_type(value: &str) -> Option<Protocol> {
+        let (protocol, rest) = if let Some(rest) = value.strip_prefix("application/grpc-web-text") {
+            (Protocol::WebText, rest)
+        } else if let Some(rest) = value.strip_prefix("application/grpc-web") {
+            (Protocol::Web, rest)
+        } else {
+            (Protocol::Grpc, value.strip_prefix("application/grpc")?)
+        };
+        (matches!(rest, "" | "+proto") || rest.starts_with(';') || rest.starts_with("+proto;"))
+            .then_some(protocol)
+    }
+
+    fn content_type(self) -> &'static str {
+        match self {
+            Protocol::Grpc => "application/grpc",
+            Protocol::Web => "application/grpc-web+proto",
+            Protocol::WebText => "application/grpc-web-text+proto",
+        }
+    }
+}
+
 /// Whether a `grpc-accept-encoding` list names gzip.
 pub(crate) fn accepts_gzip(list: &str) -> bool {
     list.split(',').any(|name| name.trim() == "gzip")
@@ -139,18 +175,29 @@ pub(crate) struct Out {
     response: ResponseWriter,
     started: bool,
     encoding: Encoding,
+    protocol: Protocol,
+    /// The origin gRPC-Web responses allow, if any.
+    cors: Option<&'static str>,
     buf: Vec<u8>,
     plain: Vec<u8>,
+    text: Vec<u8>,
 }
 
 impl Out {
-    pub(crate) fn new(response: ResponseWriter) -> Out {
+    pub(crate) fn new(
+        response: ResponseWriter,
+        protocol: Protocol,
+        cors: Option<&'static str>,
+    ) -> Out {
         Out {
             response,
             started: false,
             encoding: Encoding::Identity,
+            protocol,
+            cors,
             buf: Vec::new(),
             plain: Vec::new(),
+            text: Vec::new(),
         }
     }
 
@@ -162,12 +209,34 @@ impl Out {
 
     fn head(&self) -> HeaderList {
         let mut headers = HeaderList::new();
-        let _ = headers.insert("content-type", "application/grpc");
+        let _ = headers.insert("content-type", self.protocol.content_type());
         if self.encoding == Encoding::Gzip {
             let _ = headers.insert("grpc-encoding", "gzip");
         }
         let _ = headers.insert("grpc-accept-encoding", ACCEPT_ENCODING);
+        if let (Some(origin), false) = (self.cors, self.protocol == Protocol::Grpc) {
+            let _ = headers.insert("access-control-allow-origin", origin);
+            let _ = headers.insert(
+                "access-control-expose-headers",
+                "grpc-status, grpc-message, grpc-encoding",
+            );
+        }
         headers
+    }
+
+    /// Write `self.buf` as body bytes, in base64 for gRPC-Web text.
+    async fn write_buf(&mut self) -> Result<(), Status> {
+        let bytes = if self.protocol == Protocol::WebText {
+            self.text.clear();
+            crate::base64::encode(&self.buf, &mut self.text);
+            &self.text
+        } else {
+            &self.buf
+        };
+        self.response
+            .write(bytes)
+            .await
+            .map_err(|_| Status::cancelled("the stream was reset"))
     }
 
     async fn send<T: Message>(&mut self, message: &T) -> Result<(), Status> {
@@ -182,16 +251,33 @@ impl Out {
             &mut self.buf,
             &mut self.plain,
         )?;
-        self.response
-            .write(&self.buf)
-            .await
-            .map_err(|_| Status::cancelled("the stream was reset"))
+        self.write_buf().await
     }
 
     /// End the call with `status`: in the trailers if anything was sent,
     /// otherwise in a response that is only a head ("trailers-only").
-    pub(crate) fn finish(self, status: &Status) {
-        if self.started {
+    /// gRPC-Web has no HTTP trailers: they are a last frame of the body,
+    /// flagged 0x80, holding the fields as HTTP/1.1 header lines.
+    pub(crate) async fn finish(mut self, status: &Status) {
+        if self.started && self.protocol != Protocol::Grpc {
+            let mut trailers = HeaderList::new();
+            status.write(&mut trailers);
+            self.buf.clear();
+            self.buf.extend_from_slice(&[0x80, 0, 0, 0, 0]);
+            for (name, value) in trailers.iter() {
+                self.buf.extend_from_slice(name.as_bytes());
+                self.buf.push(b':');
+                self.buf.extend_from_slice(value.as_bytes());
+                self.buf.extend_from_slice(b"\r\n");
+            }
+            let len = u32::try_from(self.buf.len() - PREFIX).unwrap_or(0);
+            if let Some(slot) = self.buf.get_mut(1..PREFIX) {
+                slot.copy_from_slice(&len.to_be_bytes());
+            }
+            if self.write_buf().await.is_ok() {
+                self.response.finish(None);
+            }
+        } else if self.started {
             let mut trailers = HeaderList::new();
             status.write(&mut trailers);
             self.response.finish(Some(trailers));
@@ -212,6 +298,8 @@ pub struct Streaming<T> {
     ended: bool,
     encoding: Encoding,
     plain: Vec<u8>,
+    /// For gRPC-Web text: base64 read but not yet decoded.
+    text: Option<Vec<u8>>,
     _message: PhantomData<fn() -> T>,
 }
 
@@ -222,7 +310,7 @@ impl<T> std::fmt::Debug for Streaming<T> {
 }
 
 impl<T: Message> Streaming<T> {
-    fn new(body: BodyReader, max: usize, encoding: Encoding) -> Streaming<T> {
+    fn new(body: BodyReader, max: usize, encoding: Encoding, text: bool) -> Streaming<T> {
         Streaming {
             body,
             buf: Vec::new(),
@@ -231,6 +319,7 @@ impl<T: Message> Streaming<T> {
             ended: false,
             encoding,
             plain: Vec::new(),
+            text: text.then(Vec::new),
             _message: PhantomData,
         }
     }
@@ -252,7 +341,7 @@ impl<T: Message> Streaming<T> {
                 return message.map(Some);
             }
             if self.ended {
-                return if pending.is_empty() {
+                return if pending.is_empty() && self.text.as_ref().is_none_or(Vec::is_empty) {
                     Ok(None)
                 } else {
                     Err(Status::internal("the request ended inside a message"))
@@ -261,10 +350,16 @@ impl<T: Message> Streaming<T> {
             // Drop what has been decoded before making room for more.
             self.buf.drain(..self.pos.min(self.buf.len()));
             self.pos = 0;
-            match self.body.read(&mut self.buf).await {
+            let into = self.text.as_mut().unwrap_or(&mut self.buf);
+            match self.body.read(into).await {
                 Ok(0) => self.ended = true,
                 Ok(_) => {}
                 Err(_) => return Err(Status::cancelled("the stream was reset")),
+            }
+            if let Some(text) = &mut self.text {
+                let used = crate::base64::decode(text, &mut self.buf)
+                    .map_err(|()| Status::internal("malformed base64 in the request"))?;
+                text.drain(..used);
             }
         }
     }
@@ -307,6 +402,7 @@ pub struct Call<'a> {
     pub(crate) out: &'a mut Out,
     pub(crate) max_message: usize,
     pub(crate) encoding: Encoding,
+    pub(crate) text: bool,
 }
 
 impl std::fmt::Debug for Call<'_> {
@@ -340,7 +436,7 @@ impl<'a> Call<'a> {
         Res: Message,
         F: AsyncFnOnce(Req) -> Result<Res, Status>,
     {
-        let mut requests = Streaming::new(self.body, self.max_message, self.encoding);
+        let mut requests = Streaming::new(self.body, self.max_message, self.encoding, self.text);
         let request = requests.single().await?;
         let reply = handler(request).await?;
         self.out.send(&reply).await
@@ -356,7 +452,7 @@ impl<'a> Call<'a> {
         Res: Message,
         F: AsyncFnOnce(Req, &mut Sink<'_, Res>) -> Result<(), Status>,
     {
-        let mut requests = Streaming::new(self.body, self.max_message, self.encoding);
+        let mut requests = Streaming::new(self.body, self.max_message, self.encoding, self.text);
         let request = requests.single().await?;
         let mut sink = Sink {
             out: self.out,
@@ -375,7 +471,7 @@ impl<'a> Call<'a> {
         Res: Message,
         F: AsyncFnOnce(&mut Streaming<Req>) -> Result<Res, Status>,
     {
-        let mut requests = Streaming::new(self.body, self.max_message, self.encoding);
+        let mut requests = Streaming::new(self.body, self.max_message, self.encoding, self.text);
         let reply = handler(&mut requests).await?;
         self.out.send(&reply).await
     }
@@ -391,7 +487,7 @@ impl<'a> Call<'a> {
         Res: Message,
         F: AsyncFnOnce(&mut Streaming<Req>, &mut Sink<'_, Res>) -> Result<(), Status>,
     {
-        let mut requests = Streaming::new(self.body, self.max_message, self.encoding);
+        let mut requests = Streaming::new(self.body, self.max_message, self.encoding, self.text);
         let mut sink = Sink {
             out: self.out,
             _message: PhantomData,

@@ -15,6 +15,7 @@
 
 #![forbid(unsafe_code)]
 
+mod base64;
 mod call;
 mod client;
 mod health;
