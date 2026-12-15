@@ -11,9 +11,10 @@
 
 mod common;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use common::TestServer;
@@ -149,14 +150,17 @@ fn plain_http_shares_the_port() {
     server.stop();
 }
 
-#[test]
-fn grpc_go_interop() {
+/// Build the Go client, or explain why the test is skipped.
+fn go_client() -> Option<PathBuf> {
     if Command::new("go").arg("version").output().is_err() {
         eprintln!("skipped: go is not installed");
-        return;
+        return None;
     }
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/grpc-go");
     let client = Path::new(env!("CARGO_TARGET_TMPDIR")).join("grpc-go-client");
+    // Tests run in parallel; build once.
+    static BUILD: Mutex<()> = Mutex::new(());
+    let _guard = BUILD.lock().unwrap_or_else(PoisonError::into_inner);
     let build = Command::new("go")
         .args(["build", "-o"])
         .arg(&client)
@@ -170,14 +174,16 @@ fn grpc_go_interop() {
             "skipped: could not build the Go client: {}",
             String::from_utf8_lossy(&build.stderr)
         );
-        return;
+        return None;
     }
+    Some(client)
+}
 
-    let server = TestServer::start(Config::default(), app);
-    let run = Command::new(&client)
-        .arg(server.addr.to_string())
-        .env("NO_PROXY", "127.0.0.1")
-        .env("no_proxy", "127.0.0.1")
+fn run_go_client(client: &Path, args: &[&str]) {
+    let run = Command::new(client)
+        .args(args)
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&run.stdout);
@@ -185,6 +191,32 @@ fn grpc_go_interop() {
         run.status.success() && stdout.trim_end().ends_with("PASS"),
         "grpc-go client failed:\n{stdout}\n{}",
         String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn grpc_go_interop() {
+    let Some(client) = go_client() else {
+        return;
+    };
+    let server = TestServer::start(Config::default(), app);
+    run_go_client(&client, &[&server.addr.to_string()]);
+    server.stop();
+}
+
+/// The same calls over TLS 1.3, with HTTP/2 chosen by ALPN.
+#[test]
+fn grpc_go_interop_over_tls() {
+    let Some(client) = go_client() else {
+        return;
+    };
+    let server = TestServer::start_tls(Config::default(), app);
+    run_go_client(
+        &client,
+        &[
+            &format!("localhost:{}", server.addr.port()),
+            common::fixture("cert.pem").to_str().unwrap(),
+        ],
     );
     server.stop();
 }

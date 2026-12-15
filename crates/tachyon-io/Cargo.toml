@@ -11,6 +11,8 @@ repository.workspace = true
 tachyon-core.workspace = true
 tachyon-codec.workspace = true
 tachyon-service.workspace = true
+tachyon-tls.workspace = true
+tachyon-crypto.workspace = true
 kinetio.workspace = true
 
 [lints]

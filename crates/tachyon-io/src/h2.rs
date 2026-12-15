@@ -14,7 +14,6 @@ use std::rc::Rc;
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
-use kinetio::net::TcpStream;
 use kinetio::JoinHandle;
 use tachyon_codec::h2::frame::ErrorCode;
 use tachyon_codec::h2::{self, Connection, Event, RequestBuf};
@@ -22,6 +21,7 @@ use tachyon_core::{Method, Request, Version};
 use tachyon_service::stream::{exchange, BodyReader, ResponseWriter, Transport};
 use tachyon_service::Service;
 
+use crate::io::Io;
 use crate::server::{Config, CoreState};
 
 /// Least free space in the read buffer before a read.
@@ -208,7 +208,7 @@ async fn handle_stream<S: Service>(
 /// Serve an HTTP/2 connection whose first bytes, starting with the client
 /// preface, are already in `buf`.
 pub(crate) async fn serve<S: Service + 'static>(
-    stream: TcpStream,
+    stream: &Io,
     peer: SocketAddr,
     service: Rc<S>,
     config: Config,
@@ -236,7 +236,7 @@ pub(crate) async fn serve<S: Service + 'static>(
     };
     // Set when the writer changes what the reader's timer should wait for.
     let rearm = Cell::new(false);
-    let (stream, shared, state, rearm) = (&stream, &shared, &*state, &rearm);
+    let (shared, state, rearm) = (&shared, &*state, &rearm);
 
     let reader = async {
         buf.reserve(READ_BUFFER.saturating_sub(buf.len()));

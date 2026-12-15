@@ -1,5 +1,6 @@
 // An independent gRPC client (grpc-go) that exercises a tachyon server.
-// Run by tests/grpc.rs with the server address as its only argument.
+// Run by tests/grpc.rs with the server address and, to use TLS, the
+// certificate to trust.
 // Prints "PASS" and exits 0 when every check holds.
 package main
 
@@ -14,6 +15,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/encoding/gzip"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
@@ -50,7 +52,15 @@ func say(ctx context.Context, conn *grpc.ClientConn, text string, opts ...grpc.C
 }
 
 func main() {
-	conn, err := grpc.NewClient(os.Args[1], grpc.WithTransportCredentials(insecure.NewCredentials()))
+	// With a second argument, speak TLS and trust that certificate.
+	creds := insecure.NewCredentials()
+	target := os.Args[1]
+	if len(os.Args) > 2 {
+		var err error
+		creds, err = credentials.NewClientTLSFromFile(os.Args[2], "localhost")
+		must(err, "load certificate")
+	}
+	conn, err := grpc.NewClient(target, grpc.WithTransportCredentials(creds))
 	must(err, "dial")
 	defer conn.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

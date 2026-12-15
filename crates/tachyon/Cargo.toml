@@ -15,6 +15,7 @@ tachyon-io.workspace = true
 tachyon-json.workspace = true
 tachyon-protobuf.workspace = true
 tachyon-grpc.workspace = true
+tachyon-tls.workspace = true
 tachyon-macros.workspace = true
 
 [dev-dependencies]
