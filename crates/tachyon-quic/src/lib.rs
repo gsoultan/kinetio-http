@@ -8,6 +8,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod frame;
 pub mod keys;
 pub mod packet;
+pub mod params;
+pub mod ranges;
 pub mod varint;
