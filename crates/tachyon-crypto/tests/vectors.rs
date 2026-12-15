@@ -11,6 +11,7 @@
 use tachyon_crypto::aead::ChaCha20Poly1305;
 use tachyon_crypto::hash::{Hash, Sha256, Sha384, Sha512};
 use tachyon_crypto::hmac::Hmac;
+use tachyon_crypto::p256::{Signature, SigningKey, VerifyingKey};
 use tachyon_crypto::x25519::{public_key, x25519};
 use tachyon_crypto::{constant_time_eq, hkdf};
 
@@ -104,11 +105,46 @@ fn differential_vectors() {
                 assert_eq!(x25519(&array(&f[0]), &array(&f[1])).unwrap(), f[2][..]);
                 assert_eq!(public_key(&array(&f[0])), f[3][..]);
             }
+            "ecdsa" => {
+                let key = SigningKey::from_bytes(&array(&f[0])).unwrap();
+                let public = key.verifying_key();
+                assert_eq!(public.to_sec1()[..], f[1][..]);
+                assert_eq!(VerifyingKey::from_sec1(&f[1]), Some(public));
+
+                // Deterministic nonces make the signature reproducible.
+                let signature = key.sign(&f[2]);
+                assert_eq!([signature.r, signature.s].concat(), f[3]);
+                let mut der = Vec::new();
+                signature.write_der(&mut der);
+                assert_eq!(der, f[4]);
+                assert_eq!(Signature::from_der(&der), Some(signature));
+                assert!(public.verify(&f[2], &signature));
+
+                // A signature OpenSSL made with its own random nonce.
+                let theirs = Signature {
+                    r: array(&f[5][..32]),
+                    s: array(&f[5][32..]),
+                };
+                assert!(public.verify(&f[2], &theirs));
+
+                // Anything else must fail.
+                let mut message = f[2].clone();
+                message.push(1);
+                assert!(!public.verify(&message, &theirs));
+                let mut wrong = theirs;
+                wrong.s[31] ^= 1;
+                assert!(!public.verify(&f[2], &wrong));
+                let mut wrong = theirs;
+                wrong.r[0] ^= 0x40;
+                assert!(!public.verify(&f[2], &wrong));
+                let other = SigningKey::from_bytes(&[7; 32]).unwrap().verifying_key();
+                assert!(!other.verify(&f[2], &theirs));
+            }
             other => panic!("unknown vector kind {other}"),
         }
     }
     // Guard against a truncated or partly ignored file.
-    assert_eq!(counts.len(), 9, "{counts:?}");
+    assert_eq!(counts.len(), 10, "{counts:?}");
     assert!(counts.values().all(|&n| n >= 8), "{counts:?}");
 }
 
@@ -193,4 +229,95 @@ fn constant_time_comparison() {
     assert!(constant_time_eq(b"same", b"same"));
     assert!(!constant_time_eq(b"same", b"sama"));
     assert!(!constant_time_eq(b"same", b"sam"));
+}
+
+/// RFC 6979, appendix A.2.5: P-256 with SHA-256, message "sample".
+#[test]
+fn ecdsa_rfc_6979() {
+    let key = unhex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
+    let signature = SigningKey::from_bytes(&array(&key))
+        .unwrap()
+        .sign(b"sample");
+    assert_eq!(
+        signature.r[..],
+        unhex("efd48b2aacb6a8fd1140dd9cd45e81d69d2c877b56aaf991c34d0ea84eaf3716")
+    );
+    assert_eq!(
+        signature.s[..],
+        unhex("f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8")
+    );
+}
+
+#[test]
+fn ecdsa_rejects_bad_keys_and_signatures() {
+    let n = unhex("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551");
+    assert!(SigningKey::from_bytes(&[0; 32]).is_none());
+    assert!(SigningKey::from_bytes(&array(&n)).is_none());
+    assert!(SigningKey::from_bytes(&[0xff; 32]).is_none());
+
+    let key = SigningKey::from_bytes(&[9; 32]).unwrap().verifying_key();
+    let sec1 = key.to_sec1();
+    // Off the curve, compressed, wrong length, coordinate out of range.
+    let mut off = sec1;
+    off[64] ^= 1;
+    assert!(VerifyingKey::from_sec1(&off).is_none());
+    assert!(VerifyingKey::from_sec1(&sec1[..33]).is_none());
+    assert!(VerifyingKey::from_sec1(&sec1[..64]).is_none());
+    let mut big = sec1;
+    big[1..33].fill(0xff);
+    assert!(VerifyingKey::from_sec1(&big).is_none());
+
+    // r or s of zero, or not below the order.
+    let good = SigningKey::from_bytes(&[9; 32]).unwrap().sign(b"m");
+    for (r, s) in [
+        ([0; 32], good.s),
+        (good.r, [0; 32]),
+        (array(&n), good.s),
+        (good.r, array(&n)),
+    ] {
+        assert!(!key.verify(b"m", &Signature { r, s }));
+    }
+
+    // DER that is not exactly a signature.
+    let mut der = Vec::new();
+    good.write_der(&mut der);
+    assert!(Signature::from_der(&der[..der.len() - 1]).is_none());
+    let mut trailing = der.clone();
+    trailing.push(0);
+    assert!(Signature::from_der(&trailing).is_none());
+    assert!(Signature::from_der(&[0x30, 0]).is_none());
+}
+
+#[test]
+fn loads_private_keys() {
+    use tachyon_crypto::p256::KeyError;
+    let public = unhex(include_str!("fixtures/public.hex").trim());
+    for pem in [
+        include_str!("fixtures/pkcs8.pem"),
+        include_str!("fixtures/sec1.pem"),
+    ] {
+        let key = SigningKey::from_pem(pem).unwrap();
+        assert_eq!(key.verifying_key().to_sec1()[..], public[..]);
+    }
+    assert_eq!(
+        SigningKey::from_pem(include_str!("fixtures/rsa.pem")).err(),
+        Some(KeyError::Unsupported)
+    );
+    assert_eq!(
+        SigningKey::from_pem(include_str!("fixtures/p384.pem")).err(),
+        Some(KeyError::Unsupported)
+    );
+    assert_eq!(
+        SigningKey::from_pem(include_str!("fixtures/cert.pem")).err(),
+        Some(KeyError::NoKey)
+    );
+    assert_eq!(SigningKey::from_pem("").err(), Some(KeyError::NoKey));
+
+    // Truncations of a good key never panic and never load.
+    let der = tachyon_crypto::pem::parse(include_str!("fixtures/pkcs8.pem")).unwrap()[0]
+        .data
+        .clone();
+    for cut in 0..der.len() {
+        assert!(SigningKey::from_pkcs8_der(&der[..cut]).is_err());
+    }
 }

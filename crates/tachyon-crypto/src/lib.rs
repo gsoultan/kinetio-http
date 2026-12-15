@@ -11,9 +11,12 @@
 
 pub mod aead;
 pub mod chacha20;
+pub mod der;
 pub mod hash;
 pub mod hkdf;
 pub mod hmac;
+pub mod p256;
+pub mod pem;
 pub mod poly1305;
 pub mod x25519;
 
