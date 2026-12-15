@@ -54,9 +54,50 @@ Run the example with `cargo run --release --example hello`.
   size, rapid reset (CVE-2023-44487), CONTINUATION and control-frame
   floods, stalled flow-control windows.
 
+## gRPC
+
+`tachyon::grpc` serves gRPC over HTTP/2 with nothing borrowed from other
+crates: message framing, status trailers, deadlines and the protobuf codec
+are all in this repository.
+
+```rust
+use tachyon::grpc::{Call, GrpcService, Routes, Status};
+use tachyon::protobuf::Message;
+
+#[derive(Message, Default)]
+struct HelloRequest { #[proto(1)] name: String }
+#[derive(Message, Default)]
+struct HelloReply { #[proto(1)] message: String }
+
+struct Greeter;
+
+impl GrpcService for Greeter {
+    const NAME: &'static str = "helloworld.Greeter";
+
+    async fn call(&self, method: &str, call: Call<'_>) -> Result<(), Status> {
+        match method {
+            "SayHello" => call.unary(async |req: HelloRequest| {
+                Ok(HelloReply { message: format!("hello {}", req.name) })
+            }).await,
+            _ => Err(Status::unimplemented("unknown method")),
+        }
+    }
+}
+
+let app = Routes::new().add_service(Greeter).fallback(router);
+```
+
+Unary, server streaming, client streaming and bidirectional calls are
+supported, as is the standard `grpc.health.v1.Health` service
+(`tachyon::grpc::Health`). A `grpc-timeout` deadline or a reset from the
+caller drops the handler. The test suite runs grpc-go against a tachyon
+server. Message compression, code generation from `.proto` files,
+reflection and gRPC-Web are not built yet; services are written by hand as
+above.
+
 ## Not built yet
 
-Streaming over HTTP/1.1, an HTTP client, gRPC, TLS and HTTP/3. Until TLS lands,
+Streaming over HTTP/1.1, an HTTP client, TLS and HTTP/3. Until TLS lands,
 HTTP/2 is cleartext only, which browsers do not speak: put a TLS-terminating
 proxy in front. An HTTP/2 request costs one task allocation, so the
 zero-allocation claim covers HTTP/1.1 only. No benchmarks against other

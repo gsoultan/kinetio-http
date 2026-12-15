@@ -46,6 +46,16 @@ pub mod protobuf {
     pub use tachyon_protobuf::*;
 }
 
+/// gRPC: services, the four call shapes, status codes and health checking.
+pub mod grpc {
+    pub use tachyon_grpc::*;
+}
+
+/// Timers on the current core's runtime.
+pub mod time {
+    pub use tachyon_io::time::*;
+}
+
 /// Streamed exchanges: request bodies read as they arrive and responses
 /// written in pieces. See [`Service::call_stream`].
 pub mod stream {
