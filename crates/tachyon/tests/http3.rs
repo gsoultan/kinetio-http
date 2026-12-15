@@ -11,13 +11,17 @@
 mod common;
 
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use common::{fixture, TestServer};
 use tachyon::routing::{get, post};
 use tachyon::stream::{BodyReader, ResponseWriter};
-use tachyon::{Config, HeaderList, Request, Response, Router, Service, StatusCode, Version};
+use tachyon::{
+    Config, HeaderList, Request, Response, Router, Server, Service, Shutdown, StatusCode, Version,
+};
 
 static BIG: [u8; 3_000_000] = [b'x'; 3_000_000];
 
@@ -95,11 +99,13 @@ impl Service for App {
     }
 }
 
-#[test]
-fn quic_go_http3_client() {
+/// Build the Go client, or say why not.
+fn go_client() -> Option<PathBuf> {
+    static BUILD: Mutex<()> = Mutex::new(());
+    let _one_at_a_time = BUILD.lock().unwrap();
     if Command::new("go").arg("version").output().is_err() {
         eprintln!("skipped: go is not installed");
-        return;
+        return None;
     }
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/h3-go");
     let client = Path::new(env!("CARGO_TARGET_TMPDIR")).join("h3-go");
@@ -115,10 +121,13 @@ fn quic_go_http3_client() {
         "{}",
         String::from_utf8_lossy(&build.stderr)
     );
+    Some(client)
+}
 
-    let server = TestServer::start_h3(Config::default(), || App(router()));
-    let run = Command::new(&client)
-        .arg(format!("localhost:{}", server.addr.port()))
+/// Run the Go client's whole exchange against `port`.
+fn exchange(client: &Path, port: u16) {
+    let run = Command::new(client)
+        .arg(format!("localhost:{port}"))
         .arg(fixture("cert.pem"))
         .output()
         .unwrap();
@@ -128,5 +137,92 @@ fn quic_go_http3_client() {
         "{stdout}\n{}",
         String::from_utf8_lossy(&run.stderr)
     );
+}
+
+#[test]
+fn quic_go_http3_client() {
+    let Some(client) = go_client() else {
+        return;
+    };
+    let server = TestServer::start_h3(Config::default(), || App(router()));
+    exchange(&client, server.addr.port());
     server.stop();
+}
+
+/// The whole server: HTTP/3 on the UDP port beside HTTP/1.1 and HTTP/2
+/// on the TCP port of the same number, on two cores.
+#[test]
+fn server_with_http3_beside_tcp() {
+    let Some(client) = go_client() else {
+        return;
+    };
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let certificate = std::fs::read_to_string(fixture("cert.pem")).unwrap();
+    let key = std::fs::read_to_string(fixture("pkcs8.pem")).unwrap();
+    let tls = tachyon::tls::ServerConfig::from_pem(&certificate, &key)
+        .unwrap()
+        .alpn(&[b"h2", b"http/1.1"])
+        .unwrap();
+    let shutdown = Shutdown::new();
+    let handle = shutdown.clone();
+    let thread = std::thread::spawn(move || {
+        Server::bind(addr)
+            .unwrap()
+            .workers(2)
+            .with_tls(Arc::new(tls))
+            .with_http3()
+            .with_shutdown(handle)
+            .serve(|_| App(router()))
+    });
+
+    // Over TCP, once the listeners are up.
+    let url = format!("https://localhost:{port}/users/7");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let curl = Command::new("curl")
+            .args(["-sS", "--http2", "--cacert"])
+            .arg(fixture("cert.pem"))
+            .arg(&url)
+            .output();
+        match curl {
+            Err(_) => {
+                eprintln!("curl is not installed; the TCP side goes unchecked");
+                std::thread::sleep(Duration::from_millis(300));
+                break;
+            }
+            Ok(curl) if curl.status.success() => {
+                let body = String::from_utf8_lossy(&curl.stdout);
+                assert!(body.starts_with("user 7 "), "{body}");
+                break;
+            }
+            Ok(curl) => {
+                assert!(
+                    Instant::now() < deadline,
+                    "{}",
+                    String::from_utf8_lossy(&curl.stderr)
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    // Over QUIC.
+    exchange(&client, port);
+
+    shutdown.shutdown();
+    thread.join().unwrap().unwrap();
+}
+
+#[test]
+fn http3_without_a_certificate_is_refused() {
+    let error = Server::bind("127.0.0.1:0")
+        .unwrap()
+        .with_http3()
+        .serve(|_| App(router()))
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
 }

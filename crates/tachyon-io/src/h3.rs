@@ -303,7 +303,20 @@ pub async fn serve_h3_on<S>(
 where
     S: Service + 'static,
 {
-    let service = Rc::new(service);
+    serve_shared(socket, Rc::new(service), config, tls, shutdown).await
+}
+
+/// [`serve_h3_on`] for a service that the TCP side of the core also uses.
+pub(crate) async fn serve_shared<S>(
+    socket: UdpSocket,
+    service: Rc<S>,
+    config: Config,
+    tls: Arc<TlsConfig>,
+    shutdown: Option<Shutdown>,
+) -> io::Result<()>
+where
+    S: Service + 'static,
+{
     let quic_tls = tls.for_quic(&[b"h3"]);
     let epoch = Instant::now();
     let limits = tachyon_h3::Config {

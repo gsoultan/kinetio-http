@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use kinetio::net::TcpListener;
+use kinetio::net::{TcpListener, UdpSocket};
 use tachyon_service::Service;
 
 use tachyon_tls::ServerConfig as TlsConfig;
@@ -103,6 +103,7 @@ pub struct Server {
     config: Config,
     shutdown: Option<Shutdown>,
     tls: Option<Arc<TlsConfig>>,
+    http3: bool,
 }
 
 impl Server {
@@ -121,6 +122,7 @@ impl Server {
             config: Config::default(),
             shutdown: None,
             tls: None,
+            http3: false,
         })
     }
 
@@ -144,6 +146,18 @@ impl Server {
         self
     }
 
+    /// Also serve HTTP/3, over QUIC on the UDP port of the same number.
+    /// It needs the certificate given to [`Server::with_tls`].
+    ///
+    /// HTTP/3 is served from the first core only, since kinetio cannot
+    /// yet share one UDP port between cores. Browsers move to HTTP/3
+    /// when a response over TCP carries an `alt-svc` header naming it,
+    /// such as `h3=":443"`.
+    pub fn with_http3(mut self) -> Server {
+        self.http3 = true;
+        self
+    }
+
     /// Stop the server when `shutdown` is triggered.
     pub fn with_shutdown(mut self, shutdown: Shutdown) -> Server {
         self.shutdown = Some(shutdown);
@@ -154,7 +168,8 @@ impl Server {
     /// that core's thread, so the service it returns need not be `Send`.
     ///
     /// # Errors
-    /// If a runtime cannot start or a listener cannot bind.
+    /// If a runtime cannot start or a listener cannot bind, or HTTP/3 was
+    /// asked for without a certificate.
     pub fn serve<F, S>(self, make_service: F) -> io::Result<()>
     where
         F: Fn(usize) -> S + Sync,
@@ -166,20 +181,40 @@ impl Server {
             config,
             shutdown,
             tls,
+            http3,
         } = self;
+        if http3 && tls.is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "HTTP/3 needs the certificate given to with_tls",
+            ));
+        }
         let (make_service, shutdown, tls) = (&make_service, &shutdown, &tls);
         let results = kinetio::Builder::new()
             .workers(workers)
             .run(move |core| async move {
                 let listener = TcpListener::bind_reuseport(addr)?;
-                accept_loop(
-                    listener,
-                    make_service(core),
-                    config,
-                    tls.clone(),
-                    shutdown.clone(),
-                )
-                .await
+                let service = Rc::new(make_service(core));
+                let quic = match tls {
+                    Some(tls) if http3 && core == 0 => {
+                        let socket = UdpSocket::bind(addr)?;
+                        Some(kinetio::spawn(crate::h3::serve_shared(
+                            socket,
+                            service.clone(),
+                            config,
+                            tls.clone(),
+                            shutdown.clone(),
+                        )))
+                    }
+                    _ => None,
+                };
+                accept_loop(listener, service, config, tls.clone(), shutdown.clone()).await?;
+                match quic {
+                    Some(quic) => quic
+                        .await
+                        .unwrap_or_else(|_| Err(io::Error::other("the HTTP/3 task failed"))),
+                    None => Ok(()),
+                }
             })?;
         results.into_iter().collect()
     }
@@ -202,7 +237,7 @@ pub async fn serve_on<S>(
 where
     S: Service + 'static,
 {
-    accept_loop(listener, service, config, None, shutdown).await
+    accept_loop(listener, Rc::new(service), config, None, shutdown).await
 }
 
 /// As [`serve_on`], serving TLS 1.3 with `tls`.
@@ -219,12 +254,12 @@ pub async fn serve_tls_on<S>(
 where
     S: Service + 'static,
 {
-    accept_loop(listener, service, config, Some(tls), shutdown).await
+    accept_loop(listener, Rc::new(service), config, Some(tls), shutdown).await
 }
 
 async fn accept_loop<S>(
     listener: TcpListener,
-    service: S,
+    service: Rc<S>,
     config: Config,
     tls: Option<Arc<TlsConfig>>,
     shutdown: Option<Shutdown>,
@@ -232,7 +267,6 @@ async fn accept_loop<S>(
 where
     S: Service + 'static,
 {
-    let service = Rc::new(service);
     let state = Rc::new(CoreState::default());
 
     // The tick only exists to notice a shutdown request; a server without a
