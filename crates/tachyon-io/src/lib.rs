@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+mod client;
 mod conn;
 mod date;
 mod h1_stream;
@@ -16,6 +17,7 @@ mod io;
 mod layer;
 mod server;
 
+pub use client::{Client, ClientBuilder, ClientError, ClientResponse, RequestBuilder};
 pub use h3::serve_h3_on;
 pub use layer::{Timeout, TimeoutService};
 pub use server::{serve_on, serve_tls_on, Config, Server, Shutdown};

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use kinetio::buf::IoBuf;
 use kinetio::net::TcpStream;
-use tachyon_tls::{ServerConfig, ServerConnection};
+use tachyon_tls::{ClientConfig, Connection, ServerConfig};
 
 /// Ciphertext read from the socket at a time: one full TLS record.
 const TLS_READ: usize = 17 * 1024;
@@ -32,14 +32,26 @@ impl Io {
     /// # Errors
     /// If the configuration cannot serve connections.
     pub(crate) fn tls(tcp: TcpStream, config: &ServerConfig) -> io::Result<Io> {
-        let tls = ServerConnection::new(config).map_err(io::Error::other)?;
-        Ok(Io::Tls(Box::new(TlsStream {
-            tcp,
-            tls: RefCell::new(tls),
-            scratch: Cell::new(Vec::new()),
-            writing: Cell::new(false),
-            waiters: RefCell::new(Vec::new()),
-        })))
+        let tls = Connection::server(config).map_err(io::Error::other)?;
+        Ok(Io::Tls(Box::new(TlsStream::new(tcp, tls))))
+    }
+
+    /// A client's TLS stream to `host` over `tcp`, once the handshake is
+    /// complete.
+    ///
+    /// # Errors
+    /// If the handshake fails: the server's certificate is not trusted
+    /// or does not name `host`, or the connection is lost.
+    pub(crate) async fn tls_client(
+        tcp: TcpStream,
+        config: &ClientConfig,
+        host: &str,
+    ) -> io::Result<Io> {
+        let tls = Connection::client(config, host)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        let stream = TlsStream::new(tcp, tls);
+        stream.handshake().await?;
+        Ok(Io::Tls(Box::new(stream)))
     }
 
     /// Read some bytes, appending them to `buf`. Zero means the peer has
@@ -78,7 +90,7 @@ impl Io {
 
 pub(crate) struct TlsStream {
     tcp: TcpStream,
-    tls: RefCell<ServerConnection>,
+    tls: RefCell<Connection>,
     /// The buffer ciphertext is read into, kept between reads.
     scratch: Cell<Vec<u8>>,
     /// Held while a task writes to the socket: the reader (answering a
@@ -99,6 +111,43 @@ impl Drop for Writing<'_> {
 }
 
 impl TlsStream {
+    fn new(tcp: TcpStream, tls: Connection) -> TlsStream {
+        TlsStream {
+            tcp,
+            tls: RefCell::new(tls),
+            scratch: Cell::new(Vec::new()),
+            writing: Cell::new(false),
+            waiters: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Exchange handshake messages until the connection is ready for
+    /// application data. A server's stream does this within its first
+    /// read; a client must finish it before writing.
+    async fn handshake(&self) -> io::Result<()> {
+        loop {
+            self.flush().await?;
+            if !self.tls.borrow().is_handshaking() {
+                return Ok(());
+            }
+            let mut scratch = self.scratch.take();
+            scratch.clear();
+            scratch.reserve(TLS_READ);
+            let (result, scratch) = self.tcp.read(scratch).await;
+            let outcome = match result {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(_) => self.tls.borrow_mut().read_tls(&scratch),
+                Err(error) => return Err(error),
+            };
+            self.scratch.set(scratch);
+            if let Err(error) = outcome {
+                // Send the alert that says why, then give up.
+                let _ = self.flush().await;
+                return Err(io::Error::new(io::ErrorKind::InvalidData, error));
+            }
+        }
+    }
+
     async fn lock(&self) -> Writing<'_> {
         poll_fn(|cx| {
             if self.writing.replace(true) {
