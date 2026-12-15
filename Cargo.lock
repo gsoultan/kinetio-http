@@ -248,6 +248,7 @@ dependencies = [
  "tachyon-io",
  "tachyon-protobuf",
  "tachyon-service",
+ "tachyon-tls",
 ]
 
 [[package]]

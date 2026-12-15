@@ -111,11 +111,32 @@ and `Routes::send_gzip(true)` compresses responses for callers that
 accept gzip; the message size limit applies after decompression. The
 test suite runs grpc-go against a tachyon server.
 
+### Calling services
+
+`tachyon::grpc::Channel` is a gRPC client on tachyon's own HTTP/2 client:
+one connection per channel, shared by any number of calls at once, made
+again if it is lost. It does all four call shapes, deadlines
+(`with_timeout`, sent as `grpc-timeout`), metadata, gzip both ways and
+TLS with `h2` chosen by ALPN.
+
+```rust
+let channel = Channel::connect("http://127.0.0.1:50051").await?;
+let guide = RouteGuideClient::new(channel);          // generated
+let feature = guide.get_feature(&Point { latitude: 1, longitude: 2 }).await?;
+
+let mut chat = guide.route_chat().await?;
+chat.send(&note).await?;
+while let Some(reply) = chat.message().await? { /* ... */ }
+```
+
+The tests call a grpc-go server with it, plain and over TLS, as well as
+tachyon's own server.
+
 ### Code generation from `.proto` files
 
 `tachyon-build` reads proto2 and proto3 files with its own parser and
-writes the messages, enums, oneofs and services, as tonic-build does for
-tonic. In `build.rs`:
+writes the messages, enums, oneofs, a server trait and a typed client
+for each service, as tonic-build does for tonic. In `build.rs`:
 
 ```rust
 fn main() {
@@ -243,13 +264,16 @@ server and Go's `net/http`.
 
 It does not follow redirects, speak HTTP/2 or HTTP/3, go through proxies,
 or stream bodies: requests and responses are held in memory, the latter
-up to a limit. Name lookups use the system resolver on kinetio's
+up to a limit. For HTTP/2 there is `tachyon::client::Http2Client`, one
+multiplexed connection whose requests are streams written and read as
+they go; the gRPC `Channel` runs on it. Name lookups use the system resolver on kinetio's
 blocking pool.
 
 ## Not built yet
 
 Compression is gzip only (no Brotli or zstd) and covers buffered
-responses, not streamed ones. The client speaks HTTP/1.1 only. A request
+responses, not streamed ones. The HTTP/1.1 `Client` does not upgrade to
+HTTP/2 by itself; `Http2Client` is separate and has no connection pool. A request
 over HTTP/2 or HTTP/3 costs one task allocation, so the zero-allocation
 claim covers HTTP/1.1 over cleartext only.
 
@@ -267,7 +291,7 @@ been measured; HTTP/2 and HTTP/3 have not.
 | Crate | Contains | Depends on |
 |---|---|---|
 | `tachyon-core` | `Request`, `Response`, headers, status, method | std |
-| `tachyon-codec` | Sans-I/O HTTP/1.1 parser and encoder; HTTP/2 frames, HPACK and connection state machine; WebSocket frames | core |
+| `tachyon-codec` | Sans-I/O HTTP/1.1 parser and encoder; HTTP/2 frames, HPACK and server and client state machines; WebSocket frames | core |
 | `tachyon-service` | `Service` and `Layer` traits without `Send` bounds | core |
 | `tachyon-quic` | Sans-I/O QUIC transport: packets, streams, loss recovery | rustls |
 | `tachyon-h3` | Sans-I/O HTTP/3 connection and QPACK | core, codec, quic |

@@ -26,6 +26,33 @@ pub enum Code {
     Unauthenticated = 16,
 }
 
+impl Code {
+    /// The code numbered `n`, if there is one.
+    #[must_use]
+    pub fn from_u8(n: u8) -> Option<Code> {
+        const ALL: [Code; 17] = [
+            Code::Ok,
+            Code::Cancelled,
+            Code::Unknown,
+            Code::InvalidArgument,
+            Code::DeadlineExceeded,
+            Code::NotFound,
+            Code::AlreadyExists,
+            Code::PermissionDenied,
+            Code::ResourceExhausted,
+            Code::FailedPrecondition,
+            Code::Aborted,
+            Code::OutOfRange,
+            Code::Unimplemented,
+            Code::Internal,
+            Code::Unavailable,
+            Code::DataLoss,
+            Code::Unauthenticated,
+        ];
+        ALL.get(usize::from(n)).copied()
+    }
+}
+
 /// How a call ended: a code and a message for the caller.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Status {
@@ -100,6 +127,23 @@ impl Status {
         &self.message
     }
 
+    /// The status in `grpc-status` and `grpc-message`, if there is one.
+    /// An unknown code reads as [`Code::Unknown`].
+    #[must_use]
+    pub fn from_headers(headers: &HeaderList) -> Option<Status> {
+        let code = headers.get("grpc-status")?;
+        let code = code
+            .parse::<u8>()
+            .ok()
+            .and_then(Code::from_u8)
+            .unwrap_or(Code::Unknown);
+        let message = headers
+            .get("grpc-message")
+            .map(percent_decode)
+            .unwrap_or_default();
+        Some(Status::new(code, message))
+    }
+
     /// Append `grpc-status` and, if there is a message, `grpc-message`.
     pub(crate) fn write(&self, headers: &mut HeaderList) {
         let code = self.code as u8;
@@ -144,6 +188,49 @@ fn percent_encode(message: &str) -> String {
     out
 }
 
+/// Undo [`percent_encode`]. Malformed escapes are kept as they are, and
+/// bytes that are not UTF-8 are replaced, as the gRPC spec asks.
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&byte) = bytes.get(i) {
+        let hex = bytes
+            .get(i + 1..i + 3)
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (byte, hex) {
+            (b'%', Some(decoded)) => {
+                out.push(decoded);
+                i += 3;
+            }
+            _ => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Write a `grpc-timeout` value for `limit`, in the coarsest unit that
+/// keeps it within eight digits.
+pub(crate) fn format_timeout(limit: std::time::Duration) -> String {
+    let nanos = limit.as_nanos();
+    for (unit, per) in [
+        ("n", 1),
+        ("u", 1_000),
+        ("m", 1_000_000),
+        ("S", 1_000_000_000),
+    ] {
+        let n = nanos.div_ceil(per);
+        if n < 100_000_000 {
+            return format!("{n}{unit}");
+        }
+    }
+    format!("{}M", nanos.div_ceil(60_000_000_000).min(99_999_999))
+}
+
 /// Parse a `grpc-timeout` value: up to eight digits and a unit.
 pub(crate) fn parse_timeout(value: &str) -> Option<std::time::Duration> {
     use std::time::Duration;
@@ -182,6 +269,42 @@ mod tests {
             headers.get("grpc-message"),
             Some("no t%C3%B6ken: 100%25%0A")
         );
+    }
+
+    #[test]
+    fn status_round_trip() {
+        let mut headers = HeaderList::new();
+        Status::not_found("no t\u{f6}ken: 100%\n").write(&mut headers);
+        assert_eq!(
+            Status::from_headers(&headers),
+            Some(Status::not_found("no t\u{f6}ken: 100%\n"))
+        );
+        let mut headers = HeaderList::new();
+        headers.insert("grpc-status", "99").unwrap();
+        headers.insert("grpc-message", "50%%zz%41").unwrap();
+        let status = Status::from_headers(&headers).unwrap();
+        assert_eq!(
+            (status.code(), status.message()),
+            (Code::Unknown, "50%%zzA")
+        );
+        assert_eq!(Status::from_headers(&HeaderList::new()), None);
+        assert_eq!(Code::from_u8(16), Some(Code::Unauthenticated));
+        assert_eq!(Code::from_u8(17), None);
+    }
+
+    #[test]
+    fn timeouts_written() {
+        for (limit, text) in [
+            (Duration::from_millis(250), "250000u"),
+            (Duration::from_secs(30), "30000000u"),
+            (Duration::from_nanos(7), "7n"),
+            (Duration::from_secs(86_400), "86400000m"),
+            (Duration::from_secs(1 << 40), "99999999M"),
+        ] {
+            assert_eq!(format_timeout(limit), text);
+            assert!(parse_timeout(text)
+                .is_some_and(|d| d >= limit.min(Duration::from_secs(99_999_999 * 60))));
+        }
     }
 
     #[test]

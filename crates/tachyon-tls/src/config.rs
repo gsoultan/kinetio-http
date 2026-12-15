@@ -184,6 +184,20 @@ impl ClientConfig {
         Ok(ClientConfig::from_rustls(config))
     }
 
+    /// Set the application protocols to offer with ALPN, most preferred
+    /// first. The default is `http/1.1`; an HTTP/2 client offers `h2`.
+    ///
+    /// # Errors
+    /// If a name is empty or longer than 255 bytes.
+    pub fn alpn(mut self, protocols: &[&[u8]]) -> Result<ClientConfig, ConfigError> {
+        if protocols.iter().any(|p| p.is_empty() || p.len() > 255) {
+            return Err(ConfigError::BadProtocol);
+        }
+        Arc::make_mut(&mut self.inner).alpn_protocols =
+            protocols.iter().map(|p| p.to_vec()).collect();
+        Ok(self)
+    }
+
     /// Wrap a rustls configuration built elsewhere: for client
     /// certificates, or roots from another source.
     #[must_use]

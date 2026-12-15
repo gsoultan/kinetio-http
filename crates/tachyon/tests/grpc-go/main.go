@@ -69,6 +69,10 @@ func say(ctx context.Context, conn *grpc.ClientConn, text string, opts ...grpc.C
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "serve" {
+		serve(os.Args[2:])
+		return
+	}
 	// With a second argument, speak TLS and trust that certificate.
 	creds := insecure.NewCredentials()
 	target := os.Args[1]
