@@ -231,6 +231,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "tachyon-h3"
+version = "0.1.0"
+dependencies = [
+ "tachyon-codec",
+ "tachyon-core",
+ "tachyon-quic",
+]
+
+[[package]]
 name = "tachyon-io"
 version = "0.1.0"
 dependencies = [
