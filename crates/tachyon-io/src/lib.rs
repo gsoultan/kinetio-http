@@ -15,3 +15,8 @@ mod server;
 
 pub use layer::{Timeout, TimeoutService};
 pub use server::{serve_on, Config, Server, Shutdown};
+
+/// Timers on the current core's runtime.
+pub mod time {
+    pub use kinetio::time::{sleep, timeout, Elapsed};
+}

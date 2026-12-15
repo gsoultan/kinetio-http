@@ -1,0 +1,23 @@
+//! gRPC over tachyon's HTTP/2, written from scratch.
+//!
+//! A service implements [`GrpcService`]: it names itself and dispatches
+//! each method to one of the four call shapes on [`Call`]. Services are
+//! collected in [`Routes`], which is an ordinary tachyon `Service`, so it
+//! can be served directly or wrapped around a `Router` to share a port
+//! with plain HTTP.
+//!
+//! Deadlines (`grpc-timeout`) cancel the handler when they pass; so does
+//! the caller resetting the stream. Message compression is not
+//! implemented and is refused with `UNIMPLEMENTED`.
+
+#![forbid(unsafe_code)]
+
+mod call;
+mod health;
+mod routes;
+mod status;
+
+pub use call::{Call, Sink, Streaming};
+pub use health::Health;
+pub use routes::{Cons, Dispatch, GrpcService, Nil, NotFound, Routes};
+pub use status::{Code, Status};

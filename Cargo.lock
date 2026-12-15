@@ -22,6 +22,7 @@ dependencies = [
  "kinetio",
  "tachyon-codec",
  "tachyon-core",
+ "tachyon-grpc",
  "tachyon-io",
  "tachyon-json",
  "tachyon-macros",
@@ -39,6 +40,16 @@ dependencies = [
 [[package]]
 name = "tachyon-core"
 version = "0.1.0"
+
+[[package]]
+name = "tachyon-grpc"
+version = "0.1.0"
+dependencies = [
+ "tachyon-core",
+ "tachyon-io",
+ "tachyon-protobuf",
+ "tachyon-service",
+]
 
 [[package]]
 name = "tachyon-io"
