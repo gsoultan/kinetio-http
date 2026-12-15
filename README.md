@@ -1,9 +1,9 @@
 # tachyon
 
 A thread-per-core HTTP framework for Rust, built from scratch on the
-[kinetio](https://github.com/gsoultan/kinetio) io_uring runtime. The HTTP,
-gRPC, JSON and protobuf code is all written here: no tokio, hyper, tower or
-serde. The two dependencies are kinetio for I/O and
+[kinetio](https://github.com/gsoultan/kinetio) io_uring runtime. The HTTP/1.1,
+HTTP/2, HTTP/3, QUIC, gRPC, JSON and protobuf code is all written here: no
+tokio, hyper, quinn, tower or serde. The two dependencies are kinetio for I/O and
 [rustls](https://github.com/rustls/rustls) for TLS and cryptography.
 
 ```rust
@@ -55,6 +55,9 @@ Run the example with `cargo run --release --example hello`.
 * HTTP/2 abuse limits: concurrent streams, header list and header block
   size, rapid reset (CVE-2023-44487), CONTINUATION and control-frame
   floods, stalled flow-control windows.
+* HTTP/3 server (RFC 9114) over tachyon's own QUIC transport (RFC 9000 to
+  9002), with buffered and streamed exchanges, trailers and `GOAWAY` on
+  shutdown. See [HTTP/3](#http3) below.
 
 ## gRPC
 
@@ -120,11 +123,44 @@ setting, build a `rustls::ServerConfig` yourself and wrap it with
 `ServerConfig::from_rustls`. The tests run it against OpenSSL, curl, Go's
 `crypto/tls` and grpc-go.
 
+## HTTP/3
+
+```rust
+Server::bind("0.0.0.0:443")?
+    .with_tls(Arc::new(tls))
+    .with_http3()
+    .serve(|_core| app())
+```
+
+`with_http3` serves HTTP/3 on the UDP port of the same number as the TCP
+port, with the same application and certificate. A handler can tell by
+`req.version()`. Browsers switch to HTTP/3 once a response over TCP carries
+an `alt-svc` header such as `h3=":443"`, which `SetResponseHeader` can add.
+
+The QUIC transport (`tachyon-quic`) is written here as a sans-I/O state
+machine; rustls performs the TLS 1.3 handshake and packet protection. It
+has loss detection and NewReno congestion control, flow control, key
+updates, address-validation limits and idle timeouts, and is tested
+against [quic-go](https://github.com/quic-go/quic-go) with up to 10% of
+datagrams thrown away in each direction. HTTP/3 (`tachyon-h3`) is tested
+against quic-go's HTTP/3 client.
+
+What HTTP/3 does not do yet:
+
+* It runs on one core. kinetio cannot yet share a UDP port between cores,
+  so every QUIC connection is served from the first core.
+* QPACK uses the static table and Huffman coding only, with no dynamic
+  table, which the protocol allows but which compresses repeated headers
+  less well.
+* No 0-RTT, connection migration, path MTU discovery (datagrams stay at
+  1200 bytes), Retry or server push.
+* gRPC has only been tested over HTTP/2.
+
 ## Not built yet
 
-Streaming over HTTP/1.1, an HTTP client and HTTP/3. An HTTP/2 request costs
-one task allocation, so the zero-allocation claim covers HTTP/1.1 over
-cleartext only.
+Streaming over HTTP/1.1, an HTTP client, WebSocket and compression. A
+request over HTTP/2 or HTTP/3 costs one task allocation, so the
+zero-allocation claim covers HTTP/1.1 over cleartext only.
 
 ## Performance
 
@@ -133,7 +169,7 @@ serves about 1.4 to 1.6 times as many small HTTP/1.1 requests per second
 as axum, using about 30% less CPU per request, and about 2.3 times as many
 on a single connection. The method, the full table and the limits of the
 measurement are in [bench/README.md](bench/README.md). Only HTTP/1.1 has
-been measured.
+been measured; HTTP/2 and HTTP/3 have not.
 
 ## Crates
 
@@ -142,7 +178,9 @@ been measured.
 | `tachyon-core` | `Request`, `Response`, headers, status, method | std |
 | `tachyon-codec` | Sans-I/O HTTP/1.1 parser and encoder; HTTP/2 frames, HPACK and connection state machine | core |
 | `tachyon-service` | `Service` and `Layer` traits without `Send` bounds | core |
-| `tachyon-io` | kinetio connection driver and server; the only crate that does I/O | core, codec, service, tls, kinetio |
+| `tachyon-quic` | Sans-I/O QUIC transport: packets, streams, loss recovery | rustls |
+| `tachyon-h3` | Sans-I/O HTTP/3 connection and QPACK | core, codec, quic |
+| `tachyon-io` | kinetio connection drivers and server; the only crate that does I/O | core, codec, service, tls, quic, h3, kinetio |
 | `tachyon-json` | JSON reader, writer and `Value` | std |
 | `tachyon-macros` | JSON and protobuf derives on `proc_macro` alone | none |
 | `tachyon-protobuf` | Protobuf wire format and field codecs | std |
