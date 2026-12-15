@@ -40,6 +40,12 @@ pub mod json {
     pub use tachyon_macros::{FromJson, ToJson};
 }
 
+/// Streamed exchanges: request bodies read as they arrive and responses
+/// written in pieces. See [`Service::call_stream`].
+pub mod stream {
+    pub use tachyon_service::stream::{BodyReader, Reset, ResponseWriter};
+}
+
 /// Middleware layers.
 pub mod layer {
     pub use tachyon_io::{Timeout, TimeoutService};

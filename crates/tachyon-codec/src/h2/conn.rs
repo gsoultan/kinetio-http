@@ -149,8 +149,17 @@ impl RequestBuf {
 pub enum Event {
     /// A complete request. Answer it with [`Connection::respond`].
     Request(RequestBuf),
+    /// The head of a request the driver chose to handle as a stream. Its
+    /// body arrives through [`Event::Data`] and [`Event::End`]; answer it
+    /// with [`Connection::send_head`], [`Connection::send_data`] and
+    /// [`Connection::finish`].
+    Open(RequestBuf),
+    /// More body bytes are waiting in [`Connection::read`] for this stream.
+    Data(u32),
+    /// The peer finished sending the body of this stream.
+    End(u32),
     /// The stream of a request handed out earlier was reset; its response
-    /// is no longer wanted.
+    /// is no longer wanted and nothing more will arrive on it.
     Reset(u32),
 }
 
@@ -159,8 +168,34 @@ struct Outgoing {
     sent: usize,
 }
 
+/// How a streamed response ends.
+// Boxing the trailers would cost an allocation per response.
+#[allow(clippy::large_enum_variant)]
+enum Finish {
+    /// It has not been finished yet.
+    Open,
+    /// With the last body byte.
+    End,
+    /// With these trailers, after the last body byte.
+    Trailers(HeaderList),
+}
+
 struct Stream {
     id: u32,
+    /// Handled as a stream: body bytes are passed on as they arrive and
+    /// the response is sent in pieces.
+    streaming: bool,
+    /// Body bytes of a streamed request not yet taken by the driver.
+    inbox: Vec<u8>,
+    /// Bytes the application consumed, not yet returned to the peer's
+    /// flow-control window.
+    unreleased: i64,
+    /// Body bytes of a streamed response not yet framed.
+    sbuf: Vec<u8>,
+    ssent: usize,
+    finish: Finish,
+    /// The application has said everything it will on this stream.
+    closed_local: bool,
     /// The request while it is still arriving.
     req: Option<RequestBuf>,
     /// The peer has not finished sending the request.
@@ -338,6 +373,20 @@ impl Connection {
     /// keeps the rest (an incomplete frame) and passes it again, with more
     /// bytes after it.
     pub fn receive(&mut self, data: &[u8], now: u64) -> usize {
+        self.receive_with(data, now, &mut |_| false)
+    }
+
+    /// Like [`Connection::receive`], with a say in how each request is
+    /// handled: when `streamed` returns true for a request's head, the
+    /// request is announced at once with [`Event::Open`] and its body is
+    /// passed on as it arrives, without a size limit, instead of being
+    /// collected into an [`Event::Request`].
+    pub fn receive_with(
+        &mut self,
+        data: &[u8],
+        now: u64,
+        streamed: &mut dyn FnMut(&RequestBuf) -> bool,
+    ) -> usize {
         self.now = now;
         let mut pos = 0;
         if !self.preface_done {
@@ -368,7 +417,7 @@ impl Connection {
                 break;
             };
             pos += HEADER_LEN + header.len;
-            self.on_frame(header, payload);
+            self.on_frame(header, payload, streamed);
             if self.control_backlog > MAX_CONTROL_BACKLOG {
                 self.fail(ErrorCode::EnhanceYourCalm);
             }
@@ -409,6 +458,7 @@ impl Connection {
         self.write_head(stream, status, &headers, content_length, !send_body);
         if let Some(s) = self.streams.get_mut(idx) {
             s.responded = true;
+            s.closed_local = true;
             if send_body {
                 s.out = Some(Outgoing { body, sent: 0 });
                 return;
@@ -439,28 +489,47 @@ impl Connection {
                 if out.len() >= SEND_TARGET || self.conn_send_window <= 0 {
                     break;
                 }
-                let Some(o) = &mut s.out else {
-                    i += 1;
-                    continue;
+                let (rest, ends) = if let Some(o) = &s.out {
+                    (o.body.as_bytes().get(o.sent..).unwrap_or(&[]), true)
+                } else {
+                    (
+                        s.sbuf.get(s.ssent..).unwrap_or(&[]),
+                        matches!(s.finish, Finish::End),
+                    )
                 };
-                let rest = o.body.as_bytes().get(o.sent..).unwrap_or(&[]);
                 let allowed = s.send_window.min(self.conn_send_window).max(0) as usize;
                 let n = rest.len().min(self.peer_max_frame).min(allowed);
                 if n == 0 {
                     i += 1;
                     continue;
                 }
-                let last = n == rest.len();
+                let drained = n == rest.len();
+                let last = drained && ends;
                 let flags = if last { flag::END_STREAM } else { 0 };
                 frame::write_header(out, n, kind::DATA, flags, s.id);
                 out.extend_from_slice(rest.get(..n).unwrap_or(&[]));
-                o.sent += n;
+                if let Some(o) = &mut s.out {
+                    o.sent += n;
+                } else if drained {
+                    s.sbuf.clear();
+                    s.ssent = 0;
+                } else {
+                    s.ssent += n;
+                }
                 s.send_window -= n as i64;
                 self.conn_send_window -= n as i64;
                 progressed = true;
                 if last {
                     // Removes the stream at `i`; the one swapped into its
                     // place is visited next.
+                    self.finish_send(i);
+                } else if drained && matches!(s.finish, Finish::Trailers(_)) {
+                    let id = s.id;
+                    if let Finish::Trailers(trailers) =
+                        std::mem::replace(&mut s.finish, Finish::Open)
+                    {
+                        self.write_block(id, None, &trailers, None, true);
+                    }
                     self.finish_send(i);
                 } else {
                     i += 1;
@@ -474,11 +543,124 @@ impl Connection {
         // Resets written by `finish_send` while sending.
         out.append(&mut self.out);
 
-        let waiting = self.streams.iter().any(|s| s.out.is_some());
+        let waiting = self
+            .streams
+            .iter()
+            .any(|s| s.out.is_some() || s.ssent < s.sbuf.len());
         if waiting && !sent_data {
             self.stalled_since.get_or_insert(now);
         } else {
             self.stalled_since = None;
+        }
+    }
+
+    /// Take the body bytes that have arrived on a streamed request,
+    /// appending them to `into`.
+    pub fn read(&mut self, stream: u32, into: &mut Vec<u8>) {
+        if let Some(s) = self.find(stream).and_then(|i| self.streams.get_mut(i)) {
+            into.append(&mut s.inbox);
+        }
+    }
+
+    /// Tell the peer the application has consumed `n` body bytes of a
+    /// streamed request, letting it send that many more.
+    pub fn release(&mut self, stream: u32, n: usize) {
+        let threshold = self.initial_window / 2;
+        let Some(s) = self.find(stream).and_then(|i| self.streams.get_mut(i)) else {
+            return;
+        };
+        s.unreleased += n as i64;
+        if s.recv_open && s.unreleased >= threshold {
+            let credit = s.unreleased;
+            s.unreleased = 0;
+            s.recv_window += credit;
+            self.control(|out| frame::write_window_update(out, stream, credit as u32));
+        }
+    }
+
+    /// Start a streamed response. With `end_stream` the head is the whole
+    /// response.
+    pub fn send_head(
+        &mut self,
+        stream: u32,
+        status: StatusCode,
+        headers: &HeaderList,
+        end_stream: bool,
+        now: u64,
+    ) {
+        self.now = now;
+        let Some(idx) = self.find(stream) else {
+            return;
+        };
+        if self.dead || self.streams.get(idx).is_some_and(|s| s.responded) {
+            return;
+        }
+        self.write_block(stream, Some(status), headers, None, end_stream);
+        if let Some(s) = self.streams.get_mut(idx) {
+            s.responded = true;
+            s.closed_local = end_stream;
+        }
+        if end_stream {
+            self.finish_send(idx);
+        }
+    }
+
+    /// Queue body bytes of a streamed response, emptying `data`. Returns
+    /// false, leaving `data` alone, if the stream is gone or finished.
+    pub fn send_data(&mut self, stream: u32, data: &mut Vec<u8>) -> bool {
+        let Some(s) = self.find(stream).and_then(|i| self.streams.get_mut(i)) else {
+            return false;
+        };
+        if s.closed_local || !s.responded {
+            return false;
+        }
+        if s.sbuf.is_empty() {
+            std::mem::swap(&mut s.sbuf, data);
+        } else {
+            s.sbuf.append(data);
+        }
+        true
+    }
+
+    /// Bytes of a streamed response queued and not yet framed, or `None`
+    /// if the stream is gone. Drivers hold data back while this is large.
+    #[must_use]
+    pub fn buffered(&self, stream: u32) -> Option<usize> {
+        self.find(stream)
+            .and_then(|i| self.streams.get(i))
+            .map(|s| s.sbuf.len() - s.ssent.min(s.sbuf.len()))
+    }
+
+    /// End a streamed response, with `trailers` if given, once the body
+    /// bytes queued so far have been sent.
+    pub fn finish(&mut self, stream: u32, trailers: Option<HeaderList>, now: u64) {
+        self.now = now;
+        let Some(idx) = self.find(stream) else {
+            return;
+        };
+        let Some(s) = self.streams.get_mut(idx) else {
+            return;
+        };
+        if s.closed_local || !s.responded {
+            return;
+        }
+        s.closed_local = true;
+        if s.ssent < s.sbuf.len() {
+            s.finish = trailers.map_or(Finish::End, Finish::Trailers);
+            return;
+        }
+        match trailers {
+            Some(trailers) => self.write_block(stream, None, &trailers, None, true),
+            None => frame::write_header(&mut self.out, 0, kind::DATA, flag::END_STREAM, stream),
+        }
+        self.finish_send(idx);
+    }
+
+    /// Abandon a stream from the application's side with `code`.
+    pub fn cancel(&mut self, stream: u32, code: ErrorCode) {
+        if let Some(idx) = self.find(stream) {
+            self.reset(stream, code);
+            self.remove(idx, false);
         }
     }
 
@@ -524,7 +706,7 @@ impl Connection {
             consider(since.saturating_add(request));
         }
         for s in &self.streams {
-            if s.recv_open && !s.discard {
+            if s.recv_open && !s.discard && !s.streaming {
                 consider(s.started.saturating_add(request));
             }
         }
@@ -557,7 +739,10 @@ impl Connection {
         while let Some(s) = self.streams.get(i) {
             let (id, late) = (
                 s.id,
-                s.recv_open && !s.discard && now >= s.started.saturating_add(request),
+                s.recv_open
+                    && !s.discard
+                    && !s.streaming
+                    && now >= s.started.saturating_add(request),
             );
             if late {
                 self.reject(id, StatusCode::REQUEST_TIMEOUT);
@@ -571,7 +756,12 @@ impl Connection {
 
     // ----- receiving ----------------------------------------------------
 
-    fn on_frame(&mut self, h: FrameHeader, payload: &[u8]) {
+    fn on_frame(
+        &mut self,
+        h: FrameHeader,
+        payload: &[u8],
+        streamed: &mut dyn FnMut(&RequestBuf) -> bool,
+    ) {
         if !self.settings_seen && (h.kind != kind::SETTINGS || h.has(flag::ACK)) {
             return self.fail(ErrorCode::Protocol);
         }
@@ -580,7 +770,7 @@ impl Connection {
         }
         match h.kind {
             kind::DATA => self.on_data(h, payload),
-            kind::HEADERS => self.on_headers(h, payload),
+            kind::HEADERS => self.on_headers(h, payload, streamed),
             kind::PRIORITY => {
                 if h.stream == 0 {
                     self.fail(ErrorCode::Protocol);
@@ -612,7 +802,7 @@ impl Connection {
                 }
             }
             kind::WINDOW_UPDATE => self.on_window_update(h, payload),
-            kind::CONTINUATION => self.on_continuation(h, payload),
+            kind::CONTINUATION => self.on_continuation(h, payload, streamed),
             // Unknown frame types are ignored (RFC 9113 section 4.1).
             _ => {}
         }
@@ -769,11 +959,14 @@ impl Connection {
             if s.content_length.is_some_and(|n| s.received > n) {
                 return self.stream_error(id, ErrorCode::Protocol);
             }
-            if s.received > max_body {
+            if s.received > max_body && !s.streaming {
                 self.reject(id, StatusCode::PAYLOAD_TOO_LARGE);
             } else {
                 if let Some(req) = &mut s.req {
                     req.body.extend_from_slice(data);
+                } else if s.streaming && !data.is_empty() {
+                    s.inbox.extend_from_slice(data);
+                    self.events.push_back(Event::Data(id));
                 }
                 // Padding is not kept, so its share of the window is
                 // returned at once; body bytes never are, since the window
@@ -790,7 +983,12 @@ impl Connection {
         }
     }
 
-    fn on_headers(&mut self, h: FrameHeader, payload: &[u8]) {
+    fn on_headers(
+        &mut self,
+        h: FrameHeader,
+        payload: &[u8],
+        streamed: &mut dyn FnMut(&RequestBuf) -> bool,
+    ) {
         let id = h.stream;
         if id == 0 || id % 2 == 0 {
             return self.fail(ErrorCode::Protocol);
@@ -854,7 +1052,7 @@ impl Connection {
         self.block_stream = id;
         self.block_end_stream = end_stream;
         if h.has(flag::END_HEADERS) {
-            self.headers_complete(fragment);
+            self.headers_complete(fragment, streamed);
         } else {
             self.block.clear();
             self.block.extend_from_slice(fragment);
@@ -864,7 +1062,12 @@ impl Connection {
         }
     }
 
-    fn on_continuation(&mut self, h: FrameHeader, payload: &[u8]) {
+    fn on_continuation(
+        &mut self,
+        h: FrameHeader,
+        payload: &[u8],
+        streamed: &mut dyn FnMut(&RequestBuf) -> bool,
+    ) {
         if !self.in_block {
             return self.fail(ErrorCode::Protocol);
         }
@@ -883,13 +1086,13 @@ impl Connection {
         if h.has(flag::END_HEADERS) {
             self.in_block = false;
             let block = std::mem::take(&mut self.block);
-            self.headers_complete(&block);
+            self.headers_complete(&block, streamed);
             self.block = block;
         }
     }
 
     /// A whole header block has arrived for `block_stream`.
-    fn headers_complete(&mut self, block: &[u8]) {
+    fn headers_complete(&mut self, block: &[u8], streamed: &mut dyn FnMut(&RequestBuf) -> bool) {
         let (id, end_stream) = (self.block_stream, self.block_end_stream);
         if self.block_kind != BlockKind::New {
             if self.decoder.decode(block, |_, _| true).is_err() {
@@ -924,6 +1127,13 @@ impl Connection {
             content_length: None,
             received: 0,
             out: None,
+            streaming: false,
+            inbox: Vec::new(),
+            unreleased: 0,
+            sbuf: Vec::new(),
+            ssent: 0,
+            finish: Finish::Open,
+            closed_local: false,
         };
         match parsed {
             Err(_) => {
@@ -945,15 +1155,37 @@ impl Connection {
                 expect_continue,
             }) => {
                 stream.content_length = content_length;
-                if !end_stream {
+                if end_stream && content_length.is_some_and(|n| n != 0) {
+                    self.recycle(req);
+                    self.reset(id, ErrorCode::Protocol);
+                } else if streamed(&req) {
+                    stream.streaming = true;
+                    stream.delivered = true;
+                    self.streams.push(stream);
+                    if expect_continue && !end_stream {
+                        self.write_head(id, StatusCode::CONTINUE, &HeaderList::new(), None, false);
+                    }
+                    self.events.push_back(Event::Open(req));
+                    if end_stream {
+                        self.events.push_back(Event::End(id));
+                    }
+                } else if content_length.is_some_and(|n| n > self.config.max_body as u64) {
+                    // Only collected bodies have a size limit.
+                    self.recycle(req);
+                    stream.discard = true;
+                    self.streams.push(stream);
+                    self.respond(
+                        id,
+                        Response::new(StatusCode::PAYLOAD_TOO_LARGE),
+                        false,
+                        self.now,
+                    );
+                } else if !end_stream {
                     stream.req = Some(req);
                     self.streams.push(stream);
                     if expect_continue {
                         self.write_head(id, StatusCode::CONTINUE, &HeaderList::new(), None, false);
                     }
-                } else if content_length.is_some_and(|n| n != 0) {
-                    self.recycle(req);
-                    self.reset(id, ErrorCode::Protocol);
                 } else {
                     stream.delivered = true;
                     self.streams.push(stream);
@@ -975,7 +1207,9 @@ impl Connection {
         if s.content_length.is_some_and(|n| n != s.received) {
             return self.stream_error(id, ErrorCode::Protocol);
         }
-        if let Some(req) = s.req.take() {
+        if s.streaming {
+            self.events.push_back(Event::End(id));
+        } else if let Some(req) = s.req.take() {
             s.delivered = true;
             self.events.push_back(Event::Request(req));
         }
@@ -1033,7 +1267,7 @@ impl Connection {
         if let Some(req) = stream.req {
             self.recycle(req);
         }
-        if notify && stream.delivered && !stream.responded {
+        if notify && stream.delivered && !stream.closed_local {
             self.events.push_back(Event::Reset(stream.id));
         }
         if self.streams.is_empty() {
@@ -1079,11 +1313,24 @@ impl Connection {
 
     // ----- sending ------------------------------------------------------
 
-    /// Queue a HEADERS frame (and CONTINUATION frames if needed).
+    /// Queue the head of a response.
     fn write_head(
         &mut self,
         id: u32,
         status: StatusCode,
+        headers: &HeaderList,
+        content_length: Option<usize>,
+        end_stream: bool,
+    ) {
+        self.write_block(id, Some(status), headers, content_length, end_stream);
+    }
+
+    /// Queue a HEADERS frame (and CONTINUATION frames if needed): a
+    /// response head when `status` is given, trailers otherwise.
+    fn write_block(
+        &mut self,
+        id: u32,
+        status: Option<StatusCode>,
         headers: &HeaderList,
         content_length: Option<usize>,
         end_stream: bool,
@@ -1096,15 +1343,17 @@ impl Connection {
             block.push(0x20);
             self.table_update_sent = true;
         }
-        let code = status.as_u16();
-        let digits = [
-            b'0' + (code / 100 % 10) as u8,
-            b'0' + (code / 10 % 10) as u8,
-            b'0' + (code % 10) as u8,
-        ];
-        Encoder::field(&mut block, b":status", &digits, false);
-        if code >= 200 {
-            Encoder::field(&mut block, b"date", &self.date, false);
+        if let Some(status) = status {
+            let code = status.as_u16();
+            let digits = [
+                b'0' + (code / 100 % 10) as u8,
+                b'0' + (code / 10 % 10) as u8,
+                b'0' + (code % 10) as u8,
+            ];
+            Encoder::field(&mut block, b":status", &digits, false);
+            if code >= 200 {
+                Encoder::field(&mut block, b"date", &self.date, false);
+            }
         }
         if let Some(n) = content_length {
             let mut digits = [0u8; 20];
@@ -1316,9 +1565,6 @@ fn parse_request(
     }
     if !scheme_seen || !path_seen {
         return Ok(Parsed::Malformed);
-    }
-    if content_length.is_some_and(|n| n > config.max_body as u64) {
-        return Ok(Parsed::Reject(StatusCode::PAYLOAD_TOO_LARGE));
     }
     Ok(Parsed::Accept {
         content_length,
