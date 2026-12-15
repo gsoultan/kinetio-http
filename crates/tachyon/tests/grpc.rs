@@ -1,5 +1,6 @@
-//! gRPC end to end: grpc-go, an independent implementation, calls a
-//! tachyon server over a real socket. Skipped where Go is not installed.
+//! gRPC end to end against grpc-go, an independent implementation: it
+//! calls a tachyon server, and tachyon's client calls it, over real
+//! sockets. The grpc-go parts are skipped where Go is not installed.
 
 #![allow(
     missing_docs,
@@ -18,7 +19,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use common::TestServer;
-use tachyon::grpc::{Call, Code, GrpcService, Health, Routes, Status};
+use tachyon::grpc::{Call, Channel, Code, GrpcService, Health, Routes, Status};
 use tachyon::protobuf::Message;
 use tachyon::routing::get;
 use tachyon::{Config, Request, Router};
@@ -134,6 +135,8 @@ impl GrpcService for Echo {
 fn app() -> impl tachyon::Service {
     let health = Health::new();
     Routes::new()
+        .send_gzip(true)
+        .grpc_web_cors("*")
         .add_service(health.clone())
         .add_service(Echo { health })
         .fallback(Router::new().route("/", get(async |_: Request<'_>| "plain http")))
@@ -218,5 +221,443 @@ fn grpc_go_interop_over_tls() {
             common::fixture("cert.pem").to_str().unwrap(),
         ],
     );
+    server.stop();
+}
+
+// ----- tachyon's own client -------------------------------------------
+
+/// Which server the client is talking to; their answers differ a little.
+#[derive(Clone, Copy, PartialEq)]
+enum Peer {
+    Tachyon,
+    GrpcGo,
+}
+
+/// Every call shape, the error paths and compression, through `channel`.
+async fn exercise(channel: Channel, peer: Peer) {
+    let say = async |channel: &Channel, text: &str| {
+        channel
+            .unary::<_, StringValue>(
+                "/tachyon.test.Echo/Say",
+                &StringValue {
+                    value: text.to_owned(),
+                },
+            )
+            .await
+            .map(|reply| reply.value)
+    };
+
+    assert_eq!(say(&channel, "world").await.unwrap(), "hello world");
+
+    let failed = say(&channel, "fail").await.unwrap_err();
+    assert_eq!(failed.code(), Code::NotFound);
+    assert_eq!(failed.message(), "no such thing: \u{fc}n\u{ef} 100%");
+
+    let with_token = channel.clone().with_metadata("x-token", "s3cret").unwrap();
+    let token = say(&with_token, "meta").await.unwrap();
+    assert_eq!(
+        token,
+        if peer == Peer::Tachyon {
+            "s3cret"
+        } else {
+            "[s3cret]"
+        }
+    );
+
+    let unknown = channel
+        .unary::<_, StringValue>("/tachyon.test.Echo/Nope", &StringValue::default())
+        .await
+        .unwrap_err();
+    assert_eq!(unknown.code(), Code::Unimplemented);
+
+    // A megabyte each way, through flow control, plain and compressed.
+    let big = "x".repeat(1 << 20);
+    assert_eq!(say(&channel, &big).await.unwrap().len(), big.len() + 6);
+    let gzip = channel.clone().send_gzip(true);
+    assert_eq!(say(&gzip, "world").await.unwrap(), "hello world");
+    assert_eq!(say(&gzip, &big).await.unwrap().len(), big.len() + 6);
+
+    // Over the server's 4 MiB limit.
+    let huge = "y".repeat(5 << 20);
+    assert_eq!(
+        say(&channel, &huge).await.unwrap_err().code(),
+        Code::ResourceExhausted
+    );
+
+    // A deadline, enforced here and passed to the server.
+    let hurried = channel.clone().with_timeout(Duration::from_millis(300));
+    let started = std::time::Instant::now();
+    assert_eq!(
+        say(&hurried, "slow").await.unwrap_err().code(),
+        Code::DeadlineExceeded
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+    if peer == Peer::GrpcGo {
+        assert_eq!(say(&hurried, "deadline").await.unwrap(), "true");
+    }
+
+    // Server streaming.
+    let mut count = channel
+        .server_streaming::<_, Int32Value>("/tachyon.test.Echo/Count", &Int32Value { value: 5 })
+        .await
+        .unwrap();
+    for want in 1..=5 {
+        assert_eq!(count.message().await.unwrap().unwrap().value, want);
+    }
+    assert_eq!(count.message().await.unwrap(), None);
+
+    // A stream that ends with an error after a message.
+    let mut count = channel
+        .server_streaming::<_, Int32Value>("/tachyon.test.Echo/Count", &Int32Value { value: -1 })
+        .await
+        .unwrap();
+    assert_eq!(count.message().await.unwrap().unwrap().value, 0);
+    assert_eq!(count.message().await.unwrap_err().code(), Code::OutOfRange);
+
+    // Client streaming.
+    let mut sum = channel
+        .call::<Int64Value, Int64Value>("/tachyon.test.Echo/Sum")
+        .await
+        .unwrap();
+    for value in 1..=100 {
+        sum.send(&Int64Value { value }).await.unwrap();
+    }
+    assert_eq!(sum.response().await.unwrap().value, 5050);
+
+    // Bidirectional, one message at a time each way.
+    let mut chat = channel
+        .call::<StringValue, StringValue>("/tachyon.test.Echo/Chat")
+        .await
+        .unwrap();
+    for word in ["a", "b", "c"] {
+        chat.send(&StringValue {
+            value: word.to_owned(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            chat.message().await.unwrap().unwrap().value,
+            format!("echo {word}")
+        );
+    }
+    chat.close_send();
+    assert_eq!(chat.message().await.unwrap(), None);
+
+    // A call dropped halfway is cancelled without harming the others.
+    let mut abandoned = channel
+        .call::<StringValue, StringValue>("/tachyon.test.Echo/Chat")
+        .await
+        .unwrap();
+    abandoned
+        .send(&StringValue {
+            value: "bye".to_owned(),
+        })
+        .await
+        .unwrap();
+    drop(abandoned);
+
+    // Many calls at once on one connection.
+    let tasks: Vec<_> = (0..200)
+        .map(|i| {
+            let channel = channel.clone();
+            kinetio::spawn(async move {
+                let name = format!("n{i}");
+                let reply = channel
+                    .unary::<_, StringValue>(
+                        "/tachyon.test.Echo/Say",
+                        &StringValue {
+                            value: name.clone(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(reply.value, format!("hello {name}"));
+            })
+        })
+        .collect();
+    for task in tasks {
+        task.await.unwrap();
+    }
+
+    assert_eq!(say(&channel, "again").await.unwrap(), "hello again");
+}
+
+fn run_client(url: String, tls: Option<tachyon::tls::ClientConfig>, peer: Peer) {
+    kinetio::Runtime::new().unwrap().block_on(async move {
+        let channel = match tls {
+            None => Channel::connect(&url).await.unwrap(),
+            Some(tls) => Channel::connect_tls(&url, tls).await.unwrap(),
+        };
+        exercise(channel, peer).await;
+    });
+}
+
+/// Trust the test certificate authority that issued `chain.pem`.
+fn test_roots() -> tachyon::tls::ClientConfig {
+    let pem = std::fs::read_to_string(common::fixture("ca.pem")).unwrap();
+    tachyon::tls::ClientConfig::with_roots_pem(&pem).unwrap()
+}
+
+#[test]
+fn client_calls_tachyon() {
+    let server = TestServer::start(Config::default(), app);
+    run_client(format!("http://{}", server.addr), None, Peer::Tachyon);
+    server.stop();
+}
+
+#[test]
+fn client_calls_tachyon_over_tls() {
+    let chain = std::fs::read_to_string(common::fixture("chain.pem")).unwrap();
+    let key = std::fs::read_to_string(common::fixture("pkcs8.pem")).unwrap();
+    let tls = tachyon::tls::ServerConfig::from_pem(&chain, &key)
+        .unwrap()
+        .alpn(&[b"h2"])
+        .unwrap();
+    let server = TestServer::start_with(Config::default(), Some(std::sync::Arc::new(tls)), app);
+    run_client(
+        format!("https://localhost:{}", server.addr.port()),
+        Some(test_roots()),
+        Peer::Tachyon,
+    );
+    server.stop();
+}
+
+/// A grpc-go server, killed when dropped.
+struct GoServer(std::process::Child);
+
+impl Drop for GoServer {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn go_server(args: &[&str]) -> Option<(GoServer, String)> {
+    use std::io::BufRead;
+    let program = go_client()?;
+    let mut child = Command::new(program)
+        .arg("serve")
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let server = GoServer(child);
+    let mut line = String::new();
+    std::io::BufReader::new(stdout)
+        .read_line(&mut line)
+        .unwrap();
+    Some((server, line.trim().to_owned()))
+}
+
+#[test]
+fn client_calls_grpc_go() {
+    let Some((_server, addr)) = go_server(&[]) else {
+        return;
+    };
+    run_client(format!("http://{addr}"), None, Peer::GrpcGo);
+}
+
+#[test]
+fn client_calls_grpc_go_over_tls() {
+    let cert = common::fixture("chain.pem");
+    let key = common::fixture("pkcs8.pem");
+    let Some((_server, addr)) = go_server(&[cert.to_str().unwrap(), key.to_str().unwrap()]) else {
+        return;
+    };
+    let port = addr.rsplit(':').next().unwrap();
+    run_client(
+        format!("https://localhost:{port}"),
+        Some(test_roots()),
+        Peer::GrpcGo,
+    );
+}
+
+/// A server that is gone: the call fails as UNAVAILABLE, and the channel
+/// connects again once there is a server.
+#[test]
+fn client_reconnects() {
+    kinetio::Runtime::new().unwrap().block_on(async {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let channel = Channel::lazy(&format!("http://{addr}"), None);
+        let error = channel
+            .unary::<_, StringValue>("/tachyon.test.Echo/Say", &StringValue::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Code::Unavailable);
+    });
+    let server = TestServer::start(Config::default(), app);
+    let url = format!("http://{}", server.addr);
+    kinetio::Runtime::new().unwrap().block_on(async move {
+        let channel = Channel::connect(&url).await.unwrap();
+        let call = async |channel: &Channel| {
+            channel
+                .unary::<_, StringValue>(
+                    "/tachyon.test.Echo/Say",
+                    &StringValue {
+                        value: "x".to_owned(),
+                    },
+                )
+                .await
+        };
+        assert_eq!(call(&channel).await.unwrap().value, "hello x");
+    });
+    server.stop();
+}
+
+// ----- gRPC-Web -------------------------------------------------------
+
+/// connect-go's gRPC-Web client calls tachyon over HTTP/1.1.
+#[test]
+fn grpc_web_interop() {
+    let Some(client) = go_client() else {
+        return;
+    };
+    let server = TestServer::start(Config::default(), app);
+    run_go_client(&client, &["web", &format!("http://{}", server.addr)]);
+    server.stop();
+}
+
+/// The text form, CORS, and plain gRPC refused over HTTP/1.1, checked
+/// byte by byte with tachyon's HTTP/1.1 client.
+#[test]
+fn grpc_web_text_and_cors() {
+    use tachyon::client::Client;
+
+    fn base64(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let n = chunk
+                .iter()
+                .enumerate()
+                .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+            for i in 0..4 {
+                out.push(if i <= chunk.len() {
+                    char::from(ALPHABET[(n >> (18 - 6 * i) & 63) as usize])
+                } else {
+                    '='
+                });
+            }
+        }
+        out
+    }
+    fn unbase64(text: &[u8]) -> Vec<u8> {
+        let value = |c: u8| match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            _ => 63,
+        };
+        let mut out = Vec::new();
+        for group in text.chunks(4) {
+            let n = group
+                .iter()
+                .take_while(|&&c| c != b'=')
+                .enumerate()
+                .fold(0u32, |n, (i, &c)| n | u32::from(value(c)) << (18 - 6 * i));
+            let len = group.iter().filter(|&&c| c != b'=').count() - 1;
+            out.extend_from_slice(&n.to_be_bytes()[1..=len]);
+        }
+        out
+    }
+    fn framed(message: &impl Message) -> Vec<u8> {
+        let mut body = vec![0; 5];
+        message.encode(&mut body);
+        let len = (body.len() - 5) as u32;
+        body[1..5].copy_from_slice(&len.to_be_bytes());
+        body
+    }
+
+    let server = TestServer::start(Config::default(), app);
+    let base = format!("http://{}", server.addr);
+    kinetio::Runtime::new().unwrap().block_on(async move {
+        let client = Client::new();
+
+        // Two requests in one base64 body, padded separately; three
+        // responses and the trailer frame come back.
+        let mut body = base64(&framed(&Int32Value { value: 2 }));
+        body.push_str(&base64(&[]));
+        let response = client
+            .post(&format!("{base}/tachyon.test.Echo/Count"))
+            .header("content-type", "application/grpc-web-text")
+            .header("origin", "https://page.example")
+            .body(body.into_bytes())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(
+            response.header("content-type"),
+            Some("application/grpc-web-text+proto")
+        );
+        assert_eq!(response.header("access-control-allow-origin"), Some("*"));
+        let bytes = unbase64(response.body());
+        let mut frames = Vec::new();
+        let mut rest = &bytes[..];
+        while rest.len() >= 5 {
+            let len = u32::from_be_bytes(rest[1..5].try_into().unwrap()) as usize;
+            frames.push((rest[0], rest[5..5 + len].to_vec()));
+            rest = &rest[5 + len..];
+        }
+        assert!(rest.is_empty());
+        assert_eq!(frames.len(), 3);
+        for (i, (flag, payload)) in frames[..2].iter().enumerate() {
+            assert_eq!(*flag, 0);
+            assert_eq!(
+                Int32Value::decode(payload).unwrap(),
+                Int32Value {
+                    value: i as i32 + 1
+                }
+            );
+        }
+        assert_eq!(frames[2], (0x80, b"grpc-status:0\r\n".to_vec()));
+
+        // An error before any message: the status is in the headers.
+        let response = client
+            .post(&format!("{base}/tachyon.test.Echo/Say"))
+            .header("content-type", "application/grpc-web+proto")
+            .body(framed(&StringValue {
+                value: "fail".to_owned(),
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.header("grpc-status"), Some("5"));
+        assert!(response.body().is_empty());
+
+        // The browser's preflight.
+        let response = client
+            .request(
+                tachyon::Method::Options,
+                &format!("{base}/tachyon.test.Echo/Say"),
+            )
+            .header("origin", "https://page.example")
+            .header("access-control-request-method", "POST")
+            .header("access-control-request-headers", "content-type,x-grpc-web")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 204);
+        assert_eq!(response.header("access-control-allow-origin"), Some("*"));
+        assert!(response
+            .header("access-control-allow-headers")
+            .unwrap()
+            .contains("x-grpc-web"));
+
+        // Plain gRPC needs HTTP/2.
+        let response = client
+            .post(&format!("{base}/tachyon.test.Echo/Say"))
+            .header("content-type", "application/grpc")
+            .body(framed(&StringValue::default()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status().as_u16(), 505);
+    });
     server.stop();
 }

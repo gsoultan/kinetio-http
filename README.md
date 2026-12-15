@@ -106,10 +106,95 @@ let app = Routes::new().add_service(Greeter).fallback(router);
 Unary, server streaming, client streaming and bidirectional calls are
 supported, as is the standard `grpc.health.v1.Health` service
 (`tachyon::grpc::Health`). A `grpc-timeout` deadline or a reset from the
-caller drops the handler. The test suite runs grpc-go against a tachyon
-server. Message compression, code generation from `.proto` files,
-reflection and gRPC-Web are not built yet; services are written by hand as
-above.
+caller drops the handler. Messages compressed with gzip are accepted,
+and `Routes::send_gzip(true)` compresses responses for callers that
+accept gzip; the message size limit applies after decompression. The
+test suite runs grpc-go against a tachyon server.
+
+### Calling services
+
+`tachyon::grpc::Channel` is a gRPC client on tachyon's own HTTP/2 client:
+one connection per channel, shared by any number of calls at once, made
+again if it is lost. It does all four call shapes, deadlines
+(`with_timeout`, sent as `grpc-timeout`), metadata, gzip both ways and
+TLS with `h2` chosen by ALPN.
+
+```rust
+let channel = Channel::connect("http://127.0.0.1:50051").await?;
+let guide = RouteGuideClient::new(channel);          // generated
+let feature = guide.get_feature(&Point { latitude: 1, longitude: 2 }).await?;
+
+let mut chat = guide.route_chat().await?;
+chat.send(&note).await?;
+while let Some(reply) = chat.message().await? { /* ... */ }
+```
+
+The tests call a grpc-go server with it, plain and over TLS, as well as
+tachyon's own server.
+
+### Code generation from `.proto` files
+
+`tachyon-build` reads proto2 and proto3 files with its own parser and
+writes the messages, enums, oneofs, a server trait and a typed client
+for each service, as tonic-build does for tonic. In `build.rs`:
+
+```rust
+fn main() {
+    tachyon_build::compile_protos("proto/routeguide.proto").unwrap();
+}
+```
+
+Then include the result and implement the generated trait:
+
+```rust
+tachyon::include_protos!();
+use routeguide::{Feature, Point, RouteGuide, RouteGuideServer};
+
+struct Guide;
+
+impl RouteGuide for Guide {
+    async fn get_feature(&self, _meta: Request<'_>, p: Point) -> Result<Feature, Status> {
+        Ok(Feature { name: "here".into(), location: Some(p) })
+    }
+    // ... list_features, record_route, route_chat
+}
+
+let app = Routes::new().add_service(RouteGuideServer(Guide));
+```
+
+Each package is a module, each message a struct with public fields,
+nested types live in a module named after their message, and a message
+that contains itself is boxed. The usual well-known types
+(`google/protobuf/empty.proto`, `timestamp`, `duration`, `wrappers`,
+`any`, `field_mask`, `struct`) can be imported without being on the
+include path. The tests compile the same files with protocompile in Go and
+check that every field type and all four call shapes agree through
+grpc-go.
+
+### Reflection
+
+`tachyon::grpc::Reflection` serves `grpc.reflection.v1` (and `v1alpha`)
+from the `FILE_DESCRIPTOR_SET` that `tachyon-build` generates, so grpcurl
+and similar tools can list and call services without the `.proto` files:
+
+```rust
+let reflection = Reflection::new(&[FILE_DESCRIPTOR_SET]).unwrap();
+let app = Routes::new()
+    .add_service(RouteGuideServer(Guide))
+    .add_service(reflection.v1alpha())
+    .add_service(reflection);
+```
+
+The descriptors match protoc's, field for field, apart from file and
+field options.
+
+### gRPC-Web
+
+The same `Routes` answer gRPC-Web, binary and base64 text, over
+HTTP/1.1 and HTTP/2, so browsers can call the services with no
+proxy in front. `Routes::grpc_web_cors(origin)` answers the browsers'
+CORS preflight for pages on another origin. The tests call it with
+connect-go's gRPC-Web client.
 
 ## TLS
 
@@ -187,13 +272,16 @@ server and Go's `net/http`.
 
 It does not follow redirects, speak HTTP/2 or HTTP/3, go through proxies,
 or stream bodies: requests and responses are held in memory, the latter
-up to a limit. Name lookups use the system resolver on kinetio's
+up to a limit. For HTTP/2 there is `tachyon::client::Http2Client`, one
+multiplexed connection whose requests are streams written and read as
+they go; the gRPC `Channel` runs on it. Name lookups use the system resolver on kinetio's
 blocking pool.
 
 ## Not built yet
 
 Compression is gzip only (no Brotli or zstd) and covers buffered
-responses, not streamed ones. The client speaks HTTP/1.1 only. A request
+responses, not streamed ones. The HTTP/1.1 `Client` does not upgrade to
+HTTP/2 by itself; `Http2Client` is separate and has no connection pool. A request
 over HTTP/2 or HTTP/3 costs one task allocation, so the zero-allocation
 claim covers HTTP/1.1 over cleartext only.
 
@@ -211,7 +299,7 @@ been measured; HTTP/2 and HTTP/3 have not.
 | Crate | Contains | Depends on |
 |---|---|---|
 | `tachyon-core` | `Request`, `Response`, headers, status, method | std |
-| `tachyon-codec` | Sans-I/O HTTP/1.1 parser and encoder; HTTP/2 frames, HPACK and connection state machine; WebSocket frames | core |
+| `tachyon-codec` | Sans-I/O HTTP/1.1 parser and encoder; HTTP/2 frames, HPACK and server and client state machines; WebSocket frames | core |
 | `tachyon-service` | `Service` and `Layer` traits without `Send` bounds | core |
 | `tachyon-quic` | Sans-I/O QUIC transport: packets, streams, loss recovery | rustls |
 | `tachyon-h3` | Sans-I/O HTTP/3 connection and QPACK | core, codec, quic |
@@ -220,7 +308,8 @@ been measured; HTTP/2 and HTTP/3 have not.
 | `tachyon-json` | JSON reader, writer and `Value` | std |
 | `tachyon-macros` | JSON and protobuf derives on `proc_macro` alone | none |
 | `tachyon-protobuf` | Protobuf wire format and field codecs | std |
-| `tachyon-grpc` | gRPC framing, status, call shapes, routing, health | core, service, io, protobuf |
+| `tachyon-grpc` | gRPC framing, status, call shapes, routing, health, reflection, gzip | core, compress, service, io, protobuf |
+| `tachyon-build` | `.proto` parser and code generator, for `build.rs` | none |
 | `tachyon-tls` | Sans-I/O wrapper around rustls, for servers and clients | rustls |
 | `tachyon` | Router, extractors and the public facade | all of the above |
 

@@ -12,12 +12,14 @@ mod conn;
 mod date;
 mod h1_stream;
 mod h2;
+mod h2_client;
 mod h3;
 mod io;
 mod layer;
 mod server;
 
 pub use client::{Client, ClientBuilder, ClientError, ClientResponse, RequestBuilder};
+pub use h2_client::{Http2Client, Http2Stream};
 pub use h3::serve_h3_on;
 pub use layer::{Timeout, TimeoutService};
 pub use server::{serve_on, serve_tls_on, Config, Server, Shutdown};

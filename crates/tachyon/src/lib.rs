@@ -25,6 +25,19 @@ extern crate self as tachyon;
 
 mod compression;
 pub mod extract;
+
+/// Include the code `tachyon-build` generated in `build.rs`: one module
+/// per protobuf package, with its messages, enums and services. Use it
+/// once, at the root of a module.
+#[macro_export]
+macro_rules! include_protos {
+    () => {
+        ::core::include!(::core::concat!(
+            ::core::env!("OUT_DIR"),
+            "/tachyon_protos.rs"
+        ));
+    };
+}
 mod router;
 pub mod sse;
 pub mod ws;
@@ -38,7 +51,10 @@ pub use tachyon_io::{serve_h3_on, serve_on, serve_tls_on, Config, Server, Shutdo
 
 /// An HTTP/1.1 client on the same runtime.
 pub mod client {
-    pub use tachyon_io::{Client, ClientBuilder, ClientError, ClientResponse, RequestBuilder};
+    pub use tachyon_io::{
+        Client, ClientBuilder, ClientError, ClientResponse, Http2Client, Http2Stream,
+        RequestBuilder,
+    };
 }
 pub use tachyon_service::{service_fn, Layer, Service, ServiceExt, ServiceFn};
 

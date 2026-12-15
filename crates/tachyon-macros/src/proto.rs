@@ -13,12 +13,17 @@ const P: &str = "::tachyon::protobuf";
 struct Attr {
     tag: Option<u32>,
     mode: Option<&'static str>,
+    key_mode: Option<&'static str>,
     oneof: bool,
 }
 
 impl Attr {
     fn mode(&self) -> String {
         format!("{P}::{}", self.mode.unwrap_or("Plain"))
+    }
+
+    fn key_mode(&self) -> String {
+        format!("{P}::{}", self.key_mode.unwrap_or("Plain"))
     }
 }
 
@@ -50,11 +55,13 @@ fn attributes(tokens: &mut Tokens) -> Result<Attr, String> {
                 TokenTree::Ident(ident) => match ident.to_string().as_str() {
                     "sint" => attr.mode = Some("Sint"),
                     "fixed" => attr.mode = Some("Fixed"),
+                    "key_sint" => attr.key_mode = Some("Sint"),
+                    "key_fixed" => attr.key_mode = Some("Fixed"),
                     "oneof" => attr.oneof = true,
                     other => {
                         return Err(format!(
                             "unknown #[proto] option `{other}`: expected a field number, \
-                             `sint`, `fixed` or `oneof`"
+                             `sint`, `fixed`, `key_sint`, `key_fixed` or `oneof`"
                         ))
                     }
                 },
@@ -165,6 +172,7 @@ pub(crate) fn message(input: TokenStream) -> Result<String, String> {
         let ty = read_type(&mut tokens);
         tokens.next();
         let mode = attr.mode();
+        let key_mode = attr.key_mode();
         if attr.oneof {
             let _ = writeln!(
                 encode,
@@ -224,13 +232,13 @@ pub(crate) fn message(input: TokenStream) -> Result<String, String> {
             Kind::Map => {
                 let _ = writeln!(
                     encode,
-                    "{P}::field::encode_map::<{P}::Plain, {mode}, _, _>\
+                    "{P}::field::encode_map::<{key_mode}, {mode}, _, _>\
                      ({tag}u32, self.{field}.iter(), out);"
                 );
                 writeln!(
                     arms,
                     "{tag}u32 => {{ let (k, v) = {P}::field::merge_map_entry::\
-                     <{P}::Plain, {mode}, _, _>(wire, reader)?; \
+                     <{key_mode}, {mode}, _, _>(wire, reader)?; \
                      self.{field}.insert(k, v); ::core::result::Result::Ok(()) }}"
                 )
             }

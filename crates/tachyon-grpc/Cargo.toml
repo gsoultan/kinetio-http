@@ -8,10 +8,12 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+tachyon-compress.workspace = true
 tachyon-core.workspace = true
 tachyon-service.workspace = true
 tachyon-io.workspace = true
 tachyon-protobuf.workspace = true
+tachyon-tls.workspace = true
 
 [lints]
 workspace = true

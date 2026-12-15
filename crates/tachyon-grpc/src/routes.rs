@@ -2,10 +2,10 @@
 
 use std::future::Future;
 
-use tachyon_core::{HeaderList, Method, Request, Response, StatusCode};
+use tachyon_core::{HeaderList, Method, Request, Response, StatusCode, Version};
 use tachyon_service::{BodyReader, ResponseWriter, Service};
 
-use crate::call::{Call, Out};
+use crate::call::{accepts_gzip, Call, Encoding, Out, Protocol};
 use crate::status::parse_timeout;
 use crate::Status;
 
@@ -79,6 +79,8 @@ pub struct Routes<L = Nil, F = NotFound> {
     services: L,
     fallback: F,
     max_message: usize,
+    send_gzip: bool,
+    web_cors: Option<&'static str>,
 }
 
 impl Routes {
@@ -89,6 +91,8 @@ impl Routes {
             services: Nil,
             fallback: NotFound,
             max_message: MAX_MESSAGE,
+            send_gzip: false,
+            web_cors: None,
         }
     }
 }
@@ -110,6 +114,8 @@ impl<L, F> Routes<L, F> {
             },
             fallback: self.fallback,
             max_message: self.max_message,
+            send_gzip: self.send_gzip,
+            web_cors: self.web_cors,
         }
     }
 
@@ -121,7 +127,29 @@ impl<L, F> Routes<L, F> {
             services: self.services,
             fallback,
             max_message: self.max_message,
+            send_gzip: self.send_gzip,
+            web_cors: self.web_cors,
         }
+    }
+
+    /// Compress response messages with gzip when the caller accepts it
+    /// (`grpc-accept-encoding`). Off by default: it costs CPU, and pays
+    /// only for large messages over slow links. Compressed requests are
+    /// always accepted.
+    #[must_use]
+    pub fn send_gzip(mut self, on: bool) -> Routes<L, F> {
+        self.send_gzip = on;
+        self
+    }
+
+    /// Let browser pages from `origin` (or `"*"` for any) make gRPC-Web
+    /// calls: answer their CORS preflight requests for gRPC paths, and
+    /// mark gRPC-Web responses as readable by them. gRPC-Web itself is
+    /// always served; this is only for pages on another origin.
+    #[must_use]
+    pub fn grpc_web_cors(mut self, origin: &'static str) -> Routes<L, F> {
+        self.web_cors = Some(origin);
+        self
     }
 
     /// Set the largest request message accepted. Default 4 MiB.
@@ -139,19 +167,26 @@ fn is_grpc(req: &Request<'_>) -> bool {
 
 impl<L: Dispatch, F> Routes<L, F> {
     /// Check the request, find the method and run it under its deadline.
-    async fn run(&self, req: Request<'_>, body: BodyReader, out: &mut Out) -> Result<(), Status> {
+    async fn run(
+        &self,
+        req: Request<'_>,
+        body: BodyReader,
+        out: &mut Out,
+        protocol: Protocol,
+    ) -> Result<(), Status> {
         let (service, method) = req
             .path()
             .strip_prefix('/')
             .and_then(|path| path.split_once('/'))
             .ok_or_else(|| Status::unimplemented("the path is not /Service/Method"))?;
-        if req
-            .header("grpc-encoding")
-            .is_some_and(|encoding| encoding != "identity")
-        {
-            return Err(Status::unimplemented(
-                "compressed requests are not supported",
-            ));
+        let encoding = match req.header("grpc-encoding") {
+            None => Encoding::Identity,
+            Some(name) => Encoding::parse(name).ok_or_else(|| {
+                Status::unimplemented(format!("message encoding {name} is not supported"))
+            })?,
+        };
+        if self.send_gzip && req.header("grpc-accept-encoding").is_some_and(accepts_gzip) {
+            out.set_encoding(Encoding::Gzip);
         }
         let deadline = match req.header("grpc-timeout") {
             Some(value) => Some(
@@ -165,6 +200,8 @@ impl<L: Dispatch, F> Routes<L, F> {
             body,
             out,
             max_message: self.max_message,
+            encoding,
+            text: protocol == Protocol::WebText,
         };
         let work = self.services.dispatch(service, method, call);
         match deadline {
@@ -177,10 +214,35 @@ impl<L: Dispatch, F> Routes<L, F> {
     }
 }
 
+/// Whether `req` is a CORS preflight for a gRPC-Web call.
+fn is_preflight(req: &Request<'_>) -> bool {
+    req.method() == Method::Options
+        && req.header("access-control-request-method").is_some()
+        && req.path().strip_prefix('/').is_some_and(|path| {
+            path.split_once('/')
+                .is_some_and(|(s, m)| s.contains('.') && !m.is_empty())
+        })
+}
+
 impl<L: Dispatch, F: Service> Service for Routes<L, F> {
     async fn call(&self, req: Request<'_>) -> Response {
+        if let (Some(origin), true) = (self.web_cors, is_preflight(&req)) {
+            let mut response = Response::new(StatusCode::NO_CONTENT);
+            for (name, value) in [
+                ("access-control-allow-origin", origin),
+                ("access-control-allow-methods", "POST"),
+                (
+                    "access-control-allow-headers",
+                    "content-type, x-grpc-web, x-user-agent, grpc-timeout, grpc-encoding, grpc-accept-encoding, authorization",
+                ),
+                ("access-control-max-age", "86400"),
+            ] {
+                response = response.header(name, value);
+            }
+            return response;
+        }
         if is_grpc(&req) {
-            // gRPC needs trailers and streams, which HTTP/1.1 lacks here.
+            // Only reached for requests that are not streamed.
             return Response::new(StatusCode::HTTP_VERSION_NOT_SUPPORTED);
         }
         self.fallback.call(req).await
@@ -197,18 +259,23 @@ impl<L: Dispatch, F: Service> Service for Routes<L, F> {
         if req.method() != Method::Post {
             return response.respond(StatusCode::METHOD_NOT_ALLOWED, HeaderList::new());
         }
-        let subtype = req
+        let Some(protocol) = req
             .header("content-type")
-            .and_then(|t| t.strip_prefix("application/grpc"))
-            .unwrap_or("");
-        if !matches!(subtype, "" | "+proto") && !subtype.starts_with(';') {
+            .and_then(Protocol::from_content_type)
+        else {
             return response.respond(StatusCode::UNSUPPORTED_MEDIA_TYPE, HeaderList::new());
+        };
+        if protocol == Protocol::Grpc && matches!(req.version(), Version::Http10 | Version::Http11)
+        {
+            // gRPC needs trailers, which HTTP/1.1 does not carry here;
+            // gRPC-Web is the way over HTTP/1.1.
+            return response.respond(StatusCode::HTTP_VERSION_NOT_SUPPORTED, HeaderList::new());
         }
-        let mut out = Out::new(response);
-        let status = match self.run(req, body, &mut out).await {
+        let mut out = Out::new(response, protocol, self.web_cors);
+        let status = match self.run(req, body, &mut out, protocol).await {
             Ok(()) => Status::ok(),
             Err(status) => status,
         };
-        out.finish(&status);
+        out.finish(&status).await;
     }
 }
