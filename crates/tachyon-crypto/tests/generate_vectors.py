@@ -3,7 +3,8 @@ hashlib and hmac, and OpenSSL through the `cryptography` package.
 
     python3 tests/generate_vectors.py > tests/vectors.txt
 
-The output is deterministic. Each line is a kind followed by hex fields
+Everything but the OpenSSL-made ECDSA signatures (the last field of the
+"ecdsa" lines) is deterministic. Each line is a kind followed by hex fields
 ("-" for an empty field)."""
 
 import hashlib
@@ -57,3 +58,76 @@ for _ in range(200):
     private = X25519PrivateKey.from_private_bytes(secret)
     peer = X25519PrivateKey.from_private_bytes(peer_secret).public_key()
     emit("x25519", secret, peer.public_bytes(*raw), private.exchange(peer), private.public_key().public_bytes(*raw))
+
+# ECDSA over P-256. The expected signatures come from a reference written
+# here with Python integers and affine formulas (RFC 6979 nonces), which
+# shares nothing with the Rust code; OpenSSL then confirms each one, and
+# also contributes signatures of its own for the verifier.
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature, encode_dss_signature
+
+P = 2**256 - 2**224 + 2**192 + 2**96 - 1
+N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+G = (0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296,
+     0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5)
+
+
+def point_add(a, b):
+    if a is None:
+        return b
+    if b is None:
+        return a
+    if a[0] == b[0] and (a[1] + b[1]) % P == 0:
+        return None
+    if a == b:
+        slope = (3 * a[0] * a[0] - 3) * pow(2 * a[1], -1, P) % P
+    else:
+        slope = (b[1] - a[1]) * pow(b[0] - a[0], -1, P) % P
+    x = (slope * slope - a[0] - b[0]) % P
+    return x, (slope * (a[0] - x) - a[1]) % P
+
+
+def point_mul(k, point):
+    out = None
+    while k:
+        if k & 1:
+            out = point_add(out, point)
+        point = point_add(point, point)
+        k >>= 1
+    return out
+
+
+def rfc6979_sign(d, message):
+    h1 = hashlib.sha256(message).digest()
+    z = int.from_bytes(h1, "big")
+    x, h = d.to_bytes(32, "big"), (z % N).to_bytes(32, "big")
+    v, k = b"\x01" * 32, b"\x00" * 32
+    k = hmac.new(k, v + b"\x00" + x + h, "sha256").digest()
+    v = hmac.new(k, v, "sha256").digest()
+    k = hmac.new(k, v + b"\x01" + x + h, "sha256").digest()
+    v = hmac.new(k, v, "sha256").digest()
+    while True:
+        v = hmac.new(k, v, "sha256").digest()
+        nonce = int.from_bytes(v, "big")
+        if 1 <= nonce < N:
+            r = point_mul(nonce, G)[0] % N
+            s = pow(nonce, -1, N) * (z + r * d) % N
+            if r and s:
+                return r, s
+        k = hmac.new(k, v + b"\x00", "sha256").digest()
+        v = hmac.new(k, v, "sha256").digest()
+
+
+for i in range(60):
+    d = rng.randrange(1, N) if i > 3 else [1, 2, N - 1, N - 2][i]
+    message = rand(rng.randrange(0, 100))
+    r, s = rfc6979_sign(d, message)
+    private = ec.derive_private_key(d, ec.SECP256R1())
+    public = private.public_key()
+    public.verify(encode_dss_signature(r, s), message, ec.ECDSA(hashes.SHA256()))
+    numbers = public.public_numbers()
+    sec1 = b"\x04" + numbers.x.to_bytes(32, "big") + numbers.y.to_bytes(32, "big")
+    openssl_r, openssl_s = decode_dss_signature(private.sign(message, ec.ECDSA(hashes.SHA256())))
+    emit("ecdsa", d.to_bytes(32, "big"), sec1, message,
+         r.to_bytes(32, "big") + s.to_bytes(32, "big"), encode_dss_signature(r, s),
+         openssl_r.to_bytes(32, "big") + openssl_s.to_bytes(32, "big"))
