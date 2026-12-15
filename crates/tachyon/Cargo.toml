@@ -13,6 +13,7 @@ tachyon-codec.workspace = true
 tachyon-service.workspace = true
 tachyon-io.workspace = true
 tachyon-json.workspace = true
+tachyon-protobuf.workspace = true
 tachyon-macros.workspace = true
 
 [dev-dependencies]

@@ -3,7 +3,8 @@
 //! Written against `proc_macro` alone (no `syn`, no `quote`): the input is
 //! walked token by token and the output is generated as source text.
 //!
-//! The generated code names items as `::tachyon::json::...`, so these
+//! The generated code names items as `::tachyon::json::...` and
+//! `::tachyon::protobuf::...`, so these
 //! derives are meant to be used through the `tachyon` crate, which
 //! re-exports them.
 
@@ -13,7 +14,9 @@ use proc_macro::{Delimiter, TokenStream, TokenTree};
 use std::fmt::Write;
 use std::iter::Peekable;
 
-type Tokens = Peekable<proc_macro::token_stream::IntoIter>;
+mod proto;
+
+pub(crate) type Tokens = Peekable<proc_macro::token_stream::IntoIter>;
 
 /// A struct field or enum variant: its Rust identifier and its JSON name.
 struct Member {
@@ -52,8 +55,13 @@ pub fn derive_from_json(input: TokenStream) -> TokenStream {
 }
 
 fn expand(input: TokenStream, generate: fn(&Input) -> String) -> TokenStream {
-    let source = match parse(input) {
-        Ok(input) => generate(&input),
+    emit(parse(input).map(|input| generate(&input)))
+}
+
+/// Turn generated source, or an error message, into tokens.
+fn emit(source: Result<String, String>) -> TokenStream {
+    let source = match source {
+        Ok(source) => source,
         Err(message) => format!("::core::compile_error!({message:?});"),
     };
     source.parse().unwrap_or_else(|_| {
@@ -63,7 +71,36 @@ fn expand(input: TokenStream, generate: fn(&Input) -> String) -> TokenStream {
     })
 }
 
-fn is_punct(token: Option<&TokenTree>, ch: char) -> bool {
+/// Derive `tachyon::protobuf::Message` for a struct with named fields.
+///
+/// Every field carries its number: `#[proto(1)]`. The Rust type picks the
+/// protobuf type: `i32`/`i64`/`u32`/`u64`/`bool`/`f32`/`f64`/`String`,
+/// `Vec<u8>` for `bytes`, another message, or an `Enumeration`. Add `sint`
+/// or `fixed` for those encodings: `#[proto(2, sint)]`. `Option<T>` is an
+/// optional field, `Vec<T>` a repeated one, `HashMap`/`BTreeMap` a map, and
+/// `#[proto(oneof)]` on an `Option<E>` field embeds a `Oneof` enum. The
+/// struct must also implement `Default`.
+#[proc_macro_derive(Message, attributes(proto))]
+pub fn derive_message(input: TokenStream) -> TokenStream {
+    emit(proto::message(input))
+}
+
+/// Derive the protobuf encoding of an enum whose variants all have
+/// explicit numbers (`Unknown = 0`). The enum must implement `Default`;
+/// numbers this enum does not know decode as the default.
+#[proc_macro_derive(Enumeration, attributes(proto))]
+pub fn derive_enumeration(input: TokenStream) -> TokenStream {
+    emit(proto::enumeration(input))
+}
+
+/// Derive `tachyon::protobuf::Oneof` for an enum whose variants each hold
+/// one value and carry a field number: `#[proto(3)] Name(String)`.
+#[proc_macro_derive(Oneof, attributes(proto))]
+pub fn derive_oneof(input: TokenStream) -> TokenStream {
+    emit(proto::oneof(input))
+}
+
+pub(crate) fn is_punct(token: Option<&TokenTree>, ch: char) -> bool {
     matches!(token, Some(TokenTree::Punct(p)) if p.as_char() == ch)
 }
 
@@ -106,7 +143,7 @@ fn attributes(tokens: &mut Tokens) -> Result<Option<String>, String> {
 }
 
 /// Skip `pub`, `pub(crate)` and similar.
-fn visibility(tokens: &mut Tokens) {
+pub(crate) fn visibility(tokens: &mut Tokens) {
     if matches!(tokens.peek(), Some(TokenTree::Ident(i)) if i.to_string() == "pub") {
         tokens.next();
         if matches!(tokens.peek(), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis)

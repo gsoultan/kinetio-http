@@ -40,6 +40,12 @@ pub mod json {
     pub use tachyon_macros::{FromJson, ToJson};
 }
 
+/// Protocol Buffers, with `#[derive(Message, Enumeration, Oneof)]`.
+pub mod protobuf {
+    pub use tachyon_macros::{Enumeration, Message, Oneof};
+    pub use tachyon_protobuf::*;
+}
+
 /// Streamed exchanges: request bodies read as they arrive and responses
 /// written in pieces. See [`Service::call_stream`].
 pub mod stream {
