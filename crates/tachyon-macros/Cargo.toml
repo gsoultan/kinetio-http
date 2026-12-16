@@ -1,5 +1,5 @@
 [package]
-name = "tachyon-macros"
+name = "kinetio-http-macros"
 description = "Derive macros for tachyon, written on proc_macro alone."
 version.workspace = true
 edition.workspace = true
@@ -12,6 +12,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [lib]
+name = "tachyon_macros"
 proc-macro = true
 
 [dependencies]

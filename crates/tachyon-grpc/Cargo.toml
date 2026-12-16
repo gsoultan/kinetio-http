@@ -1,5 +1,5 @@
 [package]
-name = "tachyon-grpc"
+name = "kinetio-http-grpc"
 description = "gRPC over tachyon's HTTP/2, from scratch."
 version.workspace = true
 edition.workspace = true
@@ -10,6 +10,9 @@ homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
+
+[lib]
+name = "tachyon_grpc"
 
 [dependencies]
 tachyon-compress.workspace = true

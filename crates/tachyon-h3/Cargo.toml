@@ -1,5 +1,5 @@
 [package]
-name = "tachyon-h3"
+name = "kinetio-http-h3"
 description = "Sans-I/O HTTP/3 (RFC 9114) and QPACK for tachyon, over tachyon-quic."
 version.workspace = true
 edition.workspace = true
@@ -10,6 +10,9 @@ homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
+
+[lib]
+name = "tachyon_h3"
 
 [dependencies]
 tachyon-core.workspace = true

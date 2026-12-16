@@ -1,5 +1,5 @@
 [package]
-name = "tachyon-build"
+name = "kinetio-http-build"
 description = "Generate tachyon messages and gRPC services from .proto files, in build.rs."
 version.workspace = true
 edition.workspace = true
@@ -10,6 +10,9 @@ homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
+
+[lib]
+name = "tachyon_build"
 
 [dependencies]
 

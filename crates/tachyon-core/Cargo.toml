@@ -1,5 +1,5 @@
 [package]
-name = "tachyon-core"
+name = "kinetio-http-core"
 description = "HTTP types shared by every tachyon crate: method, status, headers, request, response."
 version.workspace = true
 edition.workspace = true
@@ -10,6 +10,9 @@ homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
+
+[lib]
+name = "tachyon_core"
 
 [dependencies]
 

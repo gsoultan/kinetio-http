@@ -9,7 +9,7 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-tachyon = { path = "../tachyon" }
+tachyon = { path = "../tachyon", package = "kinetio-http" }
 
 [dev-dependencies]
 kinetio.workspace = true

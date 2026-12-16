@@ -1,5 +1,5 @@
 [package]
-name = "tachyon-compress"
+name = "kinetio-http-compress"
 description = "From-scratch DEFLATE and gzip (RFC 1951, RFC 1952) for tachyon."
 version.workspace = true
 edition.workspace = true
@@ -10,6 +10,9 @@ homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
+
+[lib]
+name = "tachyon_compress"
 
 [dependencies]
 

@@ -1,5 +1,5 @@
 [package]
-name = "tachyon-io"
+name = "kinetio-http-io"
 description = "kinetio connection drivers and the server for tachyon. The only tachyon crate that touches I/O."
 version.workspace = true
 edition.workspace = true
@@ -10,6 +10,9 @@ homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
+
+[lib]
+name = "tachyon_io"
 
 [dependencies]
 tachyon-core.workspace = true

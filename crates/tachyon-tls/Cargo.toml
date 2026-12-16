@@ -1,5 +1,5 @@
 [package]
-name = "tachyon-tls"
+name = "kinetio-http-tls"
 description = "TLS for tachyon: a small sans-I/O wrapper around rustls."
 version.workspace = true
 edition.workspace = true
@@ -10,6 +10,9 @@ homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
+
+[lib]
+name = "tachyon_tls"
 
 [dependencies]
 rustls.workspace = true
