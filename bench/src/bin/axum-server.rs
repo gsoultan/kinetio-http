@@ -1,6 +1,12 @@
 //! The axum side of the comparison: the same three routes on tokio's
 //! multi-threaded runtime. Usage: axum-server PORT WORKERS
 
+#[path = "../allocs.rs"]
+mod allocs;
+
+#[global_allocator]
+static ALLOC: allocs::Counting = allocs::Counting;
+
 use axum::extract::Path;
 use axum::routing::get;
 use axum::{Json, Router};
@@ -12,6 +18,7 @@ struct Message {
 }
 
 fn main() -> std::io::Result<()> {
+    allocs::start();
     let mut args = std::env::args().skip(1);
     let port: u16 = args.next().and_then(|a| a.parse().ok()).unwrap_or(8081);
     let workers: usize = args.next().and_then(|a| a.parse().ok()).unwrap_or(2);

@@ -8,6 +8,7 @@
 
 mod header;
 mod method;
+pub mod pool;
 mod request;
 mod response;
 mod status;

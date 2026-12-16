@@ -1,26 +1,64 @@
 #!/usr/bin/env python3
-"""Run the tachyon and axum servers under the same load and print a table.
+"""Run tachyon and its competitors under the same load and print tables.
 
-    cargo build --release && python3 run.py [SECONDS]
+    cargo build --release
+    python3 run.py [--seconds N] [--suite http1,h2,grpc] [--allocs]
 
-The server gets cores 0-1 and two workers; the load generator gets cores
-2-3 and two threads. For each case it reports requests per second, latency,
-and the server's CPU time per request (user + system, from /proc), which
-is the figure least distorted by the load generator sharing the machine.
+Suites:
+
+* http1: tachyon against axum (hyper) over HTTP/1.1, with the closed-loop
+  load generator in src/bin/load.rs.
+* h2: tachyon against axum (hyper) over cleartext HTTP/2, with h2load.
+* grpc: tachyon's gRPC server against tonic, unary helloworld.Greeter,
+  with h2load sending a fixed gRPC request.
+
+Each server gets cores 0-1 and two workers (tachyon) or two worker threads
+(tokio); the load generator gets cores 2-3 and two threads. For each case
+the table shows requests per second, latency percentiles, the server's CPU
+time per request (user + system, from /proc) and its peak memory.
+
+With --allocs every case is run a second time, shorter, with the servers'
+counting allocator switched on, and heap allocations per request are
+added to the table. Counting is never on during the timed runs.
+
+Needs taskset, and h2load (nghttp2-client) for the h2 and grpc suites.
 """
 
+import argparse
 import os
 import socket
 import subprocess
-import sys
+import tempfile
 import time
 
-SECONDS = sys.argv[1] if len(sys.argv) > 1 else "10"
-BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)), "target", "release")
+HERE = os.path.dirname(os.path.abspath(__file__))
+BIN = os.path.join(HERE, "target", "release")
 TICK = os.sysconf("SC_CLK_TCK")
-SERVERS = [("tachyon", "tachyon-server", 18080), ("axum", "axum-server", 18081)]
-PATHS = ["/", "/json", "/hello/bench"]
-CONNECTIONS = [1, 64, 512]
+SERVER_CPUS = "0,1"
+LOAD_CPUS = "2,3"
+
+# The body of a unary helloworld.Greeter/SayHello call: the 5 byte gRPC
+# prefix and HelloRequest { name: "world" }.
+GRPC_BODY = b"\x00\x00\x00\x00\x07\x0a\x05world"
+GRPC_PATH = "/helloworld.Greeter/SayHello"
+
+SUITES = {
+    "http1": {
+        "servers": [("tachyon", "tachyon-server", 18080), ("axum", "axum-server", 18081)],
+        # (label, path, connections, streams per connection)
+        "cases": [(p, p, c, 1) for p in ["/", "/json", "/hello/bench"] for c in [1, 64, 512]],
+    },
+    "h2": {
+        "servers": [("tachyon", "tachyon-server", 18080), ("axum", "axum-server", 18081)],
+        "cases": [("/", "/", 1, 1), ("/", "/", 64, 1), ("/", "/", 64, 10),
+                  ("/", "/", 512, 1), ("/json", "/json", 64, 10)],
+    },
+    "grpc": {
+        "servers": [("tachyon", "tachyon-grpc-server", 18090), ("tonic", "tonic-server", 18091)],
+        "cases": [("SayHello", GRPC_PATH, 1, 1), ("SayHello", GRPC_PATH, 64, 1),
+                  ("SayHello", GRPC_PATH, 64, 10), ("SayHello", GRPC_PATH, 512, 1)],
+    },
+}
 
 
 def cpu_seconds(pid):
@@ -47,32 +85,131 @@ def wait_for(port):
     raise SystemExit(f"nothing listening on {port}")
 
 
-def load(port, path, connections, seconds):
+def load_http1(port, path, connections, seconds):
     out = subprocess.run(
-        ["taskset", "-c", "2,3", os.path.join(BIN, "load"),
-         f"127.0.0.1:{port}", path, str(connections), seconds, "2"],
+        ["taskset", "-c", LOAD_CPUS, os.path.join(BIN, "load"),
+         f"127.0.0.1:{port}", path, str(connections), str(seconds), "2"],
         capture_output=True, text=True, check=True).stdout
-    return dict(pair.split("=") for pair in out.split())
+    r = dict(pair.split("=") for pair in out.split())
+    return int(r["requests"]), float(r["rps"]), int(r["p50_us"]), int(r["p99_us"])
 
 
-print("| Route | Connections | Server | Requests/s | p50 | p99 | Server CPU per request | Peak memory |")
-print("|---|---|---|---|---|---|---|---|")
-for path in PATHS:
-    for connections in CONNECTIONS:
-        for name, binary, port in SERVERS:
-            server = subprocess.Popen(
-                ["taskset", "-c", "0,1", os.path.join(BIN, binary), str(port), "2"])
-            try:
-                wait_for(port)
-                load(port, path, connections, "2")  # Warm up.
-                before = cpu_seconds(server.pid)
-                result = load(port, path, connections, SECONDS)
-                cpu = cpu_seconds(server.pid) - before
-                requests = int(result["requests"])
-                print(f"| `{path}` | {connections} | {name} | {int(result['rps']):,} "
-                      f"| {result['p50_us']} µs | {result['p99_us']} µs "
-                      f"| {cpu / requests * 1e6:.2f} µs | {peak_rss_mb(server.pid):.1f} MB |",
+def percentile(sorted_values, p):
+    if not sorted_values:
+        return 0
+    return sorted_values[min(len(sorted_values) - 1, int(len(sorted_values) * p))]
+
+
+def load_h2(port, path, connections, streams, seconds, grpc):
+    """h2load for `seconds`, after a second of warm-up; latency from its
+    per-request log."""
+    with tempfile.TemporaryDirectory() as tmp:
+        log = os.path.join(tmp, "log")
+        cmd = ["taskset", "-c", LOAD_CPUS, "h2load", "-t", str(min(2, connections)),
+               "-c", str(connections), "-m", str(streams),
+               "-D", str(seconds), "--warm-up-time", "1", "--log-file", log]
+        if grpc:
+            body = os.path.join(tmp, "body")
+            with open(body, "wb") as f:
+                f.write(GRPC_BODY)
+            cmd += ["-d", body, "-H", "content-type: application/grpc",
+                    "-H", "te: trailers"]
+        cmd.append(f"http://127.0.0.1:{port}{path}")
+        out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+        done = failed = 0
+        for line in out.splitlines():
+            if line.startswith("requests:"):
+                words = line.split()
+                done = int(words[words.index("succeeded,") - 1])
+                failed = int(words[words.index("failed,") - 1]) + \
+                    int(words[words.index("errored,") - 1])
+        if failed:
+            raise SystemExit(f"{failed} requests failed:\n{out}")
+        durations = []
+        with open(log) as f:
+            for line in f:
+                fields = line.split()
+                if len(fields) >= 3:
+                    durations.append(int(fields[2]))
+        durations.sort()
+        return done, done / seconds, percentile(durations, 0.50), percentile(durations, 0.99)
+
+
+def ask_allocs(server):
+    server.stdin.write("\n")
+    server.stdin.flush()
+    line = server.stdout.readline()
+    return int(line.strip().split("=")[1])
+
+
+def run_case(suite, binary, port, path, connections, streams, seconds, count_allocs,
+             extra_env=None):
+    env = dict(os.environ, **(extra_env or {}))
+    if count_allocs:
+        env["BENCH_ALLOCS"] = "1"
+    server = subprocess.Popen(
+        ["taskset", "-c", SERVER_CPUS, os.path.join(BIN, binary), str(port), "2"],
+        env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        wait_for(port)
+
+        def go(secs):
+            if suite == "http1":
+                return load_http1(port, path, connections, secs)
+            return load_h2(port, path, connections, streams, secs, suite == "grpc")
+
+        go(2)  # Warm up.
+        before_allocs = ask_allocs(server) if count_allocs else 0
+        before = cpu_seconds(server.pid)
+        requests, rps, p50, p99 = go(seconds)
+        cpu = cpu_seconds(server.pid) - before
+        allocs = (ask_allocs(server) - before_allocs) if count_allocs else 0
+        return {
+            "requests": requests, "rps": rps, "p50": p50, "p99": p99,
+            "cpu_us": cpu / max(requests, 1) * 1e6,
+            "rss": peak_rss_mb(server.pid),
+            "allocs": allocs / max(requests, 1),
+        }
+    finally:
+        server.kill()
+        server.wait()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--seconds", type=int, default=10)
+    parser.add_argument("--suite", default="http1,h2,grpc")
+    parser.add_argument("--allocs", action="store_true")
+    parser.add_argument("--no-spin-variant", action="store_true",
+                        help="also run tachyon with idle polling off (idle_spin = 0)")
+    args = parser.parse_args()
+
+    for suite in args.suite.split(","):
+        spec = SUITES[suite]
+        print(f"\n### {suite}\n")
+        extra = " Allocations per request |" if args.allocs else ""
+        print("| Case | Connections | Streams | Server | Requests/s | p50 | p99 "
+              f"| Server CPU per request | Peak memory |{extra}")
+        print("|---|---|---|---|---|---|---|---|---|" + ("---|" if args.allocs else ""))
+        servers = [(name, binary, port, {}) for name, binary, port in spec["servers"]]
+        if args.no_spin_variant:
+            name, binary, port = spec["servers"][0]
+            servers.insert(1, (f"{name}, idle_spin 0", binary, port,
+                               {"TACHYON_IDLE_SPIN_US": "0"}))
+        for label, path, connections, streams in spec["cases"]:
+            for name, binary, port, env in servers:
+                r = run_case(suite, binary, port, path, connections, streams,
+                             args.seconds, False, env)
+                cell = ""
+                if args.allocs:
+                    a = run_case(suite, binary, port, path, connections, streams,
+                                 max(2, args.seconds // 3), True, env)
+                    cell = f" {a['allocs']:.2f} |"
+                print(f"| `{label}` | {connections} | {streams} | {name} "
+                      f"| {int(r['rps']):,} | {r['p50']} µs | {r['p99']} µs "
+                      f"| {r['cpu_us']:.2f} µs | {r['rss']:.1f} MB |{cell}",
                       flush=True)
-            finally:
-                server.kill()
-                server.wait()
+
+
+if __name__ == "__main__":
+    main()

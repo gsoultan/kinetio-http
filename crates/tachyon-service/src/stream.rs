@@ -107,7 +107,12 @@ impl BodyReader {
             let mut state = self.state.borrow_mut();
             if !state.inbound.is_empty() {
                 let n = state.inbound.len();
-                into.append(&mut state.inbound);
+                if into.is_empty() && into.capacity() <= state.inbound.capacity() {
+                    // Hand over the whole buffer instead of copying it.
+                    std::mem::swap(into, &mut state.inbound);
+                } else {
+                    into.append(&mut state.inbound);
+                }
                 state.consumed += n;
                 state.notify_transport();
                 return Poll::Ready(Ok(n));
@@ -180,6 +185,34 @@ impl ResponseWriter {
             state.outbound.extend_from_slice(data);
             state.notify_transport();
         }
+        self.wait_drained().await
+    }
+
+    /// Like [`write`](Self::write), but takes the bytes out of `data`,
+    /// leaving it empty. When nothing is queued the buffer itself is
+    /// handed over, so the bytes are not copied.
+    ///
+    /// # Errors
+    /// [`Reset`] if the stream is gone; the handler should stop.
+    pub async fn write_vec(&mut self, data: &mut Vec<u8>) -> Result<(), Reset> {
+        self.set_head(StatusCode::OK, HeaderList::new(), false);
+        {
+            let mut state = self.state.borrow_mut();
+            if state.closed {
+                return Err(Reset);
+            }
+            if state.outbound.is_empty() {
+                std::mem::swap(&mut state.outbound, data);
+            } else {
+                state.outbound.append(data);
+            }
+            state.notify_transport();
+        }
+        self.wait_drained().await
+    }
+
+    /// Wait until the transport has caught up enough to take more.
+    async fn wait_drained(&mut self) -> Result<(), Reset> {
         poll_fn(|cx| {
             let mut state = self.state.borrow_mut();
             if state.closed {
