@@ -14,7 +14,7 @@ repository = "https://github.com/gsoultan/tachyon"
 # TLS and all cryptography; only `tachyon-tls` and `tachyon-quic` name it.
 # Everything else is written here.
 [workspace.dependencies]
-kinetio = { git = "https://github.com/gsoultan/kinetio" }
+kinetio = "0.1.0"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 # The cryptography library rustls already uses, for the one hash the
 # WebSocket handshake needs.
