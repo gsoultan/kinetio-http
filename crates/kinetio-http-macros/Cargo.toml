@@ -1,0 +1,20 @@
+[package]
+name = "kinetio-http-macros"
+description = "Derive macros for kinetio-http, written on proc_macro alone."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+
+[lints]
+workspace = true

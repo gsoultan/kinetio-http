@@ -1,8 +1,8 @@
 name: Publish
 
-# Publishes every tachyon crate to crates.io when a release tag (v1.2.3) is
+# Publishes every kinetio-http crate to crates.io when a release tag (v1.2.3) is
 # pushed. `cargo publish --workspace` uploads them in dependency order and
-# skips crates marked `publish = false` (tachyon-build-tests); the bench
+# skips crates marked `publish = false` (kinetio-http-build-tests); the bench
 # crate is outside the workspace, so it is never published.
 #
 # Needs a crates.io API token (scopes: publish-new, publish-update) stored

@@ -1,0 +1,18 @@
+[package]
+name = "kinetio-http-service"
+description = "The Service and Layer traits for kinetio-http, without Send bounds."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+kinetio-http-core.workspace = true
+
+[lints]
+workspace = true
