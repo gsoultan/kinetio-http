@@ -8,6 +8,10 @@ edition = "2021"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/gsoultan/tachyon"
+homepage = "https://github.com/gsoultan/tachyon"
+readme = "README.md"
+keywords = ["http", "grpc", "web", "framework", "thread-per-core"]
+categories = ["network-programming", "web-programming::http-server"]
 
 # kinetio is the runtime, and only `tachyon-io` (plus the `tachyon`
 # facade's tests) may name it. rustls, with the aws-lc-rs provider, supplies
