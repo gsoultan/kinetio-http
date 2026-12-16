@@ -15,7 +15,7 @@ use super::frame::{
     self, flag, kind, setting, ErrorCode, FrameHeader, DEFAULT_MAX_FRAME, DEFAULT_WINDOW,
     HEADER_LEN, MAX_WINDOW, PREFACE,
 };
-use super::hpack::{Decoder, Encoder};
+use super::hpack::{Decoder, IndexingEncoder};
 use crate::date::DATE_LEN;
 use crate::request::{FieldParser, Parsed, RequestBuf};
 
@@ -170,9 +170,8 @@ pub struct Connection {
     dead: bool,
 
     decoder: Decoder,
-    /// Whether our first header block (which carries a table size update
-    /// to zero, since the encoder never indexes) has been written.
-    table_update_sent: bool,
+    /// Encodes response heads and trailers; carries the dynamic table.
+    encoder: IndexingEncoder,
 
     streams: Vec<Stream>,
     /// Highest stream id the peer has opened.
@@ -251,7 +250,7 @@ impl Connection {
             closing: false,
             dead: false,
             decoder: Decoder::new(HEADER_TABLE_SIZE),
-            table_update_sent: false,
+            encoder: IndexingEncoder::new(),
             streams: Vec::new(),
             highest: 0,
             reset_ring: [0; RESET_RING],
@@ -476,7 +475,12 @@ impl Connection {
     /// appending them to `into`.
     pub fn read(&mut self, stream: u32, into: &mut Vec<u8>) {
         if let Some(s) = self.find(stream).and_then(|i| self.streams.get_mut(i)) {
-            into.append(&mut s.inbox);
+            if into.is_empty() && into.capacity() <= s.inbox.capacity() {
+                // Hand over the whole buffer instead of copying it.
+                std::mem::swap(into, &mut s.inbox);
+            } else {
+                into.append(&mut s.inbox);
+            }
         }
     }
 
@@ -768,8 +772,11 @@ impl Connection {
                     }
                     self.peer_max_frame = value as usize;
                 }
-                // The table size does not matter to an encoder that never
-                // indexes; unknown settings are ignored.
+                setting::HEADER_TABLE_SIZE => {
+                    self.encoder
+                        .set_limit(usize::try_from(value).unwrap_or(usize::MAX));
+                }
+                // Unknown settings are ignored.
                 _ => {}
             }
         }
@@ -883,6 +890,9 @@ impl Connection {
                 if let Some(req) = &mut s.req {
                     req.body.extend_from_slice(data);
                 } else if s.streaming && !data.is_empty() {
+                    if s.inbox.capacity() == 0 {
+                        s.inbox = tachyon_core::pool::take();
+                    }
                     s.inbox.extend_from_slice(data);
                     self.events.push_back(Event::Data(id));
                 }
@@ -1188,6 +1198,8 @@ impl Connection {
         if let Some(req) = stream.req {
             self.recycle(req);
         }
+        tachyon_core::pool::give(stream.sbuf);
+        tachyon_core::pool::give(stream.inbox);
         if notify && stream.delivered && !stream.closed_local {
             self.events.push_back(Event::Reset(stream.id));
         }
@@ -1258,12 +1270,7 @@ impl Connection {
     ) {
         let mut block = std::mem::take(&mut self.hbuf);
         block.clear();
-        if !self.table_update_sent {
-            // Dynamic table size update to zero: this encoder never
-            // indexes, so no later setting of the peer's can be violated.
-            block.push(0x20);
-            self.table_update_sent = true;
-        }
+        self.encoder.begin(&mut block);
         if let Some(status) = status {
             let code = status.as_u16();
             let digits = [
@@ -1271,17 +1278,21 @@ impl Connection {
                 b'0' + (code / 10 % 10) as u8,
                 b'0' + (code % 10) as u8,
             ];
-            Encoder::field(&mut block, b":status", &digits, false);
+            self.encoder
+                .field(&mut block, b":status", &digits, false, true);
             if code >= 200 {
-                Encoder::field(&mut block, b"date", &self.date, false);
+                self.encoder
+                    .field(&mut block, b"date", &self.date, false, true);
             }
         }
         if let Some(n) = content_length {
             let mut digits = [0u8; 20];
-            Encoder::field(
+            // Lengths vary too much to be worth a table entry.
+            self.encoder.field(
                 &mut block,
                 b"content-length",
                 format_usize(n, &mut digits),
+                false,
                 false,
             );
         }
@@ -1295,7 +1306,8 @@ impl Connection {
                 continue;
             }
             let sensitive = SENSITIVE.contains(&name_buf.as_slice());
-            Encoder::field(&mut block, &name_buf, value.as_bytes(), sensitive);
+            self.encoder
+                .field(&mut block, &name_buf, value.as_bytes(), sensitive, true);
         }
         self.scratch = name_buf;
 

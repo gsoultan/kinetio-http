@@ -44,6 +44,11 @@ pub struct Config {
     /// Most requests in progress at once on one HTTP/2 connection; more
     /// are refused and retried by the client. Default 100.
     pub max_concurrent_streams: u32,
+    /// How long an idle core polls for new work before it sleeps, when
+    /// its recent idle spells were that short. Polling answers the next
+    /// request sooner than a wake-up would, at the cost of CPU time spent
+    /// waiting; zero never polls. Default 50 µs (kinetio's default).
+    pub idle_spin: Duration,
 }
 
 impl Default for Config {
@@ -56,6 +61,7 @@ impl Default for Config {
             shutdown_grace: Duration::from_secs(5),
             read_buffer_size: 8 * 1024,
             max_concurrent_streams: 100,
+            idle_spin: Duration::from_micros(50),
         }
     }
 }
@@ -192,6 +198,7 @@ impl Server {
         let (make_service, shutdown, tls) = (&make_service, &shutdown, &tls);
         let results = kinetio::Builder::new()
             .workers(workers)
+            .spin(config.idle_spin)
             .run(move |core| async move {
                 let listener = TcpListener::bind_reuseport(addr)?;
                 let service = Rc::new(make_service(core));

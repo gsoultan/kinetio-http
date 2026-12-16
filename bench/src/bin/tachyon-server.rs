@@ -1,5 +1,11 @@
 //! The tachyon side of the comparison. Usage: tachyon-server PORT WORKERS
 
+#[path = "../allocs.rs"]
+mod allocs;
+
+#[global_allocator]
+static ALLOC: allocs::Counting = allocs::Counting;
+
 use tachyon::extract::Json;
 use tachyon::json::ToJson;
 use tachyon::routing::get;
@@ -12,10 +18,18 @@ struct Message {
 }
 
 fn main() -> std::io::Result<()> {
+    allocs::start();
     let mut args = std::env::args().skip(1);
     let port: u16 = args.next().and_then(|a| a.parse().ok()).unwrap_or(8080);
     let workers: usize = args.next().and_then(|a| a.parse().ok()).unwrap_or(2);
+    // TACHYON_IDLE_SPIN_US overrides how long an idle core polls before
+    // sleeping; the comparison uses the default.
+    let mut config = tachyon::Config::default();
+    if let Some(us) = std::env::var("TACHYON_IDLE_SPIN_US").ok().and_then(|v| v.parse().ok()) {
+        config.idle_spin = std::time::Duration::from_micros(us);
+    }
     Server::bind(("127.0.0.1", port))?
+        .config(config)
         .workers(workers)
         .serve(|_core| {
             Router::new()

@@ -27,8 +27,16 @@ use crate::server::{Config, CoreState};
 /// Least free space in the read buffer before a read.
 const MIN_READ: usize = 4096;
 
-/// Initial read buffer: one full frame and then some.
-const READ_BUFFER: usize = 32 * 1024;
+/// Initial read buffer. Small, so an idle connection holds little memory;
+/// it doubles when a read finds it short of space, and is shrunk back when
+/// it empties after growing past `KEEP_CAPACITY`.
+const READ_BUFFER: usize = 8 * 1024;
+
+/// Initial write buffer, which grows the same way.
+const WRITE_BUFFER: usize = 4 * 1024;
+
+/// Buffers that grew beyond this are shrunk once they are empty again.
+const KEEP_CAPACITY: usize = 64 * 1024;
 
 /// A streamed response is held back in its handler while the state
 /// machine has this much of it queued.
@@ -319,8 +327,11 @@ pub(crate) async fn serve<S: Service + 'static>(
             }
             shared.borrow_mut().sync_busy(state);
 
-            if buf.capacity() - buf.len() < MIN_READ {
-                buf.reserve(READ_BUFFER);
+            if buf.is_empty() && buf.capacity() > KEEP_CAPACITY {
+                buf = Vec::with_capacity(READ_BUFFER);
+            } else if buf.capacity() - buf.len() < MIN_READ {
+                // Double, so a partial frame of any size fits in a few reads.
+                buf.reserve(buf.capacity().max(READ_BUFFER));
             }
             // The read is never dropped while the connection lives (that
             // could lose bytes); timeouts are handled around it.
@@ -352,9 +363,12 @@ pub(crate) async fn serve<S: Service + 'static>(
     };
 
     let writer = async {
-        let mut out = Vec::with_capacity(16 * 1024);
+        let mut out = Vec::with_capacity(WRITE_BUFFER);
         loop {
             out.clear();
+            if out.capacity() > KEEP_CAPACITY {
+                out = Vec::with_capacity(WRITE_BUFFER);
+            }
             let finished = {
                 let mut s = shared.borrow_mut();
                 let now = millis_since(epoch);
