@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""Run tachyon and its competitors under the same load and print tables.
+"""Run kinetio-http and its competitors under the same load and print tables.
 
     cargo build --release
     python3 run.py [--seconds N] [--suite http1,h2,grpc] [--allocs]
 
 Suites:
 
-* http1: tachyon against axum (hyper) over HTTP/1.1, with the closed-loop
+* http1: kinetio-http against axum (hyper) over HTTP/1.1, with the closed-loop
   load generator in src/bin/load.rs.
-* h2: tachyon against axum (hyper) over cleartext HTTP/2, with h2load.
-* grpc: tachyon's gRPC server against tonic, unary helloworld.Greeter,
+* h2: kinetio-http against axum (hyper) over cleartext HTTP/2, with h2load.
+* grpc: kinetio-http's gRPC server against tonic, unary helloworld.Greeter,
   with h2load sending a fixed gRPC request.
 
-Each server gets cores 0-1 and two workers (tachyon) or two worker threads
+Each server gets cores 0-1 and two workers (kinetio-http) or two worker threads
 (tokio); the load generator gets cores 2-3 and two threads. For each case
 the table shows requests per second, latency percentiles, the server's CPU
 time per request (user + system, from /proc) and its peak memory.
@@ -44,17 +44,17 @@ GRPC_PATH = "/helloworld.Greeter/SayHello"
 
 SUITES = {
     "http1": {
-        "servers": [("tachyon", "tachyon-server", 18080), ("axum", "axum-server", 18081)],
+        "servers": [("kinetio-http", "kinetio-http-server", 18080), ("axum", "axum-server", 18081)],
         # (label, path, connections, streams per connection)
         "cases": [(p, p, c, 1) for p in ["/", "/json", "/hello/bench"] for c in [1, 64, 512]],
     },
     "h2": {
-        "servers": [("tachyon", "tachyon-server", 18080), ("axum", "axum-server", 18081)],
+        "servers": [("kinetio-http", "kinetio-http-server", 18080), ("axum", "axum-server", 18081)],
         "cases": [("/", "/", 1, 1), ("/", "/", 64, 1), ("/", "/", 64, 10),
                   ("/", "/", 512, 1), ("/json", "/json", 64, 10)],
     },
     "grpc": {
-        "servers": [("tachyon", "tachyon-grpc-server", 18090), ("tonic", "tonic-server", 18091)],
+        "servers": [("kinetio-http", "kinetio-http-grpc-server", 18090), ("tonic", "tonic-server", 18091)],
         "cases": [("SayHello", GRPC_PATH, 1, 1), ("SayHello", GRPC_PATH, 64, 1),
                   ("SayHello", GRPC_PATH, 64, 10), ("SayHello", GRPC_PATH, 512, 1)],
     },
@@ -181,7 +181,7 @@ def main():
     parser.add_argument("--suite", default="http1,h2,grpc")
     parser.add_argument("--allocs", action="store_true")
     parser.add_argument("--no-spin-variant", action="store_true",
-                        help="also run tachyon with idle polling off (idle_spin = 0)")
+                        help="also run kinetio-http with idle polling off (idle_spin = 0)")
     args = parser.parse_args()
 
     for suite in args.suite.split(","):

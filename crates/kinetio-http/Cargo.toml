@@ -1,0 +1,31 @@
+[package]
+name = "kinetio-http"
+description = "A thread-per-core HTTP framework on the kinetio runtime."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+kinetio-http-core.workspace = true
+kinetio-http-codec.workspace = true
+kinetio-http-compress.workspace = true
+kinetio-http-service.workspace = true
+kinetio-http-io.workspace = true
+kinetio-http-json.workspace = true
+kinetio-http-protobuf.workspace = true
+kinetio-http-grpc.workspace = true
+kinetio-http-tls.workspace = true
+kinetio-http-macros.workspace = true
+aws-lc-rs.workspace = true
+
+[dev-dependencies]
+kinetio.workspace = true
+
+[lints]
+workspace = true

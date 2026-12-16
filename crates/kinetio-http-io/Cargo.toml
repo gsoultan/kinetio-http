@@ -1,0 +1,25 @@
+[package]
+name = "kinetio-http-io"
+description = "kinetio connection drivers and the server for kinetio-http. The only kinetio-http crate that touches I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+kinetio-http-core.workspace = true
+kinetio-http-codec.workspace = true
+kinetio-http-compress.workspace = true
+kinetio-http-service.workspace = true
+kinetio-http-tls.workspace = true
+kinetio-http-quic.workspace = true
+kinetio-http-h3.workspace = true
+kinetio.workspace = true
+
+[lints]
+workspace = true
