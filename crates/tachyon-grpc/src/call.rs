@@ -195,7 +195,7 @@ impl Out {
             encoding: Encoding::Identity,
             protocol,
             cors,
-            buf: Vec::new(),
+            buf: tachyon_core::pool::take(),
             plain: Vec::new(),
             text: Vec::new(),
         }
@@ -229,12 +229,13 @@ impl Out {
         let bytes = if self.protocol == Protocol::WebText {
             self.text.clear();
             crate::base64::encode(&self.buf, &mut self.text);
-            &self.text
+            &mut self.text
         } else {
-            &self.buf
+            &mut self.buf
         };
+        // Hands the buffer over when nothing is queued: no copy.
         self.response
-            .write(bytes)
+            .write_vec(bytes)
             .await
             .map_err(|_| Status::cancelled("the stream was reset"))
     }
@@ -286,6 +287,7 @@ impl Out {
             status.write(&mut headers);
             self.response.respond(StatusCode::OK, headers);
         }
+        tachyon_core::pool::give(std::mem::take(&mut self.buf));
     }
 }
 
@@ -303,6 +305,12 @@ pub struct Streaming<T> {
     _message: PhantomData<fn() -> T>,
 }
 
+impl<T> Drop for Streaming<T> {
+    fn drop(&mut self) {
+        tachyon_core::pool::give(std::mem::take(&mut self.buf));
+    }
+}
+
 impl<T> std::fmt::Debug for Streaming<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Streaming").finish_non_exhaustive()
@@ -313,7 +321,7 @@ impl<T: Message> Streaming<T> {
     fn new(body: BodyReader, max: usize, encoding: Encoding, text: bool) -> Streaming<T> {
         Streaming {
             body,
-            buf: Vec::new(),
+            buf: tachyon_core::pool::take(),
             pos: 0,
             max,
             ended: false,

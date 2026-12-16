@@ -3,7 +3,9 @@
 //! The [`Decoder`] implements all of HPACK, since a peer may use any of it.
 //! The [`Encoder`] uses the static table and Huffman coding but never the
 //! dynamic table: that keeps it stateless, and every block it writes is
-//! valid whatever table size the peer allows.
+//! valid whatever table size the peer allows. The [`IndexingEncoder`] also
+//! adds fields to the dynamic table, so a field repeated on later
+//! responses of the connection costs a byte or two.
 
 mod huffman;
 mod tables;
@@ -315,6 +317,161 @@ impl Encoder {
             write_string(out, name);
         }
         write_string(out, value);
+    }
+}
+
+/// The dynamic table size an [`IndexingEncoder`] uses at most, whatever
+/// larger size the peer allows: the default, which is plenty for the
+/// handful of fields a server repeats.
+pub const ENCODER_TABLE_SIZE: usize = 4096;
+
+/// Encodes header blocks, adding fields to the dynamic table (RFC 7541
+/// section 2.3.2). One per connection, and the blocks it writes must
+/// reach the peer in the order they were written.
+pub struct IndexingEncoder {
+    /// Newest entry first.
+    entries: VecDeque<Entry>,
+    size: usize,
+    max_size: usize,
+    /// The smallest size the table was set to since the last block, to be
+    /// announced at the start of the next one.
+    pending_update: Option<usize>,
+    /// Evicted entry buffers, reused for new entries.
+    spare: Vec<Vec<u8>>,
+}
+
+impl std::fmt::Debug for IndexingEncoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IndexingEncoder")
+            .field("entries", &self.entries.len())
+            .field("size", &self.size)
+            .field("max_size", &self.max_size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for IndexingEncoder {
+    fn default() -> IndexingEncoder {
+        IndexingEncoder::new()
+    }
+}
+
+impl IndexingEncoder {
+    /// An empty table of the protocol's default size, 4096 bytes.
+    #[must_use]
+    pub fn new() -> IndexingEncoder {
+        IndexingEncoder {
+            entries: VecDeque::new(),
+            size: 0,
+            max_size: ENCODER_TABLE_SIZE,
+            pending_update: None,
+            spare: Vec::new(),
+        }
+    }
+
+    /// The peer's SETTINGS_HEADER_TABLE_SIZE changed to `limit`. The table
+    /// shrinks at once if it must; the change is announced at the start of
+    /// the next block.
+    pub fn set_limit(&mut self, limit: usize) {
+        let size = limit.min(ENCODER_TABLE_SIZE);
+        if size == self.max_size {
+            return;
+        }
+        self.max_size = size;
+        self.evict(0);
+        self.pending_update = Some(self.pending_update.map_or(size, |p| p.min(size)));
+    }
+
+    /// Start a header block: announce any table size change.
+    pub fn begin(&mut self, out: &mut Vec<u8>) {
+        if let Some(smallest) = self.pending_update.take() {
+            encode_int(out, 0x20, 5, smallest);
+            if smallest != self.max_size {
+                encode_int(out, 0x20, 5, self.max_size);
+            }
+        }
+    }
+
+    /// Append one header field to `out`. `name` must already be lowercase.
+    ///
+    /// A `sensitive` field is never indexed, here or by intermediaries.
+    /// Other fields are added to the table when `index` is set; leave it
+    /// unset for values that rarely repeat, so they do not push out the
+    /// ones that do.
+    pub fn field(
+        &mut self,
+        out: &mut Vec<u8>,
+        name: &[u8],
+        value: &[u8],
+        sensitive: bool,
+        index: bool,
+    ) {
+        let mut name_index = 0;
+        for (i, (n, v)) in STATIC_TABLE.iter().enumerate() {
+            if n.as_bytes() == name {
+                if v.as_bytes() == value && !sensitive {
+                    encode_int(out, 0x80, 7, i + 1);
+                    return;
+                }
+                if name_index == 0 {
+                    name_index = i + 1;
+                }
+            }
+        }
+        for (i, entry) in self.entries.iter().enumerate() {
+            let (n, v) = entry.parts();
+            if n == name {
+                if v == value && !sensitive {
+                    encode_int(out, 0x80, 7, STATIC_TABLE.len() + 1 + i);
+                    return;
+                }
+                if name_index == 0 {
+                    name_index = STATIC_TABLE.len() + 1 + i;
+                }
+            }
+        }
+        let size = name.len() + value.len() + ENTRY_OVERHEAD;
+        if sensitive {
+            encode_int(out, 0x10, 4, name_index);
+        } else if index && size <= self.max_size / 2 {
+            encode_int(out, 0x40, 6, name_index);
+        } else {
+            encode_int(out, 0x00, 4, name_index);
+        }
+        if name_index == 0 {
+            write_string(out, name);
+        }
+        write_string(out, value);
+        if !sensitive && index && size <= self.max_size / 2 {
+            self.insert(name, value, size);
+        }
+    }
+
+    fn evict(&mut self, incoming: usize) {
+        while self.size + incoming > self.max_size {
+            let Some(entry) = self.entries.pop_back() else {
+                break;
+            };
+            self.size -= entry.size();
+            if self.spare.len() < 8 {
+                self.spare.push(entry.bytes);
+            }
+        }
+    }
+
+    /// Add an entry exactly as the peer's decoder will on reading the
+    /// literal just written.
+    fn insert(&mut self, name: &[u8], value: &[u8], size: usize) {
+        self.evict(size);
+        let mut bytes = self.spare.pop().unwrap_or_default();
+        bytes.clear();
+        bytes.extend_from_slice(name);
+        bytes.extend_from_slice(value);
+        self.entries.push_front(Entry {
+            bytes,
+            name_len: name.len(),
+        });
+        self.size += size;
     }
 }
 
@@ -675,5 +832,73 @@ mod tests {
         assert_eq!(got, want);
         // Nothing the encoder writes touches the dynamic table.
         assert_eq!(d.entries.len(), 0);
+    }
+
+    #[test]
+    fn indexing_encoder_repeats_cost_a_byte() {
+        let fields: [(&str, &str, bool, bool); 6] = [
+            (":status", "200", false, true),
+            ("date", "Wed, 16 Dec 2026 15:55:29 GMT", false, true),
+            ("content-type", "application/grpc", false, true),
+            ("grpc-accept-encoding", "gzip", false, true),
+            ("content-length", "12345", false, false),
+            ("set-cookie", "id=secret", true, true),
+        ];
+        let mut e = IndexingEncoder::new();
+        let mut d = Decoder::new(4096);
+        let want: Vec<_> = fields
+            .iter()
+            .map(|(n, v, _, _)| ((*n).to_owned(), (*v).to_owned()))
+            .collect();
+        let mut sizes = Vec::new();
+        for _ in 0..3 {
+            let mut block = Vec::new();
+            e.begin(&mut block);
+            for (n, v, sensitive, index) in fields {
+                e.field(&mut block, n.as_bytes(), v.as_bytes(), sensitive, index);
+            }
+            assert_eq!(decode(&mut d, &block).unwrap(), want);
+            sizes.push(block.len());
+        }
+        // Three indexed fields, the static `:status`, and the two that are
+        // never indexed written out again.
+        assert!(sizes[1] < sizes[0] / 2, "{sizes:?}");
+        assert_eq!(sizes[1], sizes[2]);
+        assert_eq!(d.entries.len(), 3);
+        assert_eq!(d.size, e.size);
+    }
+
+    #[test]
+    fn indexing_encoder_follows_the_peers_table_size() {
+        let mut e = IndexingEncoder::new();
+        let mut d = Decoder::new(4096);
+        let mut block = Vec::new();
+        e.begin(&mut block);
+        e.field(&mut block, b"x-a", b"1", false, true);
+        e.field(&mut block, b"x-b", b"2", false, true);
+        decode(&mut d, &block).unwrap();
+        assert_eq!(d.entries.len(), 2);
+
+        // The peer allows only room for one entry, then none, then more.
+        e.set_limit(40);
+        e.set_limit(0);
+        e.set_limit(100);
+        let mut block = Vec::new();
+        e.begin(&mut block);
+        // Two updates: down to the smallest, then up to the new size.
+        assert_eq!(&block[..], &[0x20, 0x3f, 0x45]);
+        e.field(&mut block, b"x-a", b"1", false, true);
+        e.field(&mut block, b"x-a", b"1", false, true);
+        let got = decode(&mut d, &block).unwrap();
+        assert_eq!(got, pairs(&[("x-a", "1"), ("x-a", "1")]));
+        assert_eq!(d.entries.len(), 1);
+        assert_eq!(*block.last().unwrap(), 0x80 | 62);
+
+        // Entries too large for half the table are never added.
+        let mut block = Vec::new();
+        e.begin(&mut block);
+        e.field(&mut block, b"x-big", &[b'v'; 60], false, true);
+        decode(&mut d, &block).unwrap();
+        assert_eq!(d.entries.len(), 1);
     }
 }

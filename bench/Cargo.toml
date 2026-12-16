@@ -10,9 +10,15 @@ publish = false
 [dependencies]
 tachyon = { path = "../crates/tachyon" }
 kinetio = "0.1.0"
-axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "json"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros"] }
 serde = { version = "1", features = ["derive"] }
+tonic = { version = "0.14", default-features = false, features = ["transport", "codegen", "router"] }
+tonic-prost = "0.14"
+prost = "0.14"
+
+[build-dependencies]
+tonic-prost-build = "0.14"
 
 [profile.release]
 lto = "fat"

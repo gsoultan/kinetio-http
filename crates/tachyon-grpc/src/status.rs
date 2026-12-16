@@ -146,11 +146,14 @@ impl Status {
 
     /// Append `grpc-status` and, if there is a message, `grpc-message`.
     pub(crate) fn write(&self, headers: &mut HeaderList) {
+        const DIGITS: [&str; 17] = [
+            "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15",
+            "16",
+        ];
         let code = self.code as u8;
-        let digits = if code >= 10 {
-            format!("{code}")
-        } else {
-            char::from(b'0' + code).to_string()
+        let digits: std::borrow::Cow<'static, str> = match DIGITS.get(usize::from(code)) {
+            Some(&digits) => digits.into(),
+            None => code.to_string().into(),
         };
         // Neither insert can fail: digits and percent-encoded text are
         // valid header values.
