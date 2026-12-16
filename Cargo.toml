@@ -18,24 +18,28 @@ categories = ["network-programming", "web-programming::http-server"]
 # TLS and all cryptography; only `tachyon-tls` and `tachyon-quic` name it.
 # Everything else is written here.
 [workspace.dependencies]
+# The crates are published as kinetio-http-*, because tachyon, tachyon-json
+# and tachyon-quic on crates.io belong to other projects. In code they keep
+# their tachyon_* names: each crate sets [lib] name, and the keys below are
+# the old names.
 kinetio = "0.1.0"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 # The cryptography library rustls already uses, for the one hash the
 # WebSocket handshake needs.
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
-tachyon-core = { path = "crates/tachyon-core", version = "0.1.0" }
-tachyon-codec = { path = "crates/tachyon-codec", version = "0.1.0" }
-tachyon-build = { path = "crates/tachyon-build", version = "0.1.0" }
-tachyon-compress = { path = "crates/tachyon-compress", version = "0.1.0" }
-tachyon-service = { path = "crates/tachyon-service", version = "0.1.0" }
-tachyon-io = { path = "crates/tachyon-io", version = "0.1.0" }
-tachyon-json = { path = "crates/tachyon-json", version = "0.1.0" }
-tachyon-quic = { path = "crates/tachyon-quic", version = "0.1.0" }
-tachyon-h3 = { path = "crates/tachyon-h3", version = "0.1.0" }
-tachyon-tls = { path = "crates/tachyon-tls", version = "0.1.0" }
-tachyon-grpc = { path = "crates/tachyon-grpc", version = "0.1.0" }
-tachyon-protobuf = { path = "crates/tachyon-protobuf", version = "0.1.0" }
-tachyon-macros = { path = "crates/tachyon-macros", version = "0.1.0" }
+tachyon-core = { path = "crates/tachyon-core", version = "0.1.0", package = "kinetio-http-core" }
+tachyon-codec = { path = "crates/tachyon-codec", version = "0.1.0", package = "kinetio-http-codec" }
+tachyon-build = { path = "crates/tachyon-build", version = "0.1.0", package = "kinetio-http-build" }
+tachyon-compress = { path = "crates/tachyon-compress", version = "0.1.0", package = "kinetio-http-compress" }
+tachyon-service = { path = "crates/tachyon-service", version = "0.1.0", package = "kinetio-http-service" }
+tachyon-io = { path = "crates/tachyon-io", version = "0.1.0", package = "kinetio-http-io" }
+tachyon-json = { path = "crates/tachyon-json", version = "0.1.0", package = "kinetio-http-json" }
+tachyon-quic = { path = "crates/tachyon-quic", version = "0.1.0", package = "kinetio-http-quic" }
+tachyon-h3 = { path = "crates/tachyon-h3", version = "0.1.0", package = "kinetio-http-h3" }
+tachyon-tls = { path = "crates/tachyon-tls", version = "0.1.0", package = "kinetio-http-tls" }
+tachyon-grpc = { path = "crates/tachyon-grpc", version = "0.1.0", package = "kinetio-http-grpc" }
+tachyon-protobuf = { path = "crates/tachyon-protobuf", version = "0.1.0", package = "kinetio-http-protobuf" }
+tachyon-macros = { path = "crates/tachyon-macros", version = "0.1.0", package = "kinetio-http-macros" }
 
 [workspace.lints.rust]
 missing_docs = "deny"

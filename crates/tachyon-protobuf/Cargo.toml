@@ -1,5 +1,5 @@
 [package]
-name = "tachyon-protobuf"
+name = "kinetio-http-protobuf"
 description = "Protocol Buffers wire format for tachyon, from scratch."
 version.workspace = true
 edition.workspace = true
@@ -10,6 +10,9 @@ homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
+
+[lib]
+name = "tachyon_protobuf"
 
 [lints]
 workspace = true

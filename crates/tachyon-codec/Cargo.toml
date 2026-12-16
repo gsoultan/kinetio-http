@@ -1,5 +1,5 @@
 [package]
-name = "tachyon-codec"
+name = "kinetio-http-codec"
 description = "Sans-I/O HTTP protocol state machines for tachyon."
 version.workspace = true
 edition.workspace = true
@@ -10,6 +10,9 @@ homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
+
+[lib]
+name = "tachyon_codec"
 
 [dependencies]
 tachyon-core.workspace = true

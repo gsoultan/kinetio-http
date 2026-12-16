@@ -455,6 +455,106 @@ dependencies = [
 ]
 
 [[package]]
+name = "kinetio-http"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "kinetio-http-codec",
+ "kinetio-http-compress",
+ "kinetio-http-core",
+ "kinetio-http-grpc",
+ "kinetio-http-io",
+ "kinetio-http-json",
+ "kinetio-http-macros",
+ "kinetio-http-protobuf",
+ "kinetio-http-service",
+ "kinetio-http-tls",
+]
+
+[[package]]
+name = "kinetio-http-codec"
+version = "0.1.0"
+dependencies = [
+ "kinetio-http-core",
+]
+
+[[package]]
+name = "kinetio-http-compress"
+version = "0.1.0"
+
+[[package]]
+name = "kinetio-http-core"
+version = "0.1.0"
+
+[[package]]
+name = "kinetio-http-grpc"
+version = "0.1.0"
+dependencies = [
+ "kinetio-http-compress",
+ "kinetio-http-core",
+ "kinetio-http-io",
+ "kinetio-http-protobuf",
+ "kinetio-http-service",
+ "kinetio-http-tls",
+]
+
+[[package]]
+name = "kinetio-http-h3"
+version = "0.1.0"
+dependencies = [
+ "kinetio-http-codec",
+ "kinetio-http-core",
+ "kinetio-http-quic",
+]
+
+[[package]]
+name = "kinetio-http-io"
+version = "0.1.0"
+dependencies = [
+ "kinetio",
+ "kinetio-http-codec",
+ "kinetio-http-compress",
+ "kinetio-http-core",
+ "kinetio-http-h3",
+ "kinetio-http-quic",
+ "kinetio-http-service",
+ "kinetio-http-tls",
+]
+
+[[package]]
+name = "kinetio-http-json"
+version = "0.1.0"
+
+[[package]]
+name = "kinetio-http-macros"
+version = "0.1.0"
+
+[[package]]
+name = "kinetio-http-protobuf"
+version = "0.1.0"
+
+[[package]]
+name = "kinetio-http-quic"
+version = "0.1.0"
+dependencies = [
+ "rustls",
+]
+
+[[package]]
+name = "kinetio-http-service"
+version = "0.1.0"
+dependencies = [
+ "kinetio-http-core",
+]
+
+[[package]]
+name = "kinetio-http-tls"
+version = "0.1.0"
+dependencies = [
+ "rustls",
+]
+
+[[package]]
 name = "kinetio-macros"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -893,118 +993,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
 
 [[package]]
-name = "tachyon"
-version = "0.1.0"
-dependencies = [
- "aws-lc-rs",
- "tachyon-codec",
- "tachyon-compress",
- "tachyon-core",
- "tachyon-grpc",
- "tachyon-io",
- "tachyon-json",
- "tachyon-macros",
- "tachyon-protobuf",
- "tachyon-service",
- "tachyon-tls",
-]
-
-[[package]]
 name = "tachyon-bench"
 version = "0.0.0"
 dependencies = [
  "axum",
  "kinetio",
+ "kinetio-http",
  "prost",
  "serde",
- "tachyon",
  "tokio",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",
-]
-
-[[package]]
-name = "tachyon-codec"
-version = "0.1.0"
-dependencies = [
- "tachyon-core",
-]
-
-[[package]]
-name = "tachyon-compress"
-version = "0.1.0"
-
-[[package]]
-name = "tachyon-core"
-version = "0.1.0"
-
-[[package]]
-name = "tachyon-grpc"
-version = "0.1.0"
-dependencies = [
- "tachyon-compress",
- "tachyon-core",
- "tachyon-io",
- "tachyon-protobuf",
- "tachyon-service",
- "tachyon-tls",
-]
-
-[[package]]
-name = "tachyon-h3"
-version = "0.1.0"
-dependencies = [
- "tachyon-codec",
- "tachyon-core",
- "tachyon-quic",
-]
-
-[[package]]
-name = "tachyon-io"
-version = "0.1.0"
-dependencies = [
- "kinetio",
- "tachyon-codec",
- "tachyon-compress",
- "tachyon-core",
- "tachyon-h3",
- "tachyon-quic",
- "tachyon-service",
- "tachyon-tls",
-]
-
-[[package]]
-name = "tachyon-json"
-version = "0.1.0"
-
-[[package]]
-name = "tachyon-macros"
-version = "0.1.0"
-
-[[package]]
-name = "tachyon-protobuf"
-version = "0.1.0"
-
-[[package]]
-name = "tachyon-quic"
-version = "0.1.0"
-dependencies = [
- "rustls",
-]
-
-[[package]]
-name = "tachyon-service"
-version = "0.1.0"
-dependencies = [
- "tachyon-core",
-]
-
-[[package]]
-name = "tachyon-tls"
-version = "0.1.0"
-dependencies = [
- "rustls",
 ]
 
 [[package]]

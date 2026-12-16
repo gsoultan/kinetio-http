@@ -1,5 +1,5 @@
 [package]
-name = "tachyon"
+name = "kinetio-http"
 description = "A thread-per-core HTTP framework on the kinetio runtime."
 version.workspace = true
 edition.workspace = true
@@ -10,6 +10,9 @@ homepage.workspace = true
 readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
+
+[lib]
+name = "tachyon"
 
 [dependencies]
 tachyon-core.workspace = true
