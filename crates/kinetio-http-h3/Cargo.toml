@@ -1,0 +1,20 @@
+[package]
+name = "kinetio-http-h3"
+description = "Sans-I/O HTTP/3 (RFC 9114) and QPACK for kinetio-http, over kinetio-http-quic."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+kinetio-http-core.workspace = true
+kinetio-http-codec.workspace = true
+kinetio-http-quic.workspace = true
+
+[lints]
+workspace = true

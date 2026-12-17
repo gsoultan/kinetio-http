@@ -1,0 +1,23 @@
+[package]
+name = "kinetio-http-grpc"
+description = "gRPC over kinetio-http's HTTP/2, from scratch."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+kinetio-http-compress.workspace = true
+kinetio-http-core.workspace = true
+kinetio-http-service.workspace = true
+kinetio-http-io.workspace = true
+kinetio-http-protobuf.workspace = true
+kinetio-http-tls.workspace = true
+
+[lints]
+workspace = true
