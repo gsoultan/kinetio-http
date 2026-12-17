@@ -69,10 +69,62 @@ impl State {
     }
 }
 
+/// Exchange states kept per thread for reuse.
+const KEEP_STATES: usize = 1024;
+
+thread_local! {
+    /// States whose exchanges have ended, so that a new exchange does not
+    /// allocate one. Each is held only here.
+    static STATES: RefCell<Vec<Rc<RefCell<State>>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A fresh state: a reused one if there is one.
+fn new_state() -> Rc<RefCell<State>> {
+    STATES
+        .try_with(|states| states.try_borrow_mut().ok()?.pop())
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
+/// Called as each end of an exchange is dropped: the last one keeps the
+/// state for the next exchange. The caller's own reference goes away
+/// after this, leaving the pool's the only one.
+fn recycle(state: &Rc<RefCell<State>>) {
+    if Rc::strong_count(state) != 1 || Rc::weak_count(state) != 0 {
+        return;
+    }
+    let Ok(mut guard) = state.try_borrow_mut() else {
+        return;
+    };
+    // Drops wakers, heads and trailers now, but keeps the body buffers'
+    // memory when it is modest.
+    let inner = &mut *guard;
+    let mut fresh = State::default();
+    for (old, new) in [
+        (&mut inner.inbound, &mut fresh.inbound),
+        (&mut inner.outbound, &mut fresh.outbound),
+    ] {
+        if old.capacity() <= HIGH_WATER {
+            old.clear();
+            std::mem::swap(old, new);
+        }
+    }
+    *inner = fresh;
+    drop(guard);
+    let _ = STATES.try_with(|states| {
+        if let Ok(mut states) = states.try_borrow_mut() {
+            if states.len() < KEEP_STATES {
+                states.push(state.clone());
+            }
+        }
+    });
+}
+
 /// Make the three ends of a streamed exchange.
 #[must_use]
 pub fn exchange() -> (BodyReader, ResponseWriter, Transport) {
-    let state = Rc::new(RefCell::new(State::default()));
+    let state = new_state();
     (
         BodyReader {
             state: state.clone(),
@@ -240,7 +292,30 @@ impl ResponseWriter {
 
 impl Drop for ResponseWriter {
     fn drop(&mut self) {
-        let mut state = self.state.borrow_mut();
+        self.end();
+        recycle(&self.state);
+    }
+}
+
+impl Drop for BodyReader {
+    fn drop(&mut self) {
+        recycle(&self.state);
+    }
+}
+
+impl Drop for Transport {
+    fn drop(&mut self) {
+        recycle(&self.state);
+    }
+}
+
+impl ResponseWriter {
+    /// End the response if the handler did not: with an error status if
+    /// it sent nothing, otherwise with no trailers.
+    fn end(&mut self) {
+        let Ok(mut state) = self.state.try_borrow_mut() else {
+            return;
+        };
         if state.done {
             return;
         }
@@ -260,7 +335,9 @@ impl Drop for ResponseWriter {
 }
 
 /// The connection driver's end of a streamed exchange. Handlers never see
-/// this; it is public for transports built outside this crate.
+/// this; it is public for transports built outside this crate. Clones
+/// share the exchange.
+#[derive(Clone)]
 pub struct Transport {
     state: Rc<RefCell<State>>,
 }

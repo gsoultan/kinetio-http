@@ -48,7 +48,7 @@ struct Handler {
     stream: u64,
     task: JoinHandle<()>,
     /// The driver's end of the exchange, for a streamed request.
-    transport: Option<Rc<Transport>>,
+    transport: Option<Transport>,
 }
 
 /// One connection and the requests running on it.
@@ -126,7 +126,7 @@ async fn handle_stream<S: Service>(
     req: RequestBuf,
     body: BodyReader,
     response: ResponseWriter,
-    transport: Rc<Transport>,
+    transport: Transport,
 ) {
     let peer = conn.borrow().peer;
     let outcome =
@@ -179,7 +179,7 @@ impl Conn {
         });
     }
 
-    fn transport(&self, stream: u64) -> Option<&Rc<Transport>> {
+    fn transport(&self, stream: u64) -> Option<&Transport> {
         self.handlers
             .iter()
             .find(|h| h.stream == stream)
@@ -224,7 +224,6 @@ fn dispatch<S: Service + 'static>(conn: &Rc<RefCell<Conn>>, wake: &Rc<Wake>, ser
                 drop(c);
                 let (body, response, transport) = exchange();
                 transport.set_waker(wake.waker.borrow().clone());
-                let transport = Rc::new(transport);
                 let task = kinetio::spawn(handle_stream(
                     conn.clone(),
                     wake.clone(),
