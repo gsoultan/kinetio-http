@@ -1,4 +1,4 @@
-# tachyon
+# kinetio-http
 
 A thread-per-core HTTP framework for Rust, built from scratch on the
 [kinetio](https://github.com/gsoultan/kinetio) io_uring runtime. The
@@ -9,7 +9,7 @@ dependencies are kinetio for I/O and
 for TLS and cryptography.
 
 ```rust
-use tachyon::{routing::get, Request, Router, Server};
+use kinetio_http::{routing::get, Request, Router, Server};
 
 async fn hello(req: Request<'_>) -> String {
     format!("Hello, {}!", req.param("name").unwrap_or("world"))
@@ -42,11 +42,11 @@ Run the example with `cargo run --release --example hello`.
   `req.param_as()`, `req.query_as()`) and a `Json<T>` response.
 * Middleware as generic layers: `Timeout`, `ConcurrencyLimit`,
   `SetResponseHeader`, `Trace`, `MapResponse`, `Compression`.
-* gzip from scratch (`tachyon-compress`): a DEFLATE compressor whose
+* gzip from scratch (`kinetio-http-compress`): a DEFLATE compressor whose
   output is within about 5% of zlib's default level at a similar speed,
   and the matching decompressor, both checked against zlib.
 * Zero heap allocations per HTTP/1.1 request after warmup, checked by
-  `crates/tachyon/tests/zero_alloc.rs`.
+  `crates/kinetio-http/tests/zero_alloc.rs`.
 * HTTP/2 server (RFC 9113) on the same port as HTTP/1.1, picked by the
   client preface ("prior knowledge"): multiplexed streams with one task per
   request, flow control in both directions, HPACK (RFC 7541) with Huffman
@@ -58,27 +58,27 @@ Run the example with `cargo run --release --example hello`.
   trailers, with backpressure in both directions and no body size limit.
   Register one with `routing::stream(Method::Post, handler)`. Over
   HTTP/1.1 the response is chunked.
-* Server-sent events on top of that: `tachyon::sse`.
-* WebSocket (RFC 6455) over HTTP/1.1: `tachyon::ws`, with fragmented
+* Server-sent events on top of that: `kinetio_http::sse`.
+* WebSocket (RFC 6455) over HTTP/1.1: `kinetio_http::ws`, with fragmented
   messages, automatic pongs, the closing handshake, subprotocols and a
   message size limit. Tested against gorilla/websocket. No compression
   extension, and not over HTTP/2 or HTTP/3.
 * HTTP/2 abuse limits: concurrent streams, header list and header block
   size, rapid reset (CVE-2023-44487), CONTINUATION and control-frame
   floods, stalled flow-control windows.
-* HTTP/3 server (RFC 9114) over tachyon's own QUIC transport (RFC 9000 to
+* HTTP/3 server (RFC 9114) over kinetio-http's own QUIC transport (RFC 9000 to
   9002), with buffered and streamed exchanges, trailers and `GOAWAY` on
   shutdown. See [HTTP/3](#http3) below.
 
 ## gRPC
 
-`tachyon::grpc` serves gRPC over HTTP/2 with nothing borrowed from other
+`kinetio_http::grpc` serves gRPC over HTTP/2 with nothing borrowed from other
 crates: message framing, status trailers, deadlines and the protobuf codec
 are all in this repository.
 
 ```rust
-use tachyon::grpc::{Call, GrpcService, Routes, Status};
-use tachyon::protobuf::Message;
+use kinetio_http::grpc::{Call, GrpcService, Routes, Status};
+use kinetio_http::protobuf::Message;
 
 #[derive(Message, Default)]
 struct HelloRequest { #[proto(1)] name: String }
@@ -105,15 +105,15 @@ let app = Routes::new().add_service(Greeter).fallback(router);
 
 Unary, server streaming, client streaming and bidirectional calls are
 supported, as is the standard `grpc.health.v1.Health` service
-(`tachyon::grpc::Health`). A `grpc-timeout` deadline or a reset from the
+(`kinetio_http::grpc::Health`). A `grpc-timeout` deadline or a reset from the
 caller drops the handler. Messages compressed with gzip are accepted,
 and `Routes::send_gzip(true)` compresses responses for callers that
 accept gzip; the message size limit applies after decompression. The
-test suite runs grpc-go against a tachyon server.
+test suite runs grpc-go against a kinetio-http server.
 
 ### Calling services
 
-`tachyon::grpc::Channel` is a gRPC client on tachyon's own HTTP/2 client:
+`kinetio_http::grpc::Channel` is a gRPC client on kinetio-http's own HTTP/2 client:
 one connection per channel, shared by any number of calls at once, made
 again if it is lost. It does all four call shapes, deadlines
 (`with_timeout`, sent as `grpc-timeout`), metadata, gzip both ways and
@@ -130,24 +130,24 @@ while let Some(reply) = chat.message().await? { /* ... */ }
 ```
 
 The tests call a grpc-go server with it, plain and over TLS, as well as
-tachyon's own server.
+kinetio-http's own server.
 
 ### Code generation from `.proto` files
 
-`tachyon-build` reads proto2 and proto3 files with its own parser and
+`kinetio-http-build` reads proto2 and proto3 files with its own parser and
 writes the messages, enums, oneofs, a server trait and a typed client
 for each service, as tonic-build does for tonic. In `build.rs`:
 
 ```rust
 fn main() {
-    tachyon_build::compile_protos("proto/routeguide.proto").unwrap();
+    kinetio_http_build::compile_protos("proto/routeguide.proto").unwrap();
 }
 ```
 
 Then include the result and implement the generated trait:
 
 ```rust
-tachyon::include_protos!();
+kinetio_http::include_protos!();
 use routeguide::{Feature, Point, RouteGuide, RouteGuideServer};
 
 struct Guide;
@@ -173,8 +173,8 @@ grpc-go.
 
 ### Reflection
 
-`tachyon::grpc::Reflection` serves `grpc.reflection.v1` (and `v1alpha`)
-from the `FILE_DESCRIPTOR_SET` that `tachyon-build` generates, so grpcurl
+`kinetio_http::grpc::Reflection` serves `grpc.reflection.v1` (and `v1alpha`)
+from the `FILE_DESCRIPTOR_SET` that `kinetio-http-build` generates, so grpcurl
 and similar tools can list and call services without the `.proto` files:
 
 ```rust
@@ -199,12 +199,12 @@ connect-go's gRPC-Web client.
 ## TLS
 
 TLS is provided by [rustls](https://github.com/rustls/rustls) with the
-aws-lc-rs cryptography provider. tachyon contains no cryptography of its
-own; `tachyon::tls` is a thin wrapper that connects rustls to the server.
+aws-lc-rs cryptography provider. kinetio-http contains no cryptography of its
+own; `kinetio_http::tls` is a thin wrapper that connects rustls to the server.
 
 ```rust
 use std::sync::Arc;
-use tachyon::tls::ServerConfig;
+use kinetio_http::tls::ServerConfig;
 
 let tls = ServerConfig::from_pem(&certificate_pem, &key_pem)?
     .alpn(&[b"h2", b"http/1.1"])?;
@@ -233,12 +233,12 @@ port, with the same application and certificate. A handler can tell by
 `req.version()`. Browsers switch to HTTP/3 once a response over TCP carries
 an `alt-svc` header such as `h3=":443"`, which `SetResponseHeader` can add.
 
-The QUIC transport (`tachyon-quic`) is written here as a sans-I/O state
+The QUIC transport (`kinetio-http-quic`) is written here as a sans-I/O state
 machine; rustls performs the TLS 1.3 handshake and packet protection. It
 has loss detection and NewReno congestion control, flow control, key
 updates, address-validation limits and idle timeouts, and is tested
 against [quic-go](https://github.com/quic-go/quic-go) with up to 10% of
-datagrams thrown away in each direction. HTTP/3 (`tachyon-h3`) is tested
+datagrams thrown away in each direction. HTTP/3 (`kinetio-http-h3`) is tested
 against quic-go's HTTP/3 client.
 
 What HTTP/3 does not do yet:
@@ -255,7 +255,7 @@ What HTTP/3 does not do yet:
 ## HTTP client
 
 ```rust
-use tachyon::client::Client;
+use kinetio_http::client::Client;
 
 let client = Client::new(); // one per core, kept and reused
 let response = client.get("https://example.com/").send().await?;
@@ -267,12 +267,12 @@ system's root certificates unless given others). Connections are kept
 and reused, a request that met a connection the server had closed is
 retried when that is safe, and every request has a deadline. It reads
 `Content-Length`, chunked and close-delimited bodies, skips interim
-responses, and can ask for and undo gzip. Tested against tachyon's own
+responses, and can ask for and undo gzip. Tested against kinetio-http's own
 server and Go's `net/http`.
 
 It does not follow redirects, speak HTTP/2 or HTTP/3, go through proxies,
 or stream bodies: requests and responses are held in memory, the latter
-up to a limit. For HTTP/2 there is `tachyon::client::Http2Client`, one
+up to a limit. For HTTP/2 there is `kinetio_http::client::Http2Client`, one
 multiplexed connection whose requests are streams written and read as
 they go; the gRPC `Channel` runs on it. Name lookups use the system resolver on kinetio's
 blocking pool.
@@ -287,7 +287,7 @@ claim covers HTTP/1.1 over cleartext only.
 
 ## Performance
 
-On a 4 vCPU machine over loopback, with two cores for the server, tachyon
+On a 4 vCPU machine over loopback, with two cores for the server, kinetio-http
 serves about 1.4 to 1.6 times as many small HTTP/1.1 requests per second
 as axum, using about 30% less CPU per request, and about 2.3 times as many
 on a single connection. The method, the full table and the limits of the
@@ -298,22 +298,22 @@ been measured; HTTP/2 and HTTP/3 have not.
 
 | Crate | Contains | Depends on |
 |---|---|---|
-| `tachyon-core` | `Request`, `Response`, headers, status, method | std |
-| `tachyon-codec` | Sans-I/O HTTP/1.1 parser and encoder; HTTP/2 frames, HPACK and server and client state machines; WebSocket frames | core |
-| `tachyon-service` | `Service` and `Layer` traits without `Send` bounds | core |
-| `tachyon-quic` | Sans-I/O QUIC transport: packets, streams, loss recovery | rustls |
-| `tachyon-h3` | Sans-I/O HTTP/3 connection and QPACK | core, codec, quic |
-| `tachyon-io` | kinetio connection drivers, server and client; the only crate that does I/O | core, codec, compress, service, tls, quic, h3, kinetio |
-| `tachyon-compress` | DEFLATE and gzip, both directions | std |
-| `tachyon-json` | JSON reader, writer and `Value` | std |
-| `tachyon-macros` | JSON and protobuf derives on `proc_macro` alone | none |
-| `tachyon-protobuf` | Protobuf wire format and field codecs | std |
-| `tachyon-grpc` | gRPC framing, status, call shapes, routing, health, reflection, gzip | core, compress, service, io, protobuf |
-| `tachyon-build` | `.proto` parser and code generator, for `build.rs` | none |
-| `tachyon-tls` | Sans-I/O wrapper around rustls, for servers and clients | rustls |
-| `tachyon` | Router, extractors and the public facade | all of the above |
+| `kinetio-http-core` | `Request`, `Response`, headers, status, method | std |
+| `kinetio-http-codec` | Sans-I/O HTTP/1.1 parser and encoder; HTTP/2 frames, HPACK and server and client state machines; WebSocket frames | core |
+| `kinetio-http-service` | `Service` and `Layer` traits without `Send` bounds | core |
+| `kinetio-http-quic` | Sans-I/O QUIC transport: packets, streams, loss recovery | rustls |
+| `kinetio-http-h3` | Sans-I/O HTTP/3 connection and QPACK | core, codec, quic |
+| `kinetio-http-io` | kinetio connection drivers, server and client; the only crate that does I/O | core, codec, compress, service, tls, quic, h3, kinetio |
+| `kinetio-http-compress` | DEFLATE and gzip, both directions | std |
+| `kinetio-http-json` | JSON reader, writer and `Value` | std |
+| `kinetio-http-macros` | JSON and protobuf derives on `proc_macro` alone | none |
+| `kinetio-http-protobuf` | Protobuf wire format and field codecs | std |
+| `kinetio-http-grpc` | gRPC framing, status, call shapes, routing, health, reflection, gzip | core, compress, service, io, protobuf |
+| `kinetio-http-build` | `.proto` parser and code generator, for `build.rs` | none |
+| `kinetio-http-tls` | Sans-I/O wrapper around rustls, for servers and clients | rustls |
+| `kinetio-http` | Router, extractors and the public facade | all of the above |
 
-Every crate forbids `unsafe` except one module, `tachyon/src/router/slot.rs`,
+Every crate forbids `unsafe` except one module, `kinetio-http/src/router/slot.rs`,
 which reuses storage for type-erased handler futures and is tested under
 Miri. Library code denies `unwrap`, `expect`, `panic!` and unchecked
 indexing through workspace clippy lints.

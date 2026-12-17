@@ -1,14 +1,14 @@
 # Benchmarks against other frameworks. Kept out of the workspace so that
-# tachyon itself depends only on kinetio and rustls: nothing here is
+# kinetio-http itself depends only on kinetio and rustls: nothing here is
 # built by `cargo build` or `cargo test` at the repository root.
 [package]
-name = "tachyon-bench"
+name = "kinetio-http-bench"
 version = "0.0.0"
 edition = "2021"
 publish = false
 
 [dependencies]
-tachyon = { path = "../crates/tachyon" }
+kinetio-http = { path = "../crates/kinetio-http" }
 kinetio = "0.1.0"
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "json"] }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros"] }
