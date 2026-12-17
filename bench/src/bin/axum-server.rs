@@ -9,6 +9,7 @@ static ALLOC: allocs::Counting = allocs::Counting;
 
 use axum::extract::Path;
 use axum::routing::get;
+use axum::serve::ListenerExt;
 use axum::{Json, Router};
 
 #[derive(serde::Serialize)]
@@ -42,7 +43,13 @@ fn main() -> std::io::Result<()> {
                     "/hello/{name}",
                     get(|Path(name): Path<String>| async move { format!("Hello, {name}!") }),
                 );
-            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+            // Nagle's algorithm off, as kinetio-http, Go and tonic do: with
+            // it on, pipelined responses wait for delayed ACKs (40 ms).
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+                .await?
+                .tap_io(|tcp| {
+                    let _ = tcp.set_nodelay(true);
+                });
             axum::serve(listener, app).await
         })
 }

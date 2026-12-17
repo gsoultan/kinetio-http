@@ -6,10 +6,10 @@
 
 Suites:
 
-* http1: kinetio-http against axum (hyper) over HTTP/1.1, with the closed-loop
+* http1: kinetio-http against axum (hyper) and Go's net/http over HTTP/1.1, with the closed-loop
   load generator in src/bin/load.rs.
-* h2: kinetio-http against axum (hyper) over cleartext HTTP/2, with h2load.
-* grpc: kinetio-http's gRPC server against tonic, unary helloworld.Greeter,
+* h2: kinetio-http against axum (hyper) and Go's net/http over cleartext HTTP/2, with h2load.
+* grpc: kinetio-http's gRPC server against tonic and grpc-go, unary helloworld.Greeter,
   with h2load sending a fixed gRPC request.
 
 Each server gets cores 0-1 and two workers (kinetio-http) or two worker threads
@@ -44,17 +44,22 @@ GRPC_PATH = "/helloworld.Greeter/SayHello"
 
 SUITES = {
     "http1": {
-        "servers": [("kinetio-http", "kinetio-http-server", 18080), ("axum", "axum-server", 18081)],
+        "servers": [("kinetio-http", "kinetio-http-server", 18080), ("axum", "axum-server", 18081),
+                    ("go net/http", "go-http-server", 18082)],
         # (label, path, connections, streams per connection)
-        "cases": [(p, p, c, 1) for p in ["/", "/json", "/hello/bench"] for c in [1, 64, 512]],
+        # For http1 the streams column is the pipelining depth.
+        "cases": [(p, p, c, 1) for p in ["/", "/json", "/hello/bench"] for c in [1, 64, 512]]
+        + [("/", "/", 64, 16), ("/", "/", 512, 16)],
     },
     "h2": {
-        "servers": [("kinetio-http", "kinetio-http-server", 18080), ("axum", "axum-server", 18081)],
+        "servers": [("kinetio-http", "kinetio-http-server", 18080), ("axum", "axum-server", 18081),
+                    ("go net/http", "go-http-server", 18082)],
         "cases": [("/", "/", 1, 1), ("/", "/", 64, 1), ("/", "/", 64, 10),
                   ("/", "/", 512, 1), ("/json", "/json", 64, 10)],
     },
     "grpc": {
-        "servers": [("kinetio-http", "kinetio-http-grpc-server", 18090), ("tonic", "tonic-server", 18091)],
+        "servers": [("kinetio-http", "kinetio-http-grpc-server", 18090), ("tonic", "tonic-server", 18091),
+                    ("grpc-go", "go-grpc-server", 18092)],
         "cases": [("SayHello", GRPC_PATH, 1, 1), ("SayHello", GRPC_PATH, 64, 1),
                   ("SayHello", GRPC_PATH, 64, 10), ("SayHello", GRPC_PATH, 512, 1)],
     },
@@ -85,10 +90,10 @@ def wait_for(port):
     raise SystemExit(f"nothing listening on {port}")
 
 
-def load_http1(port, path, connections, seconds):
+def load_http1(port, path, connections, seconds, depth=1):
     out = subprocess.run(
         ["taskset", "-c", LOAD_CPUS, os.path.join(BIN, "load"),
-         f"127.0.0.1:{port}", path, str(connections), str(seconds), "2"],
+         f"127.0.0.1:{port}", path, str(connections), str(seconds), "2", str(depth)],
         capture_output=True, text=True, check=True).stdout
     r = dict(pair.split("=") for pair in out.split())
     return int(r["requests"]), float(r["rps"]), int(r["p50_us"]), int(r["p99_us"])
@@ -155,7 +160,7 @@ def run_case(suite, binary, port, path, connections, streams, seconds, count_all
 
         def go(secs):
             if suite == "http1":
-                return load_http1(port, path, connections, secs)
+                return load_http1(port, path, connections, secs, streams)
             return load_h2(port, path, connections, streams, secs, suite == "grpc")
 
         go(2)  # Warm up.
@@ -180,6 +185,8 @@ def main():
     parser.add_argument("--seconds", type=int, default=10)
     parser.add_argument("--suite", default="http1,h2,grpc")
     parser.add_argument("--allocs", action="store_true")
+    parser.add_argument("--servers", default="",
+                        help="comma-separated server names to run (default: all)")
     parser.add_argument("--no-spin-variant", action="store_true",
                         help="also run kinetio-http with idle polling off (idle_spin = 0)")
     args = parser.parse_args()
@@ -191,7 +198,8 @@ def main():
         print("| Case | Connections | Streams | Server | Requests/s | p50 | p99 "
               f"| Server CPU per request | Peak memory |{extra}")
         print("|---|---|---|---|---|---|---|---|---|" + ("---|" if args.allocs else ""))
-        servers = [(name, binary, port, {}) for name, binary, port in spec["servers"]]
+        servers = [(name, binary, port, {}) for name, binary, port in spec["servers"]
+                   if not args.servers or name in args.servers.split(",")]
         if args.no_spin_variant:
             name, binary, port = spec["servers"][0]
             servers.insert(1, (f"{name}, idle_spin 0", binary, port,
