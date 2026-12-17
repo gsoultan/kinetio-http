@@ -164,6 +164,43 @@ fn pipelined_requests_are_answered_in_order() {
 }
 
 #[test]
+fn pipelined_responses_are_not_held_for_a_missing_body() {
+    // The second request's head is complete but its body is not: the
+    // first response must still go out while the server waits for it.
+    let server = server();
+    let mut c = server.connect();
+    let mut batch = get_req("/hello/a");
+    batch.extend_from_slice(b"POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 3\r\n\r\na");
+    c.send(&batch);
+    assert_eq!(c.read_reply(false).text(), "hello a");
+    c.send(b"bc");
+    assert_eq!(c.read_reply(false).text(), "abc");
+}
+
+#[test]
+fn long_pipelines_and_a_closing_request_get_every_response() {
+    // Enough requests that the held responses pass the batching limit,
+    // then one that closes the connection.
+    let server = server();
+    let mut c = server.connect();
+    let mut batch = Vec::new();
+    for i in 0..3000 {
+        batch.extend_from_slice(&get_req(&format!("/hello/{i}")));
+    }
+    batch.extend_from_slice(b"GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+    c.send(&batch);
+    for i in 0..3000 {
+        assert_eq!(c.read_reply(false).text(), format!("hello {i}"));
+    }
+    let last = c.read_reply(false);
+    assert_eq!(
+        (last.text(), last.header("connection")),
+        ("home", Some("close"))
+    );
+    assert!(c.is_closed());
+}
+
+#[test]
 fn head_sends_length_but_no_body() {
     let server = server();
     let mut c = server.connect();
