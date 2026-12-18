@@ -32,6 +32,10 @@ const MIN_READ: usize = 2048;
 /// Read buffers that grew beyond this are shrunk between requests.
 const KEEP_CAPACITY: usize = 64 * 1024;
 
+/// Responses to pipelined requests are held back and sent together, in
+/// one write, until this many bytes are waiting.
+const MAX_PENDING: usize = 64 * 1024;
+
 enum ReadError {
     /// The peer closed the connection or the read failed.
     Closed,
@@ -73,15 +77,41 @@ struct Conn<'a> {
     stream: &'a Io,
     /// Bytes received and not yet consumed; requests are parsed in place.
     buf: Vec<u8>,
-    /// Reused for every response head (and small bodies).
+    /// Reused for every response head (and small bodies). Between
+    /// requests it may hold responses not yet sent: see `respond`.
     out: Vec<u8>,
     config: Config,
     limits: Limits,
+    /// Counted in `CoreState::busy` while `out` holds unsent responses,
+    /// so that a graceful shutdown waits for them.
+    state: Rc<CoreState>,
 }
 
 impl Conn<'_> {
-    /// Read more bytes into `buf`, giving up at `deadline`.
+    /// Send the responses held back in `out`. Returns whether the
+    /// connection is still usable.
+    async fn flush(&mut self) -> bool {
+        if self.out.is_empty() {
+            return true;
+        }
+        let out = std::mem::take(&mut self.out);
+        let (ok, mut out) = self.write(out).await;
+        out.clear();
+        if out.capacity() > KEEP_CAPACITY {
+            out = Vec::with_capacity(1024);
+        }
+        self.out = out;
+        let busy = &self.state.busy;
+        busy.set(busy.get().saturating_sub(1));
+        ok
+    }
+
+    /// Read more bytes into `buf`, giving up at `deadline`. Responses
+    /// held back are sent first, since the peer may be waiting for them.
     async fn fill(&mut self, deadline: Instant) -> Result<(), ReadError> {
+        if !self.flush().await {
+            return Err(ReadError::Closed);
+        }
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .filter(|d| !d.is_zero())
@@ -108,10 +138,22 @@ impl Conn<'_> {
     }
 
     /// Send `response`. Returns whether the connection is still usable.
-    async fn respond(&mut self, response: Response, head_only: bool, keep_alive: bool) -> bool {
+    ///
+    /// With `hold` set, a small response may instead stay in `out`, after
+    /// any held before it, to go out with the next write: the caller sets
+    /// it when another request is already waiting in `buf`, so a client
+    /// that pipelines gets its responses in one write instead of one each.
+    /// Whatever is held is sent before the connection next waits to read.
+    async fn respond(
+        &mut self,
+        response: Response,
+        head_only: bool,
+        keep_alive: bool,
+        hold: bool,
+    ) -> bool {
         let (status, headers, body) = response.into_parts();
+        let was_holding = !self.out.is_empty();
         let mut out = std::mem::take(&mut self.out);
-        out.clear();
         encode_head(
             &mut out,
             status,
@@ -124,8 +166,22 @@ impl Conn<'_> {
         if send_body && body.len() <= INLINE_BODY {
             out.extend_from_slice(body.as_bytes());
         }
-        let (mut ok, out) = self.write(out).await;
+        let large = send_body && body.len() > INLINE_BODY;
+        if hold && keep_alive && !large && out.len() < MAX_PENDING {
+            if !was_holding {
+                let busy = &self.state.busy;
+                busy.set(busy.get().saturating_add(1));
+            }
+            self.out = out;
+            return true;
+        }
         self.out = out;
+        if !was_holding {
+            // `flush` releases a hold; this response takes one for itself.
+            let busy = &self.state.busy;
+            busy.set(busy.get().saturating_add(1));
+        }
+        let mut ok = self.flush().await;
         if ok && send_body && body.len() > INLINE_BODY {
             // Large bodies go to the kernel from their own memory, uncopied.
             ok = match body {
@@ -233,7 +289,10 @@ impl Conn<'_> {
     async fn stop(&mut self, stop: Stop, state: &CoreState) {
         if let Stop::Reject(status) = stop {
             let _busy = Busy::new(state);
-            self.respond(Response::new(status), false, false).await;
+            self.respond(Response::new(status), false, false, false)
+                .await;
+        } else {
+            self.flush().await;
         }
     }
 
@@ -275,6 +334,9 @@ impl Conn<'_> {
         peer: SocketAddr,
         state: &CoreState,
     ) -> bool {
+        if !self.flush().await {
+            return false;
+        }
         // The head stays where the request points into it; what follows
         // it moves to a buffer of its own that the body is read through.
         let rest = self.buf.split_off(head.head_len.min(self.buf.len()));
@@ -341,6 +403,7 @@ pub(crate) async fn serve<S: Service + 'static>(
             max_head: config.max_head_size,
             max_body: config.max_body_size,
         },
+        state: state.clone(),
     };
     // An HTTP/2 client that knows the server speaks HTTP/2 opens with a
     // fixed preface no HTTP/1 request can start with (RFC 9113 section
@@ -366,6 +429,7 @@ pub(crate) async fn serve<S: Service + 'static>(
 
     loop {
         if state.draining.get() {
+            conn.flush().await;
             return;
         }
         let (head, deadline) = match conn.read_head(&mut index).await {
@@ -407,8 +471,11 @@ pub(crate) async fn serve<S: Service + 'static>(
         // A panicking handler may have left shared state half-updated for
         // this connection, so the connection is not reused.
         let keep_alive = head.keep_alive && !panicked && !state.draining.get();
+        // Hold the response back if the next request has already arrived
+        // whole: its response can go out in the same write.
+        let hold = keep_alive && next_head_ready(conn.buf.get(consumed..).unwrap_or(&[]));
         let ok = conn
-            .respond(response, head.method == Method::Head, keep_alive)
+            .respond(response, head.method == Method::Head, keep_alive, hold)
             .await;
         drop(busy);
         if !ok || !keep_alive {
@@ -416,6 +483,13 @@ pub(crate) async fn serve<S: Service + 'static>(
         }
         conn.consume(consumed);
     }
+}
+
+/// Whether `rest` holds the end of a request head, so that parsing it
+/// needs no read. A body it may still lack is not waited for here: if it
+/// is missing, the read that fetches it sends what was held first.
+fn next_head_ready(rest: &[u8]) -> bool {
+    rest.len() >= 4 && rest.windows(4).any(|w| w == b"\r\n\r\n")
 }
 
 /// Run the service, turning a panic into `500 Internal Server Error`.
