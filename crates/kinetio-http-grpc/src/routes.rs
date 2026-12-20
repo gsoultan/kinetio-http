@@ -5,7 +5,7 @@ use std::future::Future;
 use kinetio_http_core::{HeaderList, Method, Request, Response, StatusCode, Version};
 use kinetio_http_service::{BodyReader, ResponseWriter, Service};
 
-use crate::call::{accepts_gzip, Call, Encoding, Out, Protocol};
+use crate::call::{accepts_gzip, Call, Encoding, Format, Inbound, Out, Protocol};
 use crate::status::parse_timeout;
 use crate::Status;
 
@@ -33,6 +33,14 @@ pub trait Dispatch {
         method: &str,
         call: Call<'_>,
     ) -> impl Future<Output = Result<(), Status>>;
+
+    /// Whether the list has a service named `service`. Connect's unary
+    /// calls look like any `application/json` POST, so they are only taken
+    /// from the fallback for services that are here.
+    fn has_service(&self, service: &str) -> bool {
+        let _ = service;
+        false
+    }
 }
 
 /// The empty service list.
@@ -53,6 +61,10 @@ impl Dispatch for Nil {
 }
 
 impl<S: GrpcService, L: Dispatch> Dispatch for Cons<S, L> {
+    fn has_service(&self, service: &str) -> bool {
+        service == S::NAME || self.tail.has_service(service)
+    }
+
     async fn dispatch(&self, service: &str, method: &str, call: Call<'_>) -> Result<(), Status> {
         if service == S::NAME {
             self.head.call(method, call).await
@@ -160,9 +172,55 @@ impl<L, F> Routes<L, F> {
     }
 }
 
-fn is_grpc(req: &Request<'_>) -> bool {
-    req.header("content-type")
-        .is_some_and(|t| t.starts_with("application/grpc"))
+/// The service and method a path names: `/package.Service/Method`.
+fn service_method(path: &str) -> Option<(&str, &str)> {
+    path.strip_prefix('/')
+        .and_then(|path| path.split_once('/'))
+        .filter(|(service, method)| !service.is_empty() && !method.is_empty())
+}
+
+/// A Connect unary call made with GET: its message format.
+fn connect_get(req: &Request<'_>) -> Option<Format> {
+    if req.method() != Method::Get {
+        return None;
+    }
+    let query = req.query()?;
+    let mut format = None;
+    let mut message = false;
+    for pair in query.split('&') {
+        match pair.split_once('=').unwrap_or((pair, "")) {
+            ("encoding", "proto") => format = Some(Format::Proto),
+            ("encoding", "json") => format = Some(Format::Json),
+            ("message", _) => message = true,
+            _ => {}
+        }
+    }
+    format.filter(|_| message)
+}
+
+impl<L: Dispatch, F> Routes<L, F> {
+    /// The protocol and message format of an RPC, or `None` for a request
+    /// that is not one and goes to the fallback.
+    fn classify(&self, req: &Request<'_>) -> Option<(Protocol, Format)> {
+        if let Some(found) = req
+            .header("content-type")
+            .and_then(Protocol::from_content_type)
+        {
+            if found.0 != Protocol::ConnectUnary {
+                return Some(found);
+            }
+            // A JSON or protobuf POST is a Connect call only if it names a
+            // service here (or says it is one).
+            let named = service_method(req.path())
+                .is_some_and(|(service, _)| self.services.has_service(service));
+            return (named || req.header("connect-protocol-version").is_some()).then_some(found);
+        }
+        let format = connect_get(req)?;
+        let (service, _) = service_method(req.path())?;
+        self.services
+            .has_service(service)
+            .then_some((Protocol::ConnectUnary, format))
+    }
 }
 
 impl<L: Dispatch, F> Routes<L, F> {
@@ -173,35 +231,74 @@ impl<L: Dispatch, F> Routes<L, F> {
         body: BodyReader,
         out: &mut Out,
         protocol: Protocol,
+        format: Format,
     ) -> Result<(), Status> {
-        let (service, method) = req
-            .path()
-            .strip_prefix('/')
-            .and_then(|path| path.split_once('/'))
+        let (service, method) = service_method(req.path())
             .ok_or_else(|| Status::unimplemented("the path is not /Service/Method"))?;
-        let encoding = match req.header("grpc-encoding") {
-            None => Encoding::Identity,
+        let get = req.method() == Method::Get;
+        let (encoding_header, accept_header, timeout_header) = match protocol {
+            Protocol::ConnectUnary => ("content-encoding", "accept-encoding", "connect-timeout-ms"),
+            Protocol::ConnectStream => (
+                "connect-content-encoding",
+                "connect-accept-encoding",
+                "connect-timeout-ms",
+            ),
+            _ => ("grpc-encoding", "grpc-accept-encoding", "grpc-timeout"),
+        };
+        if protocol.is_connect() {
+            if let Some(version) = req.header("connect-protocol-version") {
+                if version != "1" {
+                    return Err(Status::invalid_argument(format!(
+                        "connect-protocol-version {version} is not supported"
+                    )));
+                }
+            }
+        }
+        let encoding_name = if get {
+            req.query_param("compression")
+        } else {
+            req.header(encoding_header).map(std::borrow::Cow::Borrowed)
+        };
+        let encoding = match encoding_name.as_deref() {
+            None | Some("") => Encoding::Identity,
             Some(name) => Encoding::parse(name).ok_or_else(|| {
                 Status::unimplemented(format!("message encoding {name} is not supported"))
             })?,
         };
-        if self.send_gzip && req.header("grpc-accept-encoding").is_some_and(accepts_gzip) {
+        if self.send_gzip && req.header(accept_header).is_some_and(accepts_gzip) {
             out.set_encoding(Encoding::Gzip);
         }
-        let deadline = match req.header("grpc-timeout") {
-            Some(value) => Some(
-                parse_timeout(value)
-                    .ok_or_else(|| Status::invalid_argument("malformed grpc-timeout"))?,
-            ),
+        let deadline = match req.header(timeout_header) {
+            Some(value) => {
+                let limit = if protocol.is_connect() {
+                    crate::connect::parse_timeout(value)
+                } else {
+                    parse_timeout(value)
+                };
+                Some(limit.ok_or_else(|| {
+                    Status::invalid_argument(format!("malformed {timeout_header}"))
+                })?)
+            }
             None => None,
+        };
+        let prefill = if get {
+            Some(self.get_message(&req)?)
+        } else {
+            None
         };
         let call = Call {
             request: req,
             body,
             out,
-            max_message: self.max_message,
-            encoding,
-            text: protocol == Protocol::WebText,
+            inbound: Inbound {
+                max: self.max_message,
+                encoding,
+                format,
+                text: protocol == Protocol::WebText,
+                bare: protocol == Protocol::ConnectUnary,
+                connect: protocol.is_connect(),
+            },
+            prefill,
         };
         let work = self.services.dispatch(service, method, call);
         match deadline {
@@ -211,6 +308,31 @@ impl<L: Dispatch, F> Routes<L, F> {
                 .unwrap_or_else(|_| Err(Status::deadline_exceeded("the deadline passed"))),
             None => work.await,
         }
+    }
+
+    /// The request message of a Connect GET: the `message` parameter,
+    /// percent-decoded, and base64 (URL alphabet) when `base64=1`.
+    fn get_message(&self, req: &Request<'_>) -> Result<Vec<u8>, Status> {
+        let message = req
+            .query_param("message")
+            .ok_or_else(|| Status::invalid_argument("the message parameter is malformed"))?;
+        let mut bytes = kinetio_http_core::pool::take();
+        if req.query_param("base64").as_deref() == Some("1") {
+            if !kinetio_http_protobuf::json::decode_base64(message.as_bytes(), &mut bytes) {
+                return Err(Status::invalid_argument(
+                    "the message parameter is not base64",
+                ));
+            }
+        } else {
+            bytes.extend_from_slice(message.as_bytes());
+        }
+        if bytes.len() > self.max_message {
+            return Err(Status::resource_exhausted(format!(
+                "the request is over the limit of {} bytes",
+                self.max_message
+            )));
+        }
+        Ok(bytes)
     }
 }
 
@@ -230,10 +352,13 @@ impl<L: Dispatch, F: Service> Service for Routes<L, F> {
             let mut response = Response::new(StatusCode::NO_CONTENT);
             for (name, value) in [
                 ("access-control-allow-origin", origin),
-                ("access-control-allow-methods", "POST"),
+                ("access-control-allow-methods", "POST, GET"),
                 (
                     "access-control-allow-headers",
-                    "content-type, x-grpc-web, x-user-agent, grpc-timeout, grpc-encoding, grpc-accept-encoding, authorization",
+                    "content-type, x-grpc-web, x-user-agent, grpc-timeout, grpc-encoding, \
+                     grpc-accept-encoding, connect-protocol-version, connect-timeout-ms, \
+                     connect-content-encoding, connect-accept-encoding, content-encoding, \
+                     accept-encoding, authorization",
                 ),
                 ("access-control-max-age", "86400"),
             ] {
@@ -241,7 +366,7 @@ impl<L: Dispatch, F: Service> Service for Routes<L, F> {
             }
             return response;
         }
-        if is_grpc(&req) {
+        if self.classify(&req).is_some() {
             // Only reached for requests that are not streamed.
             return Response::new(StatusCode::HTTP_VERSION_NOT_SUPPORTED);
         }
@@ -249,30 +374,25 @@ impl<L: Dispatch, F: Service> Service for Routes<L, F> {
     }
 
     fn is_stream(&self, req: &Request<'_>) -> bool {
-        is_grpc(req) || self.fallback.is_stream(req)
+        self.classify(req).is_some() || self.fallback.is_stream(req)
     }
 
     async fn call_stream(&self, req: Request<'_>, body: BodyReader, response: ResponseWriter) {
-        if !is_grpc(&req) {
+        let Some((protocol, format)) = self.classify(&req) else {
             return self.fallback.call_stream(req, body, response).await;
-        }
-        if req.method() != Method::Post {
+        };
+        let get = req.method() == Method::Get;
+        if req.method() != Method::Post && !(get && protocol == Protocol::ConnectUnary) {
             return response.respond(StatusCode::METHOD_NOT_ALLOWED, HeaderList::new());
         }
-        let Some(protocol) = req
-            .header("content-type")
-            .and_then(Protocol::from_content_type)
-        else {
-            return response.respond(StatusCode::UNSUPPORTED_MEDIA_TYPE, HeaderList::new());
-        };
         if protocol == Protocol::Grpc && matches!(req.version(), Version::Http10 | Version::Http11)
         {
             // gRPC needs trailers, which HTTP/1.1 does not carry here;
-            // gRPC-Web is the way over HTTP/1.1.
+            // gRPC-Web and Connect are the ways over HTTP/1.1.
             return response.respond(StatusCode::HTTP_VERSION_NOT_SUPPORTED, HeaderList::new());
         }
-        let mut out = Out::new(response, protocol, self.web_cors);
-        let status = match self.run(req, body, &mut out, protocol).await {
+        let mut out = Out::new(response, protocol, format, self.web_cors);
+        let status = match self.run(req, body, &mut out, protocol, format).await {
             Ok(()) => Status::ok(),
             Err(status) => status,
         };

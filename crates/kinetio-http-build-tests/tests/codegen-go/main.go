@@ -143,6 +143,10 @@ func (h *harness) echo(ctx context.Context, in *dynamicpb.Message, what string) 
 }
 
 func main() {
+	if len(os.Args) == 4 && os.Args[1] == "connect" {
+		connectMain(os.Args[2], os.Args[3])
+		return
+	}
 	target, protoDir := os.Args[1], os.Args[2]
 	compiler := protocompile.Compiler{
 		Resolver: protocompile.WithStandardImports(&protocompile.SourceResolver{

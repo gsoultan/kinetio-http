@@ -312,6 +312,19 @@ impl<'a> Parser<'a> {
         value.ok_or(Error::new(ErrorKind::NumberOutOfRange, start))
     }
 
+    /// Read one number token and return its text as written, for callers
+    /// with their own number rules (protobuf's JSON mapping accepts `1e2`
+    /// for an integer field, for example).
+    ///
+    /// # Errors
+    /// If the next value is not a number.
+    pub fn parse_number_text(&mut self) -> Result<&'a str, Error> {
+        let start = self.pos;
+        let (text, _) = self.scan_number()?;
+        // The grammar admits ASCII only.
+        std::str::from_utf8(text).map_err(|_| Error::new(ErrorKind::InvalidNumber, start))
+    }
+
     /// Read a number, keeping integers exact.
     pub(crate) fn parse_number(&mut self) -> Result<crate::Number, Error> {
         let start = self.pos;

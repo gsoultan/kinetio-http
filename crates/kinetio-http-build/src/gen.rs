@@ -269,7 +269,7 @@ pub(crate) fn generate(
                 .map_err(|e| e.context(&file.name))?;
         }
         for e in &file.enums {
-            enumeration(root.at(&module), e);
+            enumeration(root.at(&module), &scope, e);
         }
         for s in &file.services {
             service(
@@ -349,7 +349,10 @@ fn message(
     doc(&mut out, m.doc.as_ref(), "");
     let _ = writeln!(
         out,
-        "#[derive(Clone, Debug, PartialEq, Default, {P}::Message)]\npub struct {} {{",
+        "#[derive(Clone, Debug, PartialEq, Default, {P}::Message)]{}\npub struct {} {{",
+        wkt_attr(&full)
+            .map(|w| format!("\n#[proto(wkt = {})]", literal(w)))
+            .unwrap_or_default(),
         ident(&m.name)
     );
     for f in m.fields.iter().filter(|f| f.oneof.is_none()) {
@@ -366,9 +369,15 @@ fn message(
             ident(&snake(&m.name)),
         );
         doc(&mut oneofs, o.doc.as_ref(), "");
+        let value_kind = full == ".google.protobuf.Value" && o.name == "kind";
         let _ = writeln!(
             oneofs,
-            "#[derive(Clone, Debug, PartialEq, {P}::Oneof)]\npub enum {enum_name} {{"
+            "#[derive(Clone, Debug, PartialEq, {P}::Oneof)]{}\npub enum {enum_name} {{",
+            if value_kind {
+                "\n#[proto(wkt = \"value\")]"
+            } else {
+                ""
+            }
         );
         for f in m.fields.iter().filter(|f| f.oneof == Some(index)) {
             let (mut ty, mode, kind) =
@@ -382,9 +391,10 @@ fn message(
             doc(&mut oneofs, f.doc.as_ref(), "    ");
             let _ = writeln!(
                 oneofs,
-                "    #[proto({}{})]\n    {}({ty}),",
+                "    #[proto({}{}{})]\n    {}({ty}),",
                 f.number,
                 mode.map(|m| format!(", {m}")).unwrap_or_default(),
+                json_attr(f),
                 ident(&upper_camel(&f.name)),
             );
         }
@@ -399,9 +409,42 @@ fn message(
         message(symbols, root, &full, &inner, n, proto3)?;
     }
     for e in &m.enums {
-        enumeration(root.at(&inner), e);
+        enumeration(root.at(&inner), &full, e);
     }
     Ok(())
+}
+
+/// The `json` and `name` options of a field's `#[proto]` attribute.
+fn json_attr(f: &Field) -> String {
+    let json = f
+        .json_name
+        .clone()
+        .unwrap_or_else(|| crate::descriptor::json_name(&f.name));
+    format!(", json = {}, name = {}", literal(&json), literal(&f.name))
+}
+
+/// The JSON form a well-known message has, by full name.
+fn wkt_attr(full: &str) -> Option<&'static str> {
+    Some(match full {
+        ".google.protobuf.Timestamp" => "timestamp",
+        ".google.protobuf.Duration" => "duration",
+        ".google.protobuf.FieldMask" => "field_mask",
+        ".google.protobuf.Struct" => "struct",
+        ".google.protobuf.ListValue" => "list",
+        ".google.protobuf.Value" => "value",
+        ".google.protobuf.Any" => "any",
+        ".google.protobuf.Empty" => "empty",
+        ".google.protobuf.DoubleValue"
+        | ".google.protobuf.FloatValue"
+        | ".google.protobuf.Int64Value"
+        | ".google.protobuf.UInt64Value"
+        | ".google.protobuf.Int32Value"
+        | ".google.protobuf.UInt32Value"
+        | ".google.protobuf.BoolValue"
+        | ".google.protobuf.StringValue"
+        | ".google.protobuf.BytesValue" => "wrapper",
+        _ => return None,
+    })
 }
 
 fn name_of(ty: &Type) -> &str {
@@ -461,16 +504,25 @@ fn field(
             (ty, attr)
         }
     };
-    let _ = writeln!(out, "    #[proto({attr})]\n    pub {name}: {ty},");
+    let _ = writeln!(
+        out,
+        "    #[proto({attr}{})]\n    pub {name}: {ty},",
+        json_attr(f)
+    );
     Ok(())
 }
 
-fn enumeration(module: &mut Module, e: &Enum) {
+fn enumeration(module: &mut Module, scope: &str, e: &Enum) {
     let out = &mut module.code;
     doc(out, e.doc.as_ref(), "");
     let _ = writeln!(
         out,
-        "#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default, {P}::Enumeration)]\n#[repr(i32)]\npub enum {} {{",
+        "#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default, {P}::Enumeration)]{}\n#[repr(i32)]\npub enum {} {{",
+        if format!("{scope}.{}", e.name) == ".google.protobuf.NullValue" {
+            "\n#[proto(wkt = \"null\")]"
+        } else {
+            ""
+        },
         ident(&e.name)
     );
     // Strip the enum's name from its values (`PHONE_TYPE_MOBILE` in
@@ -504,7 +556,13 @@ fn enumeration(module: &mut Module, e: &Enum) {
         if i == 0 {
             out.push_str("    #[default]\n");
         }
-        let _ = writeln!(out, "    {} = {},", ident(&name), v.number);
+        let _ = writeln!(
+            out,
+            "    #[proto(name = {})]\n    {} = {},",
+            literal(&v.name),
+            ident(&name),
+            v.number
+        );
     }
     out.push_str("}\n");
     let _ = writeln!(

@@ -269,6 +269,21 @@ async fn write_response(stream: &Io, transport: &Transport, mode: Mode) -> Resul
                         &date,
                     );
                     finished = true;
+                } else if let Some(length) = transport
+                    .complete_length()
+                    .filter(|_| !head.status.is_bodyless())
+                {
+                    // The whole response is already here: one write, with
+                    // a length rather than chunks.
+                    encode_head(
+                        &mut out,
+                        head.status,
+                        &head.headers,
+                        length,
+                        mode.keep_alive,
+                        &date,
+                    );
+                    (body, chunked, delimited) = (!mode.head_only, false, true);
                 } else {
                     body = !mode.head_only && !head.status.is_bodyless();
                     // A response without a body needs no framing of its

@@ -11,5 +11,8 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[dependencies]
+kinetio-http-json.workspace = true
+
 [lints]
 workspace = true

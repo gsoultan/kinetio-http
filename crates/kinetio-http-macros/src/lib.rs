@@ -81,6 +81,14 @@ fn emit(source: Result<String, String>) -> TokenStream {
 /// optional field, `Vec<T>` a repeated one, `HashMap`/`BTreeMap` a map, and
 /// `#[proto(oneof)]` on an `Option<E>` field embeds a `Oneof` enum. The
 /// struct must also implement `Default`.
+///
+/// The derive also gives the message protobuf's canonical JSON mapping.
+/// A field's JSON name is the lowerCamelCase of its Rust name unless
+/// `#[proto(1, json = "name")]` says otherwise, and `name = "..."` gives
+/// the `.proto` name, also accepted on input. `#[proto(wkt = "...")]` on
+/// the struct picks the JSON form of a well-known type: `timestamp`,
+/// `duration`, `field_mask`, `wrapper`, `struct`, `list`, `value`, `any`
+/// or `empty`. kinetio-http-build writes these options itself.
 #[proc_macro_derive(Message, attributes(proto))]
 pub fn derive_message(input: TokenStream) -> TokenStream {
     emit(proto::message(input))
@@ -89,6 +97,10 @@ pub fn derive_message(input: TokenStream) -> TokenStream {
 /// Derive the protobuf encoding of an enum whose variants all have
 /// explicit numbers (`Unknown = 0`). The enum must implement `Default`;
 /// numbers this enum does not know decode as the default.
+///
+/// In JSON a value is its name: `#[proto(name = "COLOR_RED")]`, or the
+/// variant's name in SHOUTING_SNAKE_CASE. `#[proto(wkt = "null")]` makes
+/// it `google.protobuf.NullValue`, written as `null`.
 #[proc_macro_derive(Enumeration, attributes(proto))]
 pub fn derive_enumeration(input: TokenStream) -> TokenStream {
     emit(proto::enumeration(input))

@@ -437,6 +437,15 @@ impl Transport {
         }
     }
 
+    /// When the handler has already written the whole response and ends
+    /// it without trailers: the length of the body. A transport can then
+    /// send it with a `content-length` instead of chunks.
+    #[must_use]
+    pub fn complete_length(&self) -> Option<usize> {
+        let state = self.state.borrow();
+        matches!(state.finish, Some(None)).then_some(state.outbound.len())
+    }
+
     /// Whether the handler is done with the response and the transport
     /// has taken all of it.
     #[must_use]

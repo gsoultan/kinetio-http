@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod field;
+pub mod json;
 mod wire;
 
 pub use wire::{put_key, put_len_prefixed, put_varint, DecodeError, Reader, WireType};
@@ -61,6 +62,49 @@ pub trait Message: Default {
         self.encode(&mut out);
         out
     }
+
+    /// Whether JSON `null` is a value of this message rather than "not
+    /// set". True only for `google.protobuf.Value`.
+    const JSON_NULLABLE: bool = false;
+
+    /// Whether this type has a JSON mapping. `#[derive(Message)]` gives
+    /// every message one; hand-written implementations that do not
+    /// override [`Message::encode_json`] and [`Message::merge_json`] have
+    /// none.
+    const HAS_JSON: bool = false;
+
+    /// Append this message in protobuf's canonical JSON mapping
+    /// (see [`json`]). The default, for types without a mapping, writes `{}`.
+    fn encode_json(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(b"{}");
+    }
+
+    /// Read one JSON value into `self`, merging as the binary format does.
+    ///
+    /// # Errors
+    /// If the JSON does not fit the message, or the type has no mapping.
+    fn merge_json(&mut self, parser: &mut json::Parser<'_>) -> Result<(), json::Error> {
+        Err(json::unsupported(parser))
+    }
+
+    /// Decode a message from a complete JSON document.
+    ///
+    /// # Errors
+    /// If the input is not one JSON value that fits the message.
+    fn decode_json(bytes: &[u8]) -> Result<Self, json::Error> {
+        let mut message = Self::default();
+        let mut parser = json::Parser::new(bytes);
+        message.merge_json(&mut parser)?;
+        parser.finish()?;
+        Ok(message)
+    }
+
+    /// Encode this message as JSON into a new buffer.
+    fn encode_json_to_vec(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.encode_json(&mut out);
+        out
+    }
 }
 
 /// A `oneof`: an enum whose variants are alternative fields of a message.
@@ -80,6 +124,40 @@ pub trait Oneof: Sized {
         wire: WireType,
         reader: &mut Reader<'_>,
     ) -> Result<bool, DecodeError>;
+
+    /// Write the member that is set into a message's JSON object.
+    fn encode_json(&self, object: &mut json::ObjectOut<'_>) {
+        let _ = object;
+    }
+
+    /// If `key` names one of this oneof's fields, read its value into
+    /// `slot` and return true; otherwise read nothing and return false.
+    ///
+    /// # Errors
+    /// If the value does not fit the field.
+    fn merge_json(
+        slot: &mut Option<Self>,
+        key: &str,
+        parser: &mut json::Parser<'_>,
+    ) -> Result<bool, json::Error> {
+        let _ = (slot, key, parser);
+        Ok(false)
+    }
+
+    /// For `google.protobuf.Value`'s `kind`: write the member's value
+    /// alone, as the JSON value it stands for.
+    fn encode_json_value(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(b"null");
+    }
+
+    /// For `google.protobuf.Value`'s `kind`: the member a JSON value
+    /// stands for.
+    ///
+    /// # Errors
+    /// If the type is not such a oneof.
+    fn get_json_value(parser: &mut json::Parser<'_>) -> Result<Self, json::Error> {
+        Err(json::unsupported(parser))
+    }
 }
 
 /// How values of type `T` are written in a given mode.
@@ -291,6 +369,17 @@ impl<M: Message> Message for Box<M> {
     ) -> Result<(), DecodeError> {
         (**self).merge_field(tag, wire, reader)
     }
+
+    const JSON_NULLABLE: bool = M::JSON_NULLABLE;
+    const HAS_JSON: bool = M::HAS_JSON;
+
+    fn encode_json(&self, out: &mut Vec<u8>) {
+        (**self).encode_json(out);
+    }
+
+    fn merge_json(&mut self, parser: &mut json::Parser<'_>) -> Result<(), json::Error> {
+        (**self).merge_json(parser)
+    }
 }
 
 /// The empty message (`google.protobuf.Empty`).
@@ -304,6 +393,16 @@ impl Message for () {
         reader: &mut Reader<'_>,
     ) -> Result<(), DecodeError> {
         reader.skip(wire)
+    }
+
+    const HAS_JSON: bool = true;
+
+    fn merge_json(&mut self, parser: &mut json::Parser<'_>) -> Result<(), json::Error> {
+        let mut object = parser.object()?;
+        while object.next_key(parser)?.is_some() {
+            parser.skip_value()?;
+        }
+        Ok(())
     }
 }
 
