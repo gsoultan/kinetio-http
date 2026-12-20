@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod client;
+mod client_conn;
 mod conn;
 mod date;
 mod h1_stream;
@@ -19,6 +20,7 @@ mod layer;
 mod server;
 
 pub use client::{Client, ClientBuilder, ClientError, ClientResponse, RequestBuilder};
+pub use client_conn::{ClientConn, ConnError, ConnResponse};
 pub use h2_client::{Http2Client, Http2Stream};
 pub use h3::serve_h3_on;
 pub use layer::{Timeout, TimeoutService};

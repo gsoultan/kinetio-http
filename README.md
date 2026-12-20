@@ -277,6 +277,17 @@ multiplexed connection whose requests are streams written and read as
 they go; the gRPC `Channel` runs on it. Name lookups use the system resolver on kinetio's
 blocking pool.
 
+`Client` allocates a few times per request (the URL, the headers, the
+response it hands back). Where that matters, `kinetio_http::client::ClientConn`
+is one HTTP/1.1 connection, plain or TLS, that its owner drives: the caller
+writes the whole request into a buffer it keeps, the connection reads the
+response into one of its own and lends the body out until the next
+exchange, so a warm exchange allocates nothing (`tests/client_conn.rs`
+counts). An exchange that fails or is dropped part way leaves the
+connection unusable rather than half read, and a failure on a reused
+connection before any of the response arrived is flagged as stale so the
+caller can decide whether its request is safe to repeat.
+
 ## Not built yet
 
 Compression is gzip only (no Brotli or zstd) and covers buffered
