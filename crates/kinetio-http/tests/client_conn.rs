@@ -223,6 +223,13 @@ fn a_failed_exchange_leaves_the_connection_unusable() {
             let failed = conn.round_trip(&mut req, false, 1024, |_, _| {}).await;
             let error = failed.expect_err(&shown);
             assert!(!error.stale, "{shown}: a first exchange is never stale");
+            // Once the head is read, the status survives the failure.
+            let head_read = reply.starts_with(b"HTTP/1.1 200");
+            assert_eq!(
+                error.status.map(|s| s.as_u16()),
+                head_read.then_some(200),
+                "{shown}"
+            );
             match (expected, &error.error) {
                 ("io", ClientError::Io(_))
                 | ("invalid", ClientError::InvalidResponse)

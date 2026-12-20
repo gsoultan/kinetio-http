@@ -55,6 +55,9 @@ pub struct ConnError {
     /// written. The server may or may not have read the request, so only
     /// a request that is safe to repeat should be repeated on that basis.
     pub stale: bool,
+    /// The status of the response, when its head had been read before
+    /// the failure: a body too large to read still says what it was.
+    pub status: Option<StatusCode>,
 }
 
 impl std::fmt::Display for ConnError {
@@ -178,6 +181,7 @@ impl ClientConn {
             return Err(ConnError {
                 error: ClientError::InvalidRequest("the connection is no longer usable"),
                 stale: false,
+                status: None,
             });
         }
         // Unusable until this exchange finishes: a future dropped part way
@@ -193,15 +197,17 @@ impl ClientConn {
             self.chunked.shrink_to(KEEP);
         }
         let reused = self.used;
-        let fail = |error, received: bool| ConnError {
+
+        let fail = |error, received: bool, status: Option<StatusCode>| ConnError {
             error,
             stale: reused && !received,
+            status,
         };
 
         let (written, returned) = self.io.write_all(std::mem::take(request)).await;
         *request = returned;
         if let Err(error) = written {
-            return Err(fail(ClientError::Io(error), false));
+            return Err(fail(ClientError::Io(error), false, None));
         }
 
         // Read heads until a final one; interim (1xx) responses are skipped.
@@ -216,16 +222,17 @@ impl ClientConn {
                 Ok(None) => {
                     let received = !self.buf.is_empty();
                     if let Err(error) = fill(&self.io, &mut self.buf).await {
-                        return Err(fail(ClientError::Io(error), received));
+                        return Err(fail(ClientError::Io(error), received, None));
                     }
                 }
-                Err(_) => return Err(fail(ClientError::InvalidResponse, true)),
+                Err(_) => return Err(fail(ClientError::InvalidResponse, true, None)),
             }
         };
         // Once more, now that it is known to be the final head, for the
         // caller's headers. Parsing a head is cheap next to a round trip.
+        let status = Some(parsed.status);
         if parse_response_head(&self.buf, MAX_HEAD, head, &mut on_header).is_err() {
-            return Err(fail(ClientError::InvalidResponse, true));
+            return Err(fail(ClientError::InvalidResponse, true, None));
         }
         let start = parsed.head_len;
         let mut reusable = parsed.keep_alive;
@@ -233,13 +240,13 @@ impl ClientConn {
         match parsed.framing {
             ResponseFraming::None => self.body = Some((start, start)),
             ResponseFraming::Length(n) if n > max_body => {
-                return Err(fail(ClientError::TooLarge, true));
+                return Err(fail(ClientError::TooLarge, true, status));
             }
             ResponseFraming::Length(n) => {
                 let end = start.saturating_add(n);
                 while self.buf.len() < end {
                     if let Err(error) = fill(&self.io, &mut self.buf).await {
-                        return Err(fail(ClientError::Io(error), true));
+                        return Err(fail(ClientError::Io(error), true, status));
                     }
                 }
                 // Bytes beyond the response were never asked for.
@@ -256,10 +263,10 @@ impl ClientConn {
                     let input = self.buf.get(at..).unwrap_or(&[]);
                     match decoder.decode(input, &mut self.chunked, budget) {
                         Ok(used) => at += used,
-                        Err(_) => return Err(fail(ClientError::InvalidResponse, true)),
+                        Err(_) => return Err(fail(ClientError::InvalidResponse, true, status)),
                     }
                     if self.chunked.len() > max_body {
-                        return Err(fail(ClientError::TooLarge, true));
+                        return Err(fail(ClientError::TooLarge, true, status));
                     }
                     if decoder.is_done() {
                         break;
@@ -269,7 +276,7 @@ impl ClientConn {
                     self.buf.drain(..at);
                     at = 0;
                     if let Err(error) = fill(&self.io, &mut self.buf).await {
-                        return Err(fail(ClientError::Io(error), true));
+                        return Err(fail(ClientError::Io(error), true, status));
                     }
                 }
                 reusable &= self.buf.len() == at;
@@ -278,7 +285,7 @@ impl ClientConn {
                 reusable = false;
                 loop {
                     if self.buf.len().saturating_sub(start) > max_body {
-                        return Err(fail(ClientError::TooLarge, true));
+                        return Err(fail(ClientError::TooLarge, true, status));
                     }
                     if self.buf.capacity() - self.buf.len() < MIN_READ {
                         self.buf.reserve(MIN_READ);
@@ -288,7 +295,7 @@ impl ClientConn {
                     match result {
                         Ok(0) => break,
                         Ok(_) => {}
-                        Err(error) => return Err(fail(ClientError::Io(error), true)),
+                        Err(error) => return Err(fail(ClientError::Io(error), true, status)),
                     }
                 }
                 self.body = Some((start, self.buf.len()));
