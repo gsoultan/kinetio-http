@@ -15,12 +15,13 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc;
 
-use kinetio_http::grpc::{Reflection, Routes, Sink as Responses, Status, Streaming};
+use kinetio_http::grpc::{Context, Reflection, Routes, Sink as Responses, Status, Streaming};
 use kinetio_http::protobuf::Message;
-use kinetio_http::{Config, Request, Shutdown};
+use kinetio_http::{Config, Shutdown};
 use kinetio_http_build_tests::google::protobuf::{
-    value, Empty, Int32Value, Struct, Timestamp, Value,
+    value, Any, Duration, Empty, Int32Value, Struct, Timestamp, Value,
 };
+use kinetio_http_build_tests::google::rpc::ErrorInfo;
 use kinetio_http_build_tests::kitchen::common::{Color, Tag};
 use kinetio_http_build_tests::kitchen::KitchenClient;
 use kinetio_http_build_tests::kitchen::{sink, Kitchen, KitchenServer, Sink};
@@ -83,6 +84,39 @@ fn full_sink() -> Sink {
         meta: Some(meta),
         wrapped: Some(Int32Value { value: 0 }),
         r#type: "keyword".into(),
+        held: Some(any(
+            "google.protobuf.Duration",
+            &Duration {
+                seconds: 3,
+                nanos: 500_000_000,
+            },
+        )),
+        helds: vec![
+            any(
+                "kitchen.common.Tag",
+                &Tag {
+                    key: "k".into(),
+                    value: "v".into(),
+                },
+            ),
+            any("google.protobuf.Empty", &Empty::default()),
+            any(
+                "google.protobuf.Any",
+                &any("google.protobuf.Timestamp", &Timestamp::default()),
+            ),
+            Any {
+                type_url: "type.googleapis.com/not.Registered".into(),
+                value: vec![8, 1],
+            },
+        ],
+    }
+}
+
+/// An `Any` holding `message`, of the type `name`.
+fn any<M: Message>(name: &str, message: &M) -> Any {
+    Any {
+        type_url: format!("type.googleapis.com/{name}"),
+        value: message.encode_to_vec(),
     }
 }
 
@@ -168,7 +202,7 @@ fn errors_name_the_file_and_line() {
 struct Guide;
 
 impl RouteGuide for Guide {
-    async fn get_feature(&self, _: Request<'_>, p: Point) -> Result<Feature, Status> {
+    async fn get_feature(&self, _: Context<'_>, p: Point) -> Result<Feature, Status> {
         Ok(Feature {
             name: format!("{},{}", p.latitude, p.longitude),
             location: Some(p),
@@ -177,7 +211,7 @@ impl RouteGuide for Guide {
 
     async fn list_features(
         &self,
-        _: Request<'_>,
+        _: Context<'_>,
         r: Rectangle,
         out: &mut Responses<'_, Feature>,
     ) -> Result<(), Status> {
@@ -194,7 +228,7 @@ impl RouteGuide for Guide {
 
     async fn record_route(
         &self,
-        _: Request<'_>,
+        _: Context<'_>,
         points: &mut Streaming<Point>,
     ) -> Result<RouteSummary, Status> {
         let mut summary = RouteSummary::default();
@@ -206,7 +240,7 @@ impl RouteGuide for Guide {
 
     async fn route_chat(
         &self,
-        _: Request<'_>,
+        _: Context<'_>,
         notes: &mut Streaming<RouteNote>,
         out: &mut Responses<'_, RouteNote>,
     ) -> Result<(), Status> {
@@ -232,13 +266,58 @@ impl Guide {
 
 struct Echo;
 
+impl Echo {
+    /// Add the header and trailer every echo sends, and fail if asked to.
+    fn respond(ctx: Context<'_>, s: &Sink) -> Result<(), Status> {
+        ctx.add_header("x-echo-len", s.f_string.len().to_string())?;
+        ctx.add_trailer("x-trailer", "done")?;
+        ctx.add_trailer("x-trailer", "twice")?;
+        if s.f_string == "fail" {
+            return Err(fail_status());
+        }
+        Ok(())
+    }
+}
+
+fn error_info() -> ErrorInfo {
+    ErrorInfo {
+        reason: "FAIL".into(),
+        domain: "kitchen".into(),
+        ..ErrorInfo::default()
+    }
+}
+
+fn fail_status() -> Status {
+    Status::failed_precondition("asked to fail").with_detail(&error_info())
+}
+
 impl Kitchen for Echo {
-    async fn ping(&self, _: Request<'_>, e: Empty) -> Result<Empty, Status> {
+    async fn ping(&self, _: Context<'_>, e: Empty) -> Result<Empty, Status> {
         Ok(e)
     }
 
-    async fn echo(&self, _: Request<'_>, s: Sink) -> Result<Sink, Status> {
+    async fn echo(&self, ctx: Context<'_>, s: Sink) -> Result<Sink, Status> {
+        Echo::respond(ctx, &s)?;
         Ok(s)
+    }
+
+    async fn echo_twice(
+        &self,
+        ctx: Context<'_>,
+        s: Sink,
+        out: &mut Responses<'_, Sink>,
+    ) -> Result<(), Status> {
+        let fail = s.f_string == "fail";
+        let mut first = s.clone();
+        first.f_string = "first".into();
+        Echo::respond(ctx, &first)?;
+        out.send(&first).await?;
+        // Too late for headers once a message has gone.
+        assert!(ctx.add_header("x-late", "1").is_err());
+        if fail {
+            return Err(fail_status());
+        }
+        out.send(&s).await
     }
 }
 
@@ -275,6 +354,7 @@ fn grpc_go_calls_generated_services() {
             tx.send(listener.local_addr().unwrap()).unwrap();
             let reflection =
                 Reflection::new(&[kinetio_http_build_tests::FILE_DESCRIPTOR_SET]).unwrap();
+            kinetio_http_build_tests::register_types();
             let routes = Routes::new()
                 .add_service(RouteGuideServer(Guide))
                 .add_service(KitchenServer(Echo))
@@ -313,6 +393,7 @@ fn generated_clients_call_generated_servers() {
         kinetio::Runtime::new().unwrap().block_on(async move {
             let listener = kinetio::net::TcpListener::bind("127.0.0.1:0").unwrap();
             tx.send(listener.local_addr().unwrap()).unwrap();
+            kinetio_http_build_tests::register_types();
             let routes = Routes::new()
                 .add_service(RouteGuideServer(Guide))
                 .add_service(KitchenServer(Echo));
@@ -372,6 +453,18 @@ fn generated_clients_call_generated_servers() {
         // Every field type survives the trip through both sides.
         let kitchen = KitchenClient::new(channel);
         assert_eq!(kitchen.echo(&full_sink()).await.unwrap(), full_sink());
+
+        // Errors carry their details, unary and streamed.
+        let failing = Sink {
+            f_string: "fail".into(),
+            ..Sink::default()
+        };
+        let error = kitchen.echo(&failing).await.unwrap_err();
+        assert_eq!(error, fail_status());
+        assert_eq!(error.detail::<ErrorInfo>(), Some(error_info()));
+        let mut twice = kitchen.echo_twice(&failing).await.unwrap();
+        assert_eq!(twice.message().await.unwrap().unwrap().f_string, "first");
+        assert_eq!(twice.message().await.unwrap_err(), fail_status());
         assert_eq!(
             kitchen.ping(&Empty::default()).await.unwrap(),
             Empty::default()
@@ -412,6 +505,7 @@ fn run_go_client(args: &[&str]) {
         runtime.block_on(async move {
             let listener = kinetio::net::TcpListener::bind("127.0.0.1:0").unwrap();
             tx.send(listener.local_addr().unwrap()).unwrap();
+            kinetio_http_build_tests::register_types();
             let routes = Routes::new()
                 .add_service(RouteGuideServer(Guide))
                 .add_service(KitchenServer(Echo))
@@ -453,6 +547,7 @@ fn connect_go_calls_generated_services() {
 /// well-known types.
 #[test]
 fn generated_messages_speak_proto3_json() {
+    kinetio_http_build_tests::register_types();
     let point = Point {
         latitude: 1,
         longitude: -2,
@@ -556,10 +651,66 @@ fn generated_messages_speak_proto3_json() {
     assert_eq!(Sink::decode_json(&full.encode_json_to_vec()).unwrap(), full);
 }
 
+/// An `Any` is the message it holds, beside `@type`, or for well-known
+/// types with a JSON form of their own, that form under `value`.
+#[test]
+fn any_is_written_as_the_message_it_holds() {
+    kinetio_http_build_tests::register_types();
+    let sink = full_sink();
+    let json = |any: &Any| String::from_utf8(any.encode_json_to_vec()).unwrap();
+    assert_eq!(
+        json(sink.held.as_ref().unwrap()),
+        r#"{"@type":"type.googleapis.com/google.protobuf.Duration","value":"3.500s"}"#
+    );
+    let written: Vec<String> = sink.helds.iter().map(json).collect();
+    assert_eq!(
+        written,
+        [
+            r#"{"@type":"type.googleapis.com/kitchen.common.Tag","key":"k","value":"v"}"#,
+            r#"{"@type":"type.googleapis.com/google.protobuf.Empty"}"#,
+            concat!(
+                r#"{"@type":"type.googleapis.com/google.protobuf.Any","value":"#,
+                r#"{"@type":"type.googleapis.com/google.protobuf.Timestamp","value":"1970-01-01T00:00:00Z"}}"#
+            ),
+            // Not registered: its bytes.
+            r#"{"@type":"type.googleapis.com/not.Registered","value":"CAE="}"#,
+        ]
+    );
+    for (any, text) in sink.helds.iter().zip(&written) {
+        assert_eq!(&Any::decode_json(text.as_bytes()).unwrap(), any);
+    }
+    // `@type` may come last; an empty object is an empty Any.
+    assert_eq!(
+        Any::decode_json(
+            br#"{"value":"v","key":"k","@type":"type.googleapis.com/kitchen.common.Tag"}"#
+        )
+        .unwrap(),
+        sink.helds[0]
+    );
+    assert_eq!(Any::decode_json(b"{}").unwrap(), Any::default());
+    assert_eq!(Any::default().encode_json_to_vec(), b"{}");
+    for bad in [
+        &br#"{"key":"k"}"#[..],
+        br#"{"@type":""}"#,
+        br#"{"@type":"x/kitchen.common.Tag","@type":"x/kitchen.common.Tag"}"#,
+        br#"{"@type":"x/google.protobuf.Duration","value":"forever"}"#,
+        br#"{"@type":"x/kitchen.common.Tag","key":1}"#,
+        br#"{"@type":"x/not.Registered","value":"*"}"#,
+        br#"{"@type":7}"#,
+    ] {
+        assert!(
+            Any::decode_json(bad).is_err(),
+            "{}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+}
+
 /// Broken JSON is an error, never a panic: every truncation of a full
 /// message, and every byte of it replaced in turn.
 #[test]
 fn broken_json_is_an_error() {
+    kinetio_http_build_tests::register_types();
     let json = full_sink().encode_json_to_vec();
     for end in 0..json.len() {
         assert!(Sink::decode_json(&json[..end]).is_err());

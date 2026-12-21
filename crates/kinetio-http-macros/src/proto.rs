@@ -447,30 +447,16 @@ pub(crate) fn message(input: TokenStream) -> Result<String, String> {
                 {ok}"
             ),
         ),
-        // Without a registry of message types, `Any` keeps its bytes:
-        // `{"@type": url, "value": base64}`.
+        // The message it holds, for types in the registry; otherwise its
+        // bytes: `{"@type": url, "value": base64}`.
         Some("any") => (
             false,
-            format!(
-                "let mut object = {J}::ObjectOut::new(out);
-                {J}::put_always(&mut object, \"@type\", &self.type_url);
-                {J}::put_single(&mut object, \"value\", &self.value);
-                object.end();"
-            ),
-            format!(
-                "let mut object = parser.object()?;
-                while let ::core::option::Option::Some(key) = object.next_key(parser)? {{
-                    match &*key {{
-                        \"@type\" => {J}::merge_single(&mut self.type_url, parser)?,
-                        \"value\" => {J}::merge_single(&mut self.value, parser)?,
-                        _ => parser.skip_value()?,
-                    }}
-                }}
-                {ok}"
-            ),
+            format!("{J}::any::put_any(out, &self.type_url, &self.value);"),
+            format!("{J}::any::merge_any(parser, &mut self.type_url, &mut self.value)"),
         ),
         Some(other) => return Err(format!("`{name}`: unknown well-known type `{other}`")),
     };
+    let type_name = item_attr.name.as_deref().unwrap_or("");
     Ok(format!(
         "impl {P}::Message for {name} {{
             fn encode(&self, out: &mut ::std::vec::Vec<u8>) {{
@@ -491,6 +477,7 @@ pub(crate) fn message(input: TokenStream) -> Result<String, String> {
                     }}
                 }}
             }}
+            const TYPE_NAME: &'static str = {type_name:?};
             const JSON_NULLABLE: bool = {nullable};
             const HAS_JSON: bool = true;
             fn encode_json(&self, out: &mut ::std::vec::Vec<u8>) {{

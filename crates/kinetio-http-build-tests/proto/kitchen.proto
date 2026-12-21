@@ -8,6 +8,9 @@ import "google/protobuf/empty.proto";
 import "google/protobuf/timestamp.proto";
 import "google/protobuf/struct.proto";
 import "google/protobuf/wrappers.proto";
+import "google/protobuf/any.proto";
+import "google/protobuf/duration.proto";
+import "google/rpc/error_details.proto";
 
 option java_package = "com.example.kitchen";
 
@@ -61,11 +64,18 @@ message Sink {
     message Deeper { repeated Mode modes = 1; }
   }
 
+  google.protobuf.Any held = 46;
+  repeated google.protobuf.Any helds = 47;
+
   reserved 40 to 45;
   reserved "old";
 }
 
 service Kitchen {
   rpc Ping(google.protobuf.Empty) returns (google.protobuf.Empty);
+  // Echoes the message, with a header and a trailer; fails, with an
+  // error detail, when f_string is "fail".
   rpc Echo(Sink) returns (Sink);
+  // The same, as a stream of two messages.
+  rpc EchoTwice(Sink) returns (stream Sink);
 }
