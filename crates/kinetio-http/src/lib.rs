@@ -52,8 +52,8 @@ pub use router::{routing, MethodRouter, RouteError, Router};
 /// An HTTP/1.1 client on the same runtime.
 pub mod client {
     pub use kinetio_http_io::{
-        Client, ClientBuilder, ClientError, ClientResponse, Http2Client, Http2Stream,
-        RequestBuilder,
+        Client, ClientBuilder, ClientConn, ClientError, ClientResponse, ConnError, ConnResponse,
+        Http2Client, Http2Stream, RequestBuilder,
     };
 }
 pub use kinetio_http_service::{service_fn, Layer, Service, ServiceExt, ServiceFn};
