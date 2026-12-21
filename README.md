@@ -196,6 +196,53 @@ proxy in front. `Routes::grpc_web_cors(origin)` answers the browsers'
 CORS preflight for pages on another origin. The tests call it with
 connect-go's gRPC-Web client.
 
+### Connect
+
+The same `Routes` also speak the [Connect protocol](https://connectrpc.com/docs/protocol),
+so connect-es in a browser and connect-go call the services with no proxy
+and no change to the service code:
+
+* Unary calls as plain HTTP: `POST /package.Service/Method` with an
+  `application/json` or `application/proto` body, or `GET` with the
+  message in the query string for clients that use it. A failed call is
+  an HTTP status with the error as JSON: `{"code":"not_found","message":"..."}`.
+* Streams (server, client and bidirectional) in Connect's envelopes,
+  `application/connect+json` or `application/connect+proto`, ending with
+  the status in a last envelope, so they work over HTTP/1.1 too
+  (bidirectional calls need HTTP/2).
+* `connect-timeout-ms` deadlines, gzip both ways (`content-encoding` and
+  `connect-content-encoding`; responses only with `Routes::send_gzip`),
+  and CORS for browsers with `Routes::grpc_web_cors`.
+
+A JSON or protobuf `POST` is taken as Connect only when its path names a
+service in the `Routes` (or it carries `connect-protocol-version`), so a
+`Router` behind `fallback` keeps its own JSON endpoints. A unary response
+is written whole, head and body in one write with a `content-length`. The
+tests run connect-go against a kinetio-http server with every call shape, both
+message formats, POST and GET, gzip, HTTP/1.1 and h2c.
+
+### Protobuf JSON
+
+Every message from `#[derive(Message)]`, and so every generated one, has
+protobuf's canonical JSON mapping, as protojson, connect-go and connect-es
+use it: `encode_json`, `decode_json` and `merge_json` on `Message`.
+
+```rust
+let json = point.encode_json_to_vec();          // {"latitude":1,"longitude":-2}
+let point = Point::decode_json(br#"{"latitude":"1"}"#)?;
+```
+
+Field names are lowerCamelCase (or the `.proto` file's `json_name`), and
+the original names are accepted too. Defaults are left out, 64-bit
+integers are strings, `bytes` are base64, enums are their value names, and
+`NaN` and the infinities are strings. `Timestamp` is RFC 3339, `Duration`
+is `"1.5s"`, the wrappers are their bare value, `FieldMask` is a string
+of lowerCamelCase paths, and `Struct`, `Value` and `ListValue` are plain
+JSON. Unknown fields and enum names are skipped, as connect-go does. `Any`
+is written as `{"@type": ..., "value": base64}`, since there is no
+registry of types to expand it with. The same JSON goes over gRPC and
+gRPC-Web as `application/grpc+json`.
+
 ## TLS
 
 TLS is provided by [rustls](https://github.com/rustls/rustls) with the
@@ -307,8 +354,8 @@ been measured; HTTP/2 and HTTP/3 have not.
 | `kinetio-http-compress` | DEFLATE and gzip, both directions | std |
 | `kinetio-http-json` | JSON reader, writer and `Value` | std |
 | `kinetio-http-macros` | JSON and protobuf derives on `proc_macro` alone | none |
-| `kinetio-http-protobuf` | Protobuf wire format and field codecs | std |
-| `kinetio-http-grpc` | gRPC framing, status, call shapes, routing, health, reflection, gzip | core, compress, service, io, protobuf |
+| `kinetio-http-protobuf` | Protobuf wire format, field codecs and the canonical JSON mapping | json |
+| `kinetio-http-grpc` | gRPC, gRPC-Web and Connect: framing, status, call shapes, routing, health, reflection, gzip | core, compress, service, io, protobuf |
 | `kinetio-http-build` | `.proto` parser and code generator, for `build.rs` | none |
 | `kinetio-http-tls` | Sans-I/O wrapper around rustls, for servers and clients | rustls |
 | `kinetio-http` | Router, extractors and the public facade | all of the above |

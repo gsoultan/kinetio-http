@@ -9,15 +9,23 @@
 //! [`Channel`] calls services on other servers, over kinetio-http's own
 //! HTTP/2 client.
 //!
-//! Deadlines (`grpc-timeout`) cancel the handler when they pass; so does
-//! the caller resetting the stream. Messages compressed with gzip are
-//! read, and responses are compressed when [`Routes::send_gzip`] is on.
+//! The same services answer gRPC-Web and the Connect protocol
+//! (connectrpc.com): unary calls as plain HTTP requests, by POST or GET,
+//! and streams in Connect's envelopes, each with messages in protobuf's
+//! binary format or its canonical JSON mapping. Browsers on connect-es and
+//! clients on connect-go call them with no proxy in front.
+//!
+//! Deadlines (`grpc-timeout`, `connect-timeout-ms`) cancel the handler when
+//! they pass; so does the caller resetting the stream. Messages compressed
+//! with gzip are read, and responses are compressed when
+//! [`Routes::send_gzip`] is on.
 
 #![forbid(unsafe_code)]
 
 mod base64;
 mod call;
 mod client;
+mod connect;
 mod health;
 mod reflection;
 mod routes;

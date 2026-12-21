@@ -34,7 +34,7 @@ fn string(out: &mut Vec<u8>, tag: u64, v: &str) {
 }
 
 /// `foo_bar` as JSON names it: `fooBar`.
-fn json_name(name: &str) -> String {
+pub(crate) fn json_name(name: &str) -> String {
     let mut out = String::new();
     let mut upper = false;
     for c in name.chars() {

@@ -196,6 +196,9 @@ version = "0.1.0"
 [[package]]
 name = "kinetio-http-protobuf"
 version = "0.1.0"
+dependencies = [
+ "kinetio-http-json",
+]
 
 [[package]]
 name = "kinetio-http-quic"

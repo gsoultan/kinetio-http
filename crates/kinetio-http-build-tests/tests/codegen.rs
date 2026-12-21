@@ -380,3 +380,204 @@ fn generated_clients_call_generated_servers() {
     shutdown.shutdown();
     server.join().unwrap();
 }
+
+/// Run the Go client in `mode` against a server with the generated
+/// services, or skip where Go is not installed.
+fn run_go_client(args: &[&str]) {
+    if Command::new("go").arg("version").output().is_err() {
+        eprintln!("skipped: go is not installed");
+        return;
+    }
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let client = Path::new(env!("CARGO_TARGET_TMPDIR")).join("codegen-go-connect-client");
+    let build = Command::new("go")
+        .args(["build", "-o"])
+        .arg(&client)
+        .arg(".")
+        .current_dir(dir.join("tests/codegen-go"))
+        .output()
+        .unwrap();
+    if !build.status.success() {
+        eprintln!(
+            "skipped: could not build the Go client: {}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        return;
+    }
+    let shutdown = Shutdown::new();
+    let handle = shutdown.clone();
+    let (tx, rx) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let runtime = kinetio::Runtime::new().unwrap();
+        runtime.block_on(async move {
+            let listener = kinetio::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            tx.send(listener.local_addr().unwrap()).unwrap();
+            let routes = Routes::new()
+                .add_service(RouteGuideServer(Guide))
+                .add_service(KitchenServer(Echo))
+                .send_gzip(true);
+            kinetio_http::serve_on(listener, routes, Config::default(), Some(handle))
+                .await
+                .unwrap();
+        });
+    });
+    let addr = rx.recv().unwrap();
+    let base = format!("http://{addr}");
+    let run = Command::new(&client)
+        .args(args.iter().map(|a| a.replace("{base}", &base)))
+        .arg(dir.join("proto"))
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .env("no_proxy", "127.0.0.1,localhost")
+        .output()
+        .unwrap();
+    shutdown.shutdown();
+    server.join().unwrap();
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(
+        run.status.success() && stdout.trim_end().ends_with("PASS"),
+        "Go client failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+/// connect-go calls the generated services over the Connect protocol:
+/// protobuf and JSON, HTTP/1.1 and h2c, POST and GET, every call shape,
+/// compressed and not, and a few exchanges checked byte for byte.
+#[test]
+fn connect_go_calls_generated_services() {
+    run_go_client(&["connect", "{base}"]);
+}
+
+/// The canonical JSON of generated messages: names, defaults left out,
+/// and the special forms of 64-bit integers, bytes, floats, enums and the
+/// well-known types.
+#[test]
+fn generated_messages_speak_proto3_json() {
+    let point = Point {
+        latitude: 1,
+        longitude: -2,
+    };
+    assert_eq!(
+        point.encode_json_to_vec(),
+        br#"{"latitude":1,"longitude":-2}"#
+    );
+    assert_eq!(Point::default().encode_json_to_vec(), b"{}");
+
+    let mut sink = Sink {
+        f_int64: -4,
+        f_uint64: u64::MAX,
+        f_bytes: vec![0xfb, 0xff],
+        f_double: f64::NAN,
+        maybe: Some(0),
+        color: Color::Red,
+        colors: vec![Color::Red],
+        many: vec![1, -1],
+        at: Some(Timestamp {
+            seconds: 1_700_000_000,
+            nanos: 5_000_000,
+        }),
+        wrapped: Some(Int32Value { value: 0 }),
+        r#type: "t".into(),
+        choice: Some(sink::Choice::Number(0)),
+        ..Sink::default()
+    };
+    sink.counts.insert("a".into(), 7);
+    let mut meta = Struct::default();
+    meta.fields.insert(
+        "list".into(),
+        Value {
+            kind: Some(value::Kind::ListValue(
+                kinetio_http_build_tests::google::protobuf::ListValue {
+                    values: vec![
+                        Value {
+                            kind: Some(value::Kind::NullValue(
+                                kinetio_http_build_tests::google::protobuf::NullValue::NullValue,
+                            )),
+                        },
+                        Value {
+                            kind: Some(value::Kind::NumberValue(1.5)),
+                        },
+                        Value {
+                            kind: Some(value::Kind::BoolValue(true)),
+                        },
+                    ],
+                },
+            )),
+        },
+    );
+    sink.meta = Some(meta);
+    let json = String::from_utf8(sink.encode_json_to_vec()).unwrap();
+    assert_eq!(
+        json,
+        concat!(
+            r#"{"fDouble":"NaN","fInt64":"-4","fUint64":"18446744073709551615","fBytes":"+/8=","#,
+            r#""maybe":0,"many":["1","-1"],"color":"COLOR_RED","colors":["COLOR_RED"],"#,
+            r#""counts":{"a":"7"},"at":"2023-11-14T22:13:20.005Z","#,
+            r#""meta":{"list":[null,1.5,true]},"wrapped":0,"type":"t","number":0}"#
+        )
+    );
+    let back = Sink::decode_json(json.as_bytes()).unwrap();
+    assert!(back.f_double.is_nan());
+    sink.f_double = 0.0;
+    let mut back = back;
+    back.f_double = 0.0;
+    assert_eq!(back, sink);
+
+    // Original field names, numbers for enums, strings for small
+    // integers, `null` for unset, and unknown members are all accepted.
+    let read = Sink::decode_json(
+        br#"{"f_int32":"5","color":2,"tag":null,"nope":{"x":[1]},"at":"1970-01-01T01:00:00+01:00",
+            "text":"hi","fFloat":"-Infinity"}"#,
+    )
+    .unwrap();
+    assert_eq!(read.f_int32, 5);
+    assert_eq!(read.color.number(), 2);
+    assert_eq!(read.tag, None);
+    assert_eq!(read.at, Some(Timestamp::default()));
+    assert_eq!(read.choice, Some(sink::Choice::Text("hi".into())));
+    assert_eq!(read.f_float, f32::NEG_INFINITY);
+    for bad in [
+        &br#"{"fInt32":1.5}"#[..],
+        br#"{"fInt32":"x"}"#,
+        br#"{"at":"yesterday"}"#,
+        br#"{"many":{}}"#,
+        br#"[]"#,
+        br#"{"fBytes":"*"}"#,
+        br#"{"fString":"x""#,
+    ] {
+        assert!(
+            Sink::decode_json(bad).is_err(),
+            "{}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+    // Every field of the full message survives a JSON round trip.
+    let full = full_sink();
+    assert_eq!(Sink::decode_json(&full.encode_json_to_vec()).unwrap(), full);
+}
+
+/// Broken JSON is an error, never a panic: every truncation of a full
+/// message, and every byte of it replaced in turn.
+#[test]
+fn broken_json_is_an_error() {
+    let json = full_sink().encode_json_to_vec();
+    for end in 0..json.len() {
+        assert!(Sink::decode_json(&json[..end]).is_err());
+    }
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    for i in 0..json.len() {
+        let mut broken = json.clone();
+        for byte in [b'"', b'{', b']', b'0', b'-', b'n', 0xff, b'\\'] {
+            broken[i] = byte;
+            let _ = Sink::decode_json(&broken);
+        }
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        broken[i] = seed as u8;
+        let _ = Sink::decode_json(&broken);
+    }
+    // Deep nesting stops at the parser's limit.
+    let deep = format!("{}{}", "{\"child\":".repeat(5000), "}".repeat(5000));
+    assert!(Sink::decode_json(deep.as_bytes()).is_err());
+}

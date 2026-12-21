@@ -47,6 +47,13 @@ impl Encoding {
     }
 }
 
+/// How messages are written: protobuf's binary format or its JSON mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Format {
+    Proto,
+    Json,
+}
+
 /// How a call is carried over HTTP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Protocol {
@@ -58,28 +65,78 @@ pub(crate) enum Protocol {
     /// gRPC-Web with the body in base64, for clients that cannot handle
     /// binary bodies.
     WebText,
+    /// Connect, unary: the body is the message itself, and errors are
+    /// HTTP statuses with a JSON body.
+    ConnectUnary,
+    /// Connect, streaming: messages in envelopes, and an end-of-stream
+    /// envelope holding the status as JSON.
+    ConnectStream,
+}
+
+/// The media type of `value` without parameters, and whether its
+/// parameters are only ones that change nothing (`charset=utf-8`).
+fn media_type(value: &str) -> (&str, bool) {
+    match value.split_once(';') {
+        None => (value.trim(), true),
+        Some((media, params)) => {
+            let plain = params.split(';').all(|p| {
+                let p = p.trim();
+                p.is_empty() || p.eq_ignore_ascii_case("charset=utf-8")
+            });
+            (media.trim(), plain)
+        }
+    }
 }
 
 impl Protocol {
-    /// The protocol a request's `content-type` names, if it is one.
-    pub(crate) fn from_content_type(value: &str) -> Option<Protocol> {
-        let (protocol, rest) = if let Some(rest) = value.strip_prefix("application/grpc-web-text") {
-            (Protocol::WebText, rest)
-        } else if let Some(rest) = value.strip_prefix("application/grpc-web") {
-            (Protocol::Web, rest)
-        } else {
-            (Protocol::Grpc, value.strip_prefix("application/grpc")?)
+    /// The protocol and message format a request's `content-type` names,
+    /// if it is one of these.
+    pub(crate) fn from_content_type(value: &str) -> Option<(Protocol, Format)> {
+        let (media, plain) = media_type(value);
+        let format = |suffix: &str| match suffix {
+            "" | "+proto" => Some(Format::Proto),
+            "+json" => Some(Format::Json),
+            _ => None,
         };
-        (matches!(rest, "" | "+proto") || rest.starts_with(';') || rest.starts_with("+proto;"))
-            .then_some(protocol)
+        if let Some(rest) = media.strip_prefix("application/grpc-web-text") {
+            return Some((Protocol::WebText, format(rest)?));
+        }
+        if let Some(rest) = media.strip_prefix("application/grpc-web") {
+            return Some((Protocol::Web, format(rest)?));
+        }
+        if let Some(rest) = media.strip_prefix("application/grpc") {
+            return Some((Protocol::Grpc, format(rest)?));
+        }
+        if !plain {
+            return None;
+        }
+        match media {
+            "application/connect+proto" => Some((Protocol::ConnectStream, Format::Proto)),
+            "application/connect+json" => Some((Protocol::ConnectStream, Format::Json)),
+            "application/proto" => Some((Protocol::ConnectUnary, Format::Proto)),
+            "application/json" => Some((Protocol::ConnectUnary, Format::Json)),
+            _ => None,
+        }
     }
 
-    fn content_type(self) -> &'static str {
-        match self {
-            Protocol::Grpc => "application/grpc",
-            Protocol::Web => "application/grpc-web+proto",
-            Protocol::WebText => "application/grpc-web-text+proto",
+    fn content_type(self, format: Format) -> &'static str {
+        match (self, format) {
+            (Protocol::Grpc, Format::Proto) => "application/grpc",
+            (Protocol::Grpc, Format::Json) => "application/grpc+json",
+            (Protocol::Web, Format::Proto) => "application/grpc-web+proto",
+            (Protocol::Web, Format::Json) => "application/grpc-web+json",
+            (Protocol::WebText, Format::Proto) => "application/grpc-web-text+proto",
+            (Protocol::WebText, Format::Json) => "application/grpc-web-text+json",
+            (Protocol::ConnectUnary, Format::Proto) => "application/proto",
+            (Protocol::ConnectUnary, Format::Json) => "application/json",
+            (Protocol::ConnectStream, Format::Proto) => "application/connect+proto",
+            (Protocol::ConnectStream, Format::Json) => "application/connect+json",
         }
+    }
+
+    /// Whether this is one of the Connect protocols.
+    pub(crate) fn is_connect(self) -> bool {
+        matches!(self, Protocol::ConnectUnary | Protocol::ConnectStream)
     }
 }
 
@@ -147,17 +204,45 @@ pub(crate) fn frame_message<T: Message>(
     buf: &mut Vec<u8>,
     plain: &mut Vec<u8>,
 ) -> Result<(), Status> {
+    frame_message_as(message, Format::Proto, gzip, buf, plain)
+}
+
+/// Append `message` to `buf` in `format`.
+fn encode_as<T: Message>(message: &T, format: Format, buf: &mut Vec<u8>) {
+    match format {
+        Format::Proto => message.encode(buf),
+        Format::Json => message.encode_json(buf),
+    }
+}
+
+/// Compress `buf[start..]` with gzip in place, if it is long enough to
+/// gain from it. Returns whether it did.
+fn gzip_tail(buf: &mut Vec<u8>, start: usize, plain: &mut Vec<u8>) -> bool {
+    if buf.len().saturating_sub(start) < MIN_COMPRESS {
+        return false;
+    }
+    plain.clear();
+    plain.extend_from_slice(buf.get(start..).unwrap_or(&[]));
+    buf.truncate(start);
+    DEFLATER.with_borrow_mut(|deflater| {
+        let deflater = deflater.get_or_insert_with(Deflater::new);
+        kinetio_http_compress::gzip(deflater, plain, buf);
+    });
+    true
+}
+
+/// [`frame_message`] in either format.
+pub(crate) fn frame_message_as<T: Message>(
+    message: &T,
+    format: Format,
+    gzip: bool,
+    buf: &mut Vec<u8>,
+    plain: &mut Vec<u8>,
+) -> Result<(), Status> {
     let start = buf.len();
     buf.resize(start + PREFIX, 0);
-    message.encode(buf);
-    if gzip && buf.len() - start - PREFIX >= MIN_COMPRESS {
-        plain.clear();
-        plain.extend_from_slice(buf.get(start + PREFIX..).unwrap_or(&[]));
-        buf.truncate(start + PREFIX);
-        DEFLATER.with_borrow_mut(|deflater| {
-            let deflater = deflater.get_or_insert_with(Deflater::new);
-            kinetio_http_compress::gzip(deflater, plain, buf);
-        });
+    encode_as(message, format, buf);
+    if gzip && gzip_tail(buf, start + PREFIX, plain) {
         if let Some(flag) = buf.get_mut(start) {
             *flag = 1;
         }
@@ -176,8 +261,12 @@ pub(crate) struct Out {
     started: bool,
     encoding: Encoding,
     protocol: Protocol,
-    /// The origin gRPC-Web responses allow, if any.
+    format: Format,
+    /// The origin browser responses allow, if any.
     cors: Option<&'static str>,
+    /// Connect unary: the response message is held in `buf` until the
+    /// call ends, since an error replaces it with another status.
+    held: bool,
     buf: Vec<u8>,
     plain: Vec<u8>,
     text: Vec<u8>,
@@ -187,6 +276,7 @@ impl Out {
     pub(crate) fn new(
         response: ResponseWriter,
         protocol: Protocol,
+        format: Format,
         cors: Option<&'static str>,
     ) -> Out {
         Out {
@@ -194,7 +284,9 @@ impl Out {
             started: false,
             encoding: Encoding::Identity,
             protocol,
+            format,
             cors,
+            held: false,
             buf: kinetio_http_core::pool::take(),
             plain: Vec::new(),
             text: Vec::new(),
@@ -207,20 +299,42 @@ impl Out {
         self.encoding = encoding;
     }
 
-    fn head(&self) -> HeaderList {
-        let mut headers = HeaderList::new();
-        let _ = headers.insert("content-type", self.protocol.content_type());
-        if self.encoding == Encoding::Gzip {
-            let _ = headers.insert("grpc-encoding", "gzip");
-        }
-        let _ = headers.insert("grpc-accept-encoding", ACCEPT_ENCODING);
+    fn cors(&self, headers: &mut HeaderList, expose: &'static str) {
         if let (Some(origin), false) = (self.cors, self.protocol == Protocol::Grpc) {
             let _ = headers.insert("access-control-allow-origin", origin);
-            let _ = headers.insert(
-                "access-control-expose-headers",
-                "grpc-status, grpc-message, grpc-encoding",
-            );
+            let _ = headers.insert("access-control-expose-headers", expose);
         }
+    }
+
+    fn head(&self) -> HeaderList {
+        let mut headers = HeaderList::new();
+        let _ = headers.insert("content-type", self.protocol.content_type(self.format));
+        let gzip = self.encoding == Encoding::Gzip;
+        match self.protocol {
+            Protocol::ConnectStream => {
+                if gzip {
+                    let _ = headers.insert("connect-content-encoding", "gzip");
+                }
+                let _ = headers.insert("connect-accept-encoding", ACCEPT_ENCODING);
+            }
+            // The unary head is written in `finish`, which knows whether
+            // the body ended up compressed.
+            Protocol::ConnectUnary => {
+                let _ = headers.insert("accept-encoding", ACCEPT_ENCODING);
+            }
+            Protocol::Grpc | Protocol::Web | Protocol::WebText => {
+                if gzip {
+                    let _ = headers.insert("grpc-encoding", "gzip");
+                }
+                let _ = headers.insert("grpc-accept-encoding", ACCEPT_ENCODING);
+            }
+        }
+        let expose = if self.protocol.is_connect() {
+            "content-encoding, connect-content-encoding, connect-accept-encoding"
+        } else {
+            "grpc-status, grpc-message, grpc-encoding"
+        };
+        self.cors(&mut headers, expose);
         headers
     }
 
@@ -241,13 +355,25 @@ impl Out {
     }
 
     async fn send<T: Message>(&mut self, message: &T) -> Result<(), Status> {
+        if self.protocol == Protocol::ConnectUnary {
+            if self.held {
+                return Err(Status::internal(
+                    "a unary Connect call cannot send more than one response",
+                ));
+            }
+            self.held = true;
+            self.buf.clear();
+            encode_as(message, self.format, &mut self.buf);
+            return Ok(());
+        }
         if !self.started {
             self.started = true;
             self.response.send_head(StatusCode::OK, self.head());
         }
         self.buf.clear();
-        frame_message(
+        frame_message_as(
             message,
+            self.format,
             self.encoding == Encoding::Gzip,
             &mut self.buf,
             &mut self.plain,
@@ -258,37 +384,135 @@ impl Out {
     /// End the call with `status`: in the trailers if anything was sent,
     /// otherwise in a response that is only a head ("trailers-only").
     /// gRPC-Web has no HTTP trailers: they are a last frame of the body,
-    /// flagged 0x80, holding the fields as HTTP/1.1 header lines.
+    /// flagged 0x80, holding the fields as HTTP/1.1 header lines. Connect
+    /// streams end with an envelope flagged 0x02 holding the status as
+    /// JSON; Connect unary calls answer with the message, or with an HTTP
+    /// status and the error as JSON.
     pub(crate) async fn finish(mut self, status: &Status) {
-        if self.started && self.protocol != Protocol::Grpc {
-            let mut trailers = HeaderList::new();
-            status.write(&mut trailers);
-            self.buf.clear();
-            self.buf.extend_from_slice(&[0x80, 0, 0, 0, 0]);
-            for (name, value) in trailers.iter() {
-                self.buf.extend_from_slice(name.as_bytes());
-                self.buf.push(b':');
-                self.buf.extend_from_slice(value.as_bytes());
-                self.buf.extend_from_slice(b"\r\n");
+        match self.protocol {
+            Protocol::ConnectUnary => {
+                if self.finish_unary(status).await {
+                    self.response.finish(None);
+                }
             }
-            let len = u32::try_from(self.buf.len() - PREFIX).unwrap_or(0);
-            if let Some(slot) = self.buf.get_mut(1..PREFIX) {
-                slot.copy_from_slice(&len.to_be_bytes());
+            Protocol::ConnectStream => {
+                if !self.started {
+                    self.started = true;
+                    self.response.send_head(StatusCode::OK, self.head());
+                }
+                self.buf.clear();
+                self.buf.extend_from_slice(&[0x02, 0, 0, 0, 0]);
+                crate::connect::end_stream_json(status, &mut self.buf);
+                let len = u32::try_from(self.buf.len() - PREFIX).unwrap_or(0);
+                if let Some(slot) = self.buf.get_mut(1..PREFIX) {
+                    slot.copy_from_slice(&len.to_be_bytes());
+                }
+                if self.write_buf().await.is_ok() {
+                    self.response.finish(None);
+                }
             }
-            if self.write_buf().await.is_ok() {
-                self.response.finish(None);
+            Protocol::Web | Protocol::WebText if self.started => {
+                let mut trailers = HeaderList::new();
+                status.write(&mut trailers);
+                self.buf.clear();
+                self.buf.extend_from_slice(&[0x80, 0, 0, 0, 0]);
+                for (name, value) in trailers.iter() {
+                    self.buf.extend_from_slice(name.as_bytes());
+                    self.buf.push(b':');
+                    self.buf.extend_from_slice(value.as_bytes());
+                    self.buf.extend_from_slice(b"\r\n");
+                }
+                let len = u32::try_from(self.buf.len() - PREFIX).unwrap_or(0);
+                if let Some(slot) = self.buf.get_mut(1..PREFIX) {
+                    slot.copy_from_slice(&len.to_be_bytes());
+                }
+                if self.write_buf().await.is_ok() {
+                    self.response.finish(None);
+                }
             }
-        } else if self.started {
-            let mut trailers = HeaderList::new();
-            status.write(&mut trailers);
-            self.response.finish(Some(trailers));
-        } else {
-            let mut headers = self.head();
-            status.write(&mut headers);
-            self.response.respond(StatusCode::OK, headers);
+            _ if self.started => {
+                let mut trailers = HeaderList::new();
+                status.write(&mut trailers);
+                self.response.finish(Some(trailers));
+            }
+            _ => {
+                let mut headers = self.head();
+                status.write(&mut headers);
+                self.response.respond(StatusCode::OK, headers);
+            }
         }
         kinetio_http_core::pool::give(std::mem::take(&mut self.buf));
     }
+
+    /// The whole response to a unary Connect call, head and body queued
+    /// together so they leave in one write. Returns whether the body was
+    /// taken, so the response can be finished.
+    async fn finish_unary(&mut self, status: &Status) -> bool {
+        let missing;
+        let status = if status.code() == crate::Code::Ok && !self.held {
+            missing = Status::internal("the handler sent no response message");
+            &missing
+        } else {
+            status
+        };
+        let mut headers = HeaderList::new();
+        let http = if status.code() == crate::Code::Ok {
+            let _ = headers.insert("content-type", self.protocol.content_type(self.format));
+            if self.encoding == Encoding::Gzip && gzip_tail(&mut self.buf, 0, &mut self.plain) {
+                let _ = headers.insert("content-encoding", "gzip");
+            }
+            StatusCode::OK
+        } else {
+            let _ = headers.insert("content-type", "application/json");
+            self.buf.clear();
+            crate::connect::error_json(status, &mut self.buf);
+            crate::connect::http_status(status.code())
+        };
+        let _ = headers.insert("accept-encoding", ACCEPT_ENCODING);
+        self.cors(
+            &mut headers,
+            "content-encoding, connect-content-encoding, connect-accept-encoding",
+        );
+        self.response.send_head(http, headers);
+        self.write_buf().await.is_ok()
+    }
+}
+
+/// How the request messages of a call arrive.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Inbound {
+    /// The largest message accepted, before and after decompression.
+    pub(crate) max: usize,
+    pub(crate) encoding: Encoding,
+    pub(crate) format: Format,
+    /// gRPC-Web text: the body is base64.
+    pub(crate) text: bool,
+    /// Connect unary: the whole body is one message, without a prefix.
+    pub(crate) bare: bool,
+    /// Report malformed messages as Connect does (`invalid_argument`)
+    /// rather than as gRPC does (`internal`).
+    pub(crate) connect: bool,
+}
+
+/// Decode one request message as `inbound` says.
+fn decode<T: Message>(inbound: Inbound, bytes: &[u8]) -> Result<T, Status> {
+    let message = match inbound.format {
+        Format::Proto => T::decode(bytes).map_err(|e| e.to_string()),
+        Format::Json if !T::HAS_JSON => {
+            return Err(Status::unimplemented(
+                "this method's messages have no JSON mapping",
+            ))
+        }
+        Format::Json => T::decode_json(bytes).map_err(|e| e.to_string()),
+    };
+    message.map_err(|e| {
+        let text = format!("malformed request message: {e}");
+        if inbound.connect {
+            Status::invalid_argument(text)
+        } else {
+            Status::internal(text)
+        }
+    })
 }
 
 /// The request messages of a call, read as they arrive.
@@ -296,9 +520,10 @@ pub struct Streaming<T> {
     body: BodyReader,
     buf: Vec<u8>,
     pos: usize,
-    max: usize,
     ended: bool,
-    encoding: Encoding,
+    inbound: Inbound,
+    /// For a bare message: whether it has been read.
+    taken: bool,
     plain: Vec<u8>,
     /// For gRPC-Web text: base64 read but not yet decoded.
     text: Option<Vec<u8>>,
@@ -318,18 +543,58 @@ impl<T> std::fmt::Debug for Streaming<T> {
 }
 
 impl<T: Message> Streaming<T> {
-    fn new(body: BodyReader, max: usize, encoding: Encoding, text: bool) -> Streaming<T> {
+    fn new(body: BodyReader, inbound: Inbound, prefill: Option<Vec<u8>>) -> Streaming<T> {
+        let ended = prefill.is_some();
         Streaming {
             body,
-            buf: kinetio_http_core::pool::take(),
+            buf: prefill.unwrap_or_else(kinetio_http_core::pool::take),
             pos: 0,
-            max,
-            ended: false,
-            encoding,
+            ended,
+            inbound,
+            taken: false,
             plain: Vec::new(),
-            text: text.then(Vec::new),
+            text: inbound.text.then(Vec::new),
             _message: PhantomData,
         }
+    }
+
+    /// A Connect unary request: the whole body, which is one message.
+    async fn bare(&mut self) -> Result<Option<T>, Status> {
+        if self.taken {
+            return Ok(None);
+        }
+        self.taken = true;
+        let max = self.inbound.max;
+        let too_large =
+            || Status::resource_exhausted(format!("the request is over the limit of {max} bytes"));
+        while !self.ended {
+            if self.buf.len() > max {
+                return Err(too_large());
+            }
+            match self.body.read(&mut self.buf).await {
+                Ok(0) => self.ended = true,
+                Ok(_) => {}
+                Err(_) => return Err(Status::cancelled("the stream was reset")),
+            }
+        }
+        if self.buf.len() > max {
+            return Err(too_large());
+        }
+        if self.inbound.encoding == Encoding::Gzip {
+            let mut plain = std::mem::take(&mut self.plain);
+            plain.clear();
+            let unzipped = kinetio_http_compress::gunzip(&self.buf, &mut plain, max);
+            let result = match unzipped {
+                Ok(_) => decode(self.inbound, &plain),
+                Err(InflateError::TooLarge) => Err(Status::resource_exhausted(format!(
+                    "the request is over the limit of {max} bytes once decompressed"
+                ))),
+                Err(_) => Err(Status::invalid_argument("corrupt compressed request")),
+            };
+            self.plain = plain;
+            return result.map(Some);
+        }
+        decode(self.inbound, &self.buf).map(Some)
     }
 
     /// The next message, or `None` when the caller has sent them all.
@@ -338,13 +603,16 @@ impl<T: Message> Streaming<T> {
     /// If the message is malformed or larger than the limit (before or
     /// after decompression), or the caller went away.
     pub async fn message(&mut self) -> Result<Option<T>, Status> {
+        if self.inbound.bare {
+            return self.bare().await;
+        }
         loop {
             let pending = self.buf.get(self.pos..).unwrap_or(&[]);
+            let inbound = self.inbound;
             if let Some((used, bytes)) =
-                next_message(pending, self.max, self.encoding, &mut self.plain)?
+                next_message(pending, inbound.max, inbound.encoding, &mut self.plain)?
             {
-                let message = T::decode(bytes)
-                    .map_err(|e| Status::internal(format!("malformed request message: {e}")));
+                let message = decode(inbound, bytes);
                 self.pos += used;
                 return message.map(Some);
             }
@@ -408,9 +676,9 @@ pub struct Call<'a> {
     pub(crate) request: Request<'a>,
     pub(crate) body: BodyReader,
     pub(crate) out: &'a mut Out,
-    pub(crate) max_message: usize,
-    pub(crate) encoding: Encoding,
-    pub(crate) text: bool,
+    pub(crate) inbound: Inbound,
+    /// The request message of a Connect GET, from the query string.
+    pub(crate) prefill: Option<Vec<u8>>,
 }
 
 impl std::fmt::Debug for Call<'_> {
@@ -444,7 +712,7 @@ impl<'a> Call<'a> {
         Res: Message,
         F: AsyncFnOnce(Req) -> Result<Res, Status>,
     {
-        let mut requests = Streaming::new(self.body, self.max_message, self.encoding, self.text);
+        let mut requests = Streaming::new(self.body, self.inbound, self.prefill);
         let request = requests.single().await?;
         let reply = handler(request).await?;
         self.out.send(&reply).await
@@ -460,7 +728,7 @@ impl<'a> Call<'a> {
         Res: Message,
         F: AsyncFnOnce(Req, &mut Sink<'_, Res>) -> Result<(), Status>,
     {
-        let mut requests = Streaming::new(self.body, self.max_message, self.encoding, self.text);
+        let mut requests = Streaming::new(self.body, self.inbound, self.prefill);
         let request = requests.single().await?;
         let mut sink = Sink {
             out: self.out,
@@ -479,7 +747,7 @@ impl<'a> Call<'a> {
         Res: Message,
         F: AsyncFnOnce(&mut Streaming<Req>) -> Result<Res, Status>,
     {
-        let mut requests = Streaming::new(self.body, self.max_message, self.encoding, self.text);
+        let mut requests = Streaming::new(self.body, self.inbound, self.prefill);
         let reply = handler(&mut requests).await?;
         self.out.send(&reply).await
     }
@@ -495,7 +763,7 @@ impl<'a> Call<'a> {
         Res: Message,
         F: AsyncFnOnce(&mut Streaming<Req>, &mut Sink<'_, Res>) -> Result<(), Status>,
     {
-        let mut requests = Streaming::new(self.body, self.max_message, self.encoding, self.text);
+        let mut requests = Streaming::new(self.body, self.inbound, self.prefill);
         let mut sink = Sink {
             out: self.out,
             _message: PhantomData,
