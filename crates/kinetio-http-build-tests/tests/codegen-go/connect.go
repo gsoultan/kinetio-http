@@ -17,15 +17,39 @@ import (
 	"github.com/bufbuild/protocompile"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protoreflect"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/protobuf/types/dynamicpb"
+	"google.golang.org/protobuf/types/known/anypb"
+	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // jsonSafe replaces what protojson cannot write: a google.protobuf.Value
-// with nothing set, and timestamps outside years 1 to 9999.
+// with nothing set, timestamps outside years 1 to 9999, and an Any of a
+// type it cannot resolve (it holds one of a few well-known types instead,
+// some with JSON forms of their own and some without).
 func jsonSafe(m protoreflect.Message, n int) {
 	switch m.Descriptor().FullName() {
+	case "google.protobuf.Any":
+		var held proto.Message
+		switch n % 4 {
+		case 0:
+			held = durationpb.New(1500*time.Millisecond + time.Duration(n))
+		case 1:
+			held = &errdetails.ErrorInfo{Reason: "R", Domain: fmt.Sprint("d", n)}
+		case 2:
+			held = &emptypb.Empty{}
+		default:
+			inner, err := anypb.New(timestamppb.New(time.Unix(int64(n), 0).UTC()))
+			must(err, "any")
+			held = inner
+		}
+		outer, err := anypb.New(held)
+		must(err, "any")
+		copyInto(m, outer)
+		return
 	case "google.protobuf.Value":
 		kind := m.Descriptor().Oneofs().ByName("kind")
 		if m.WhichOneof(kind) == nil {
@@ -114,6 +138,77 @@ func (c *connectHarness) echo(ctx context.Context, in *dynamicpb.Message, what s
 	if !proto.Equal(in, res.Msg) {
 		fail("%s: %s: echoed message differs\n sent: %v\n got:  %v", c.what, what, in, res.Msg)
 	}
+	length := len(in.Get(in.Descriptor().Fields().ByName("f_string")).String())
+	checkMeta(c.what+": "+what, res.Header(), res.Trailer(), length)
+}
+
+// checkMeta checks the header and trailers Echo adds.
+func checkMeta(what string, header, trailer http.Header, length int) {
+	if got := header.Get("x-echo-len"); got != fmt.Sprint(length) {
+		fail("%s: header x-echo-len: %q in %v", what, got, header)
+	}
+	if got := trailer.Values("x-trailer"); fmt.Sprint(got) != "[done twice]" {
+		fail("%s: trailer x-trailer: %q in %v", what, got, trailer)
+	}
+}
+
+// checkFailure checks the error Echo returns when asked to fail.
+func checkFailure(what string, err error) {
+	var ce *connect.Error
+	if !errors.As(err, &ce) || ce.Code() != connect.CodeFailedPrecondition || ce.Message() != "asked to fail" {
+		fail("%s: %v", what, err)
+	}
+	if len(ce.Details()) != 1 || ce.Details()[0].Type() != "google.rpc.ErrorInfo" {
+		fail("%s: details %v", what, ce.Details())
+	}
+	value, err := ce.Details()[0].Value()
+	must(err, what+": detail")
+	if info, ok := value.(*errdetails.ErrorInfo); !ok || info.Reason != "FAIL" || info.Domain != "kitchen" {
+		fail("%s: detail %v", what, value)
+	}
+	if got := ce.Meta().Values("x-trailer"); fmt.Sprint(got) != "[done twice]" {
+		fail("%s: trailer x-trailer: %q in %v", what, got, ce.Meta())
+	}
+}
+
+// failures calls Echo and EchoTwice asking them to fail, and EchoTwice
+// to succeed.
+func (c *connectHarness) failures(ctx context.Context) {
+	failing := c.new("kitchen.Sink")
+	failing.Set(failing.Descriptor().Fields().ByName("f_string"), protoreflect.ValueOfString("fail"))
+	_, err := c.client_("kitchen.Kitchen", "Echo").CallUnary(ctx, connect.NewRequest(failing))
+	checkFailure(c.what+": failing echo", err)
+	var ce *connect.Error
+	if errors.As(err, &ce) && ce.Meta().Get("x-echo-len") != "4" {
+		fail("%s: failing echo header: %v", c.what, ce.Meta())
+	}
+
+	for _, fails := range []bool{false, true} {
+		in := c.new("kitchen.Sink")
+		if fails {
+			in = failing
+		}
+		stream, err := c.client_("kitchen.Kitchen", "EchoTwice").CallServerStream(ctx, connect.NewRequest(in))
+		must(err, c.what+": EchoTwice")
+		var got []string
+		for stream.Receive() {
+			got = append(got, stream.Msg().Get(in.Descriptor().Fields().ByName("f_string")).String())
+		}
+		what := fmt.Sprintf("%s: EchoTwice (failing %v)", c.what, fails)
+		if fails {
+			if fmt.Sprint(got) != "[first]" {
+				fail("%s: %v", what, got)
+			}
+			checkFailure(what, stream.Err())
+		} else {
+			must(stream.Err(), what)
+			if fmt.Sprint(got) != "[first ]" {
+				fail("%s: %q", what, got)
+			}
+			checkMeta(what, stream.ResponseHeader(), stream.ResponseTrailer(), len("first"))
+		}
+		must(stream.Close(), what+": close")
+	}
 }
 
 func (c *connectHarness) run(ctx context.Context, json bool) {
@@ -138,6 +233,7 @@ func (c *connectHarness) run(ctx context.Context, json bool) {
 	zero.Set(sink.Fields().ByName("maybe"), protoreflect.ValueOfInt32(0))
 	c.echo(ctx, zero, "echo optional zero")
 	c.echo(ctx, c.new("kitchen.Sink"), "echo empty")
+	c.failures(ctx)
 	if json {
 		odd := c.new("kitchen.Sink")
 		fields := sink.Fields()
@@ -264,10 +360,24 @@ func raw(base string) {
 	if res.StatusCode != 501 || body != `{"code":"unimplemented","message":"unknown service other.Service"}` {
 		fail("raw non-service as Connect: %d %s", res.StatusCode, body)
 	}
+	// An error with a detail, and the handler's header and trailers.
+	res, body = post("/kitchen.Kitchen/Echo", "application/json", `{"fString":"fail"}`)
+	if res.StatusCode != 400 || body != `{"code":"failed_precondition","message":"asked to fail",`+
+		`"details":[{"type":"google.rpc.ErrorInfo","value":"CgRGQUlMEgdraXRjaGVu"}]}` ||
+		res.Header.Get("x-echo-len") != "4" || fmt.Sprint(res.Header.Values("trailer-x-trailer")) != "[done twice]" {
+		fail("raw error details: %d %v %s", res.StatusCode, res.Header, body)
+	}
+	res, body = post("/kitchen.Kitchen/EchoTwice", "application/connect+json", envelope(0, `{"fString":"fail"}`))
+	want := envelope(0, `{"fString":"first"}`) + envelope(2, `{"error":{"code":"failed_precondition",`+
+		`"message":"asked to fail","details":[{"type":"google.rpc.ErrorInfo","value":"CgRGQUlMEgdraXRjaGVu"}]},`+
+		`"metadata":{"x-trailer":["done","twice"]}}`)
+	if res.StatusCode != 200 || body != want || res.Header.Get("x-echo-len") != "5" {
+		fail("raw stream error details: %d %v %q", res.StatusCode, res.Header, body)
+	}
 	// A server stream, framed by hand: three messages and the end.
 	res, body = post("/routeguide.RouteGuide/ListFeatures", "application/connect+json",
 		envelope(0, `{"lo":{"latitude":1},"hi":{"latitude":2}}`))
-	want := envelope(0, `{"name":"1,0","location":{"latitude":1}}`) +
+	want = envelope(0, `{"name":"1,0","location":{"latitude":1}}`) +
 		envelope(0, `{"name":"2,0","location":{"latitude":2}}`) + envelope(2, `{}`)
 	if res.StatusCode != 200 || res.Header.Get("content-type") != "application/connect+json" || body != want {
 		fail("raw stream: %d %v %q", res.StatusCode, res.Header, body)

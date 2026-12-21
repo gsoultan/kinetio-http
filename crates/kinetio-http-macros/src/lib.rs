@@ -88,7 +88,9 @@ fn emit(source: Result<String, String>) -> TokenStream {
 /// the `.proto` name, also accepted on input. `#[proto(wkt = "...")]` on
 /// the struct picks the JSON form of a well-known type: `timestamp`,
 /// `duration`, `field_mask`, `wrapper`, `struct`, `list`, `value`, `any`
-/// or `empty`. kinetio-http-build writes these options itself.
+/// or `empty`. `#[proto(name = "pkg.Msg")]` on the struct gives its full
+/// `.proto` name (`Message::TYPE_NAME`), which `Any` needs to show it in
+/// JSON. kinetio-http-build writes these options itself.
 #[proc_macro_derive(Message, attributes(proto))]
 pub fn derive_message(input: TokenStream) -> TokenStream {
     emit(proto::message(input))

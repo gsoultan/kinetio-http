@@ -215,6 +215,8 @@ fn path(from: &[String], module: &[String], name: &str) -> String {
 struct Module {
     code: String,
     children: BTreeMap<String, Module>,
+    /// At the root: the path of every message, for `register_types`.
+    types: Vec<String>,
 }
 
 impl Module {
@@ -297,6 +299,16 @@ pub(crate) fn generate(
         "/// Every compiled file as an encoded `google.protobuf.FileDescriptorSet`,\n\
          /// for `kinetio_http::grpc::Reflection`.\npub const FILE_DESCRIPTOR_SET: &[u8] = {literal};"
     );
+    out.push_str(
+        "/// Make every message compiled here known to `google.protobuf.Any`'s\n\
+         /// JSON form, so an `Any` holding one is written as that message.\n\
+         /// Call it once, from any thread, before serving or calling.\n\
+         pub fn register_types() {\n",
+    );
+    for ty in &root.types {
+        let _ = writeln!(out, "    {P}::json::register::<{ty}>();");
+    }
+    out.push_str("}\n");
     root.render(&mut out, 0);
     Ok(out)
 }
@@ -349,12 +361,14 @@ fn message(
     doc(&mut out, m.doc.as_ref(), "");
     let _ = writeln!(
         out,
-        "#[derive(Clone, Debug, PartialEq, Default, {P}::Message)]{}\npub struct {} {{",
+        "#[derive(Clone, Debug, PartialEq, Default, {P}::Message)]\n#[proto(name = {}{})]\npub struct {} {{",
+        literal(full.trim_start_matches('.')),
         wkt_attr(&full)
-            .map(|w| format!("\n#[proto(wkt = {})]", literal(w)))
+            .map(|w| format!(", wkt = {}", literal(w)))
             .unwrap_or_default(),
         ident(&m.name)
     );
+    root.types.push(path(&[], module, &ident(&m.name)));
     for f in m.fields.iter().filter(|f| f.oneof.is_none()) {
         field(symbols, &full, module, f, &mut out, proto3).map_err(|e| e.at(f.line))?;
     }
@@ -636,16 +650,16 @@ fn service(
             let name = ident(&snake(&m.name));
             let sig = match (m.client_streaming, m.server_streaming) {
                 (false, false) => format!(
-                    "fn {name}(&self, meta: ::kinetio_http::Request<'_>, request: {input}) -> impl ::core::future::Future<Output = ::core::result::Result<{output}, {G}::Status>>;"
+                    "fn {name}(&self, ctx: {G}::Context<'_>, request: {input}) -> impl ::core::future::Future<Output = ::core::result::Result<{output}, {G}::Status>>;"
                 ),
                 (false, true) => format!(
-                    "fn {name}(&self, meta: ::kinetio_http::Request<'_>, request: {input}, responses: &mut {G}::Sink<'_, {output}>) -> impl ::core::future::Future<Output = ::core::result::Result<(), {G}::Status>>;"
+                    "fn {name}(&self, ctx: {G}::Context<'_>, request: {input}, responses: &mut {G}::Sink<'_, {output}>) -> impl ::core::future::Future<Output = ::core::result::Result<(), {G}::Status>>;"
                 ),
                 (true, false) => format!(
-                    "fn {name}(&self, meta: ::kinetio_http::Request<'_>, requests: &mut {G}::Streaming<{input}>) -> impl ::core::future::Future<Output = ::core::result::Result<{output}, {G}::Status>>;"
+                    "fn {name}(&self, ctx: {G}::Context<'_>, requests: &mut {G}::Streaming<{input}>) -> impl ::core::future::Future<Output = ::core::result::Result<{output}, {G}::Status>>;"
                 ),
                 (true, true) => format!(
-                    "fn {name}(&self, meta: ::kinetio_http::Request<'_>, requests: &mut {G}::Streaming<{input}>, responses: &mut {G}::Sink<'_, {output}>) -> impl ::core::future::Future<Output = ::core::result::Result<(), {G}::Status>>;"
+                    "fn {name}(&self, ctx: {G}::Context<'_>, requests: &mut {G}::Streaming<{input}>, responses: &mut {G}::Sink<'_, {output}>) -> impl ::core::future::Future<Output = ::core::result::Result<(), {G}::Status>>;"
                 ),
             };
             let _ = writeln!(out, "    {sig}");
@@ -656,23 +670,23 @@ fn service(
             "/// [`{trait_name}`] as a gRPC service, for `kinetio_http::grpc::Routes::add_service`.\n#[derive(Clone, Debug, Default)]\npub struct {trait_name}Server<T>(pub T);\n\
              impl<T: {trait_name}> {G}::GrpcService for {trait_name}Server<T> {{\n    const NAME: &'static str = {};\n    \
              async fn call(&self, method: &str, call: {G}::Call<'_>) -> ::core::result::Result<(), {G}::Status> {{\n        \
-             let meta = call.request();\n        match method {{",
+             let ctx = call.context();\n        match method {{",
             literal(&full)
         );
         for (m, input, output) in &methods {
             let name = ident(&snake(&m.name));
             let arm = match (m.client_streaming, m.server_streaming) {
                 (false, false) => format!(
-                    "call.unary(async |request: {input}| self.0.{name}(meta, request).await).await"
+                    "call.unary(async |request: {input}| self.0.{name}(ctx, request).await).await"
                 ),
                 (false, true) => format!(
-                    "call.server_streaming(async |request: {input}, responses: &mut {G}::Sink<'_, {output}>| self.0.{name}(meta, request, responses).await).await"
+                    "call.server_streaming(async |request: {input}, responses: &mut {G}::Sink<'_, {output}>| self.0.{name}(ctx, request, responses).await).await"
                 ),
                 (true, false) => format!(
-                    "call.client_streaming(async |requests: &mut {G}::Streaming<{input}>| self.0.{name}(meta, requests).await).await"
+                    "call.client_streaming(async |requests: &mut {G}::Streaming<{input}>| self.0.{name}(ctx, requests).await).await"
                 ),
                 (true, true) => format!(
-                    "call.bidi(async |requests: &mut {G}::Streaming<{input}>, responses: &mut {G}::Sink<'_, {output}>| self.0.{name}(meta, requests, responses).await).await"
+                    "call.bidi(async |requests: &mut {G}::Streaming<{input}>, responses: &mut {G}::Sink<'_, {output}>| self.0.{name}(ctx, requests, responses).await).await"
                 ),
             };
             let _ = writeln!(out, "            {} => {arm},", literal(&m.name));

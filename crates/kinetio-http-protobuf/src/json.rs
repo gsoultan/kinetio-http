@@ -14,7 +14,9 @@
 //! The well-known types have their own forms ([`wkt`]): `Timestamp` is an
 //! RFC 3339 string, `Duration` a string such as `"1.5s"`, the wrappers are
 //! their bare value, `FieldMask` a comma-separated string, and `Struct`,
-//! `Value` and `ListValue` are plain JSON.
+//! `Value` and `ListValue` are plain JSON. An `Any` is the message it holds
+//! plus an `@type` member, for types made known with [`register`] (see
+//! [`any`]).
 //!
 //! Writing appends to a caller's buffer and reading borrows from the input,
 //! so a reused buffer means no allocation beyond the message's own
@@ -27,7 +29,10 @@ pub use kinetio_http_json::{write_str, Error, ErrorKind, Parser};
 
 use crate::Message;
 
+pub mod any;
 pub mod wkt;
+
+pub use any::register;
 
 /// A value that can stand in a message field: a scalar, an enum or a
 /// message. Implemented for the scalar types here, for messages through
