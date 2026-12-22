@@ -424,8 +424,8 @@ fn refusals_and_failures() {
     client.send(b"GET /plain HTTP/1.1\r\nHost: x\r\n\r\n");
     assert_eq!(client.reply().body, b"plain");
 
-    // Answering without reading the body costs the connection, since the
-    // unread body cannot be told from a request.
+    // Answering without reading the body costs the connection when the
+    // rest of it does not follow, since it cannot be told from a request.
     let mut client = Client::connect(&server);
     client.send(b"POST /stream/refuse HTTP/1.1\r\nHost: x\r\nContent-Length: 10\r\n\r\n12345");
     assert_eq!(client.reply().status, 403);
@@ -464,6 +464,61 @@ fn refusals_and_failures() {
     let mut client = Client::connect(&server);
     client.send(b"GET /plain HTTP/1.1\r\nHost: x\r\n\r\n");
     assert_eq!(client.reply().body, b"plain");
+    server.stop();
+}
+
+/// A response sent before the request body has ended reaches the client
+/// whole, and the connection carries on, whether the end was only late or
+/// a real part of the body was never read.
+#[test]
+fn a_response_that_overtakes_the_request_body() {
+    let server = server();
+    let late = Duration::from_millis(50);
+    let mut client = Client::connect(&server);
+    for (framing, rest) in [
+        ("Transfer-Encoding: chunked", b"0\r\n\r\n".to_vec()),
+        (
+            "Transfer-Encoding: chunked",
+            [b"9c40\r\n", &[b'x'; 40_000][..], b"\r\n0\r\n\r\n"].concat(),
+        ),
+        ("Content-Length: 100003", vec![b'x'; 100_000]),
+    ] {
+        let start: &[u8] = if framing.starts_with("T") {
+            b"3\r\nabc\r\n"
+        } else {
+            b"abc"
+        };
+        client.send(
+            format!("POST /stream/refuse HTTP/1.1\r\nHost: x\r\n{framing}\r\n\r\n").as_bytes(),
+        );
+        client.send(start);
+        // The response is on its way before the body is finished.
+        std::thread::sleep(late);
+        client.send(&rest);
+        std::thread::sleep(late);
+        assert_eq!(client.reply().status, 403, "{framing}");
+    }
+    server.stop();
+}
+
+/// A body too large to throw away, or one that never ends, closes the
+/// connection instead of holding it.
+#[test]
+fn an_unread_body_is_not_waited_for_forever() {
+    let server = server();
+    for length in [10, 100_000_000] {
+        let mut client = Client::connect(&server);
+        client.send(
+            format!(
+                "POST /stream/refuse HTTP/1.1\r\nHost: x\r\nContent-Length: {length}\r\n\r\nabc"
+            )
+            .as_bytes(),
+        );
+        let started = Instant::now();
+        assert_eq!(client.reply().status, 403);
+        assert!(client.is_closed());
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
     server.stop();
 }
 
