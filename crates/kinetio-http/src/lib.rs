@@ -16,6 +16,14 @@
 //! }
 //! ```
 //!
+//! # Features
+//!
+//! None is on by default, and a build without them has no third-party
+//! crates.
+//!
+//! * `tls`: TLS for the server and the clients, by rustls with aws-lc-rs.
+//! * `http3`: HTTP/3 over QUIC. Turns on `tls`, which it needs.
+//!
 //! [kinetio]: https://github.com/gsoultan/kinetio
 
 #![deny(unsafe_code)]
@@ -39,6 +47,7 @@ macro_rules! include_protos {
     };
 }
 mod router;
+mod sha1;
 pub mod sse;
 pub mod ws;
 
@@ -46,7 +55,11 @@ pub use kinetio_http_core::{
     Body, Header, HeaderList, Headers, IntoResponse, InvalidHeader, Method, Params, Request,
     Response, StatusCode, Version,
 };
-pub use kinetio_http_io::{serve_h3_on, serve_on, serve_tls_on, Config, Server, Shutdown};
+#[cfg(feature = "http3")]
+pub use kinetio_http_io::serve_h3_on;
+#[cfg(feature = "tls")]
+pub use kinetio_http_io::serve_tls_on;
+pub use kinetio_http_io::{serve_on, Config, Server, Shutdown};
 pub use router::{routing, MethodRouter, RouteError, Router};
 
 /// An HTTP/1.1 client on the same runtime.
@@ -75,10 +88,16 @@ pub mod grpc {
     pub use kinetio_http_grpc::*;
 }
 
-/// TLS 1.3: the certificate and key a server presents. Pass it to
-/// [`Server::with_tls`] or [`serve_tls_on`].
+/// TLS settings, with the `tls` feature: `ServerConfig` is the certificate
+/// and key a server presents, for `Server::with_tls` or `serve_tls_on`,
+/// and `ClientConfig` is what a client trusts.
+///
+/// Without the feature only `ClientConfig` is here, as a type with no
+/// values, so that passing `None` for one compiles either way.
 pub mod tls {
-    pub use kinetio_http_tls::{ClientConfig, ConfigError, ServerConfig};
+    pub use kinetio_http_io::ClientConfig;
+    #[cfg(feature = "tls")]
+    pub use kinetio_http_tls::{ConfigError, ServerConfig};
 }
 
 /// Timers on the current core's runtime.

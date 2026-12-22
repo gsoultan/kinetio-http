@@ -11,13 +11,19 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = []
+tls = ["kinetio-http-io/tls"]
+
 [dependencies]
 kinetio-http-compress.workspace = true
 kinetio-http-core.workspace = true
 kinetio-http-service.workspace = true
 kinetio-http-io.workspace = true
 kinetio-http-protobuf.workspace = true
-kinetio-http-tls.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lints]
 workspace = true

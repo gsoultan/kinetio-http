@@ -11,6 +11,13 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = []
+# TLS for the server and the clients, by rustls with aws-lc-rs.
+tls = ["dep:kinetio-http-tls", "kinetio-http-io/tls", "kinetio-http-grpc/tls"]
+# HTTP/3 over QUIC, which always runs over TLS 1.3.
+http3 = ["tls", "kinetio-http-io/http3"]
+
 [dependencies]
 kinetio-http-core.workspace = true
 kinetio-http-codec.workspace = true
@@ -20,12 +27,22 @@ kinetio-http-io.workspace = true
 kinetio-http-json.workspace = true
 kinetio-http-protobuf.workspace = true
 kinetio-http-grpc.workspace = true
-kinetio-http-tls.workspace = true
 kinetio-http-macros.workspace = true
-aws-lc-rs.workspace = true
+kinetio-http-tls = { workspace = true, optional = true }
 
 [dev-dependencies]
 kinetio.workspace = true
+
+[[test]]
+name = "tls"
+required-features = ["tls"]
+
+[[test]]
+name = "http3"
+required-features = ["http3"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lints]
 workspace = true

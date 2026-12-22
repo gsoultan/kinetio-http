@@ -9,6 +9,7 @@
     clippy::indexing_slicing
 )]
 
+#[cfg(feature = "tls")]
 mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -17,14 +18,9 @@ use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
-use common::{fixture, TestServer};
 use kinetio_http::client::{ClientConn, ClientError};
-use kinetio_http::routing::post;
-use kinetio_http::tls::ClientConfig;
-use kinetio_http::{Config, Request, Router};
 
 thread_local! {
     /// Set on the client's thread only: the scripted servers run on
@@ -361,14 +357,22 @@ fn connect_failures() {
 }
 
 #[test]
+#[cfg(feature = "tls")]
 fn over_tls() {
+    use std::sync::Arc;
+
+    use common::{fixture, TestServer};
+    use kinetio_http::routing::post;
+    use kinetio_http::tls::ClientConfig;
+    use kinetio_http::{Config, Request, Router};
+
     let chain = std::fs::read_to_string(fixture("chain.pem")).unwrap();
     let key = std::fs::read_to_string(fixture("pkcs8.pem")).unwrap();
     let tls = kinetio_http::tls::ServerConfig::from_pem(&chain, &key)
         .unwrap()
         .alpn(&[b"http/1.1"])
         .unwrap();
-    let server = TestServer::start_with(Config::default(), Some(Arc::new(tls)), || {
+    let server = TestServer::start_with(Config::default(), Arc::new(tls), || {
         Router::new().route("/echo", post(async |req: Request<'_>| req.body().to_vec()))
     });
     let port = server.addr.port();

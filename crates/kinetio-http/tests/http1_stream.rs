@@ -502,6 +502,30 @@ fn a_client_that_leaves_cancels_its_handler() {
     server.stop();
 }
 
+/// The same over TLS, where reads and writes share one connection state.
+#[cfg(feature = "tls")]
+fn curl_uploads_over_tls(file: &std::path::Path, body: &[u8]) {
+    let secure = TestServer::start_tls(Config::default(), app);
+    let output = Command::new("curl")
+        .args(["-sS", "--http1.1", "--cacert"])
+        .arg(common::fixture("cert.pem"))
+        .args(["-X", "POST", "--data-binary"])
+        .arg(format!("@{}", file.display()))
+        .arg(format!(
+            "https://localhost:{}/stream/echo",
+            secure.addr.port()
+        ))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout == body.to_ascii_uppercase(), "over TLS");
+    secure.stop();
+}
+
 #[test]
 fn curl_uploads_and_downloads() {
     if Command::new("curl").arg("--version").output().is_err() {
@@ -532,27 +556,8 @@ fn curl_uploads_and_downloads() {
             "chunked {chunked}"
         );
     }
-    // The same over TLS, where reads and writes share one connection
-    // state.
-    let secure = TestServer::start_tls(Config::default(), app);
-    let output = Command::new("curl")
-        .args(["-sS", "--http1.1", "--cacert"])
-        .arg(common::fixture("cert.pem"))
-        .args(["-X", "POST", "--data-binary"])
-        .arg(format!("@{}", file.display()))
-        .arg(format!(
-            "https://localhost:{}/stream/echo",
-            secure.addr.port()
-        ))
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(output.stdout == body.to_ascii_uppercase(), "over TLS");
-    secure.stop();
+    #[cfg(feature = "tls")]
+    curl_uploads_over_tls(&file, &body);
 
     let output = Command::new("curl")
         .args(["-sS", "--http1.0"])
