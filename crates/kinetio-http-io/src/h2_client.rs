@@ -19,10 +19,10 @@ use kinetio_http_codec::h2::{
     ClientConfig as H2Config, ClientConnection, ClientEvent, OpenError, RequestHead,
 };
 use kinetio_http_core::{HeaderList, StatusCode};
-use kinetio_http_tls::ClientConfig;
 
 use crate::client::{dial, ClientError};
 use crate::io::Io;
+use crate::tls::{self, ClientConfig};
 
 /// Least free space in the read buffer before a read.
 const MIN_READ: usize = 16 * 1024;
@@ -192,10 +192,11 @@ impl Http2Client {
         let tls = if url.secure {
             let config = match tls {
                 Some(config) => config,
-                None => ClientConfig::system().map_err(|error| {
-                    ClientError::Tls(io::Error::new(io::ErrorKind::NotFound, error))
-                })?,
+                None => tls::system()?,
             };
+            #[cfg(not(feature = "tls"))]
+            config.absent();
+            #[cfg(feature = "tls")]
             Some(
                 config
                     .alpn(&[b"h2"])

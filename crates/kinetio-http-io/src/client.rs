@@ -16,9 +16,9 @@ use kinetio_http_codec::h1::{
     encode_request_head, parse_response_head, ChunkDecoder, ResponseFraming, Url,
 };
 use kinetio_http_core::{HeaderList, Method, StatusCode, Version};
-use kinetio_http_tls::ClientConfig;
 
 use crate::io::Io;
+use crate::tls::{self, ClientConfig};
 
 /// Least free space in a read buffer before a read.
 const MIN_READ: usize = 16 * 1024;
@@ -35,7 +35,8 @@ pub enum ClientError {
     /// No connection could be made.
     Connect(io::Error),
     /// The TLS handshake failed: most often a certificate that is not
-    /// trusted or does not name the host.
+    /// trusted or does not name the host. Without the `tls` feature,
+    /// every `https` request fails with this.
     Tls(io::Error),
     /// The connection failed while the request was under way.
     Io(io::Error),
@@ -190,6 +191,7 @@ impl ClientBuilder {
 
     /// Trust these roots for `https`, instead of the operating system's,
     /// which are otherwise loaded on the first `https` request.
+    #[cfg(feature = "tls")]
     pub fn tls(mut self, config: ClientConfig) -> ClientBuilder {
         self.tls = Some(config);
         self
@@ -352,13 +354,12 @@ impl Client {
     }
 
     fn tls_config(&self) -> Result<ClientConfig, ClientError> {
-        let mut tls = self.inner.tls.borrow_mut();
-        if let Some(config) = tls.as_ref() {
+        let mut cached = self.inner.tls.borrow_mut();
+        if let Some(config) = cached.as_ref() {
             return Ok(config.clone());
         }
-        let config = ClientConfig::system()
-            .map_err(|error| ClientError::Tls(io::Error::new(io::ErrorKind::NotFound, error)))?;
-        *tls = Some(config.clone());
+        let config = tls::system()?;
+        *cached = Some(config.clone());
         Ok(config)
     }
 
@@ -421,6 +422,9 @@ pub(crate) async fn dial(
         let _ = tcp.set_nodelay(true);
         match tls {
             None => Ok(Io::Plain(tcp)),
+            #[cfg(not(feature = "tls"))]
+            Some(config) => config.absent(),
+            #[cfg(feature = "tls")]
             Some(config) => Io::tls_client(tcp, config, host)
                 .await
                 .map_err(ClientError::Tls),

@@ -7,9 +7,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use kinetio_http_core::{HeaderList, StatusCode};
-use kinetio_http_io::{ClientError, Http2Client, Http2Stream};
+use kinetio_http_io::{ClientConfig, ClientError, Http2Client, Http2Stream};
 use kinetio_http_protobuf::Message;
-use kinetio_http_tls::ClientConfig;
 
 use crate::call::{frame_message, next_message, Encoding, ACCEPT_ENCODING};
 use crate::status::format_timeout;
@@ -118,6 +117,7 @@ impl Channel {
     ///
     /// # Errors
     /// `UNAVAILABLE` if the connection or handshake fails.
+    #[cfg(feature = "tls")]
     pub async fn connect_tls(url: &str, tls: ClientConfig) -> Result<Channel, Status> {
         let channel = Channel::lazy(url, Some(tls));
         channel.client().await?;

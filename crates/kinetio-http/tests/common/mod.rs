@@ -8,14 +8,17 @@
     clippy::indexing_slicing
 )]
 
+use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc};
+use std::sync::mpsc;
+#[cfg(feature = "tls")]
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use kinetio_http::{serve_h3_on, serve_on, serve_tls_on, Config, Service, Shutdown};
+use kinetio_http::{serve_on, Config, Service, Shutdown};
 
 /// A test-only key or certificate.
 pub fn fixture(name: &str) -> PathBuf {
@@ -37,11 +40,14 @@ impl TestServer {
         S: Service + 'static,
         F: FnOnce() -> S + Send + 'static,
     {
-        TestServer::start_with(config, None, make)
+        TestServer::run(config, make, |listener, service, config, shutdown| {
+            serve_on(listener, service, config, Some(shutdown))
+        })
     }
 
     /// As [`TestServer::start`], serving TLS with the test certificate
     /// for `localhost`.
+    #[cfg(feature = "tls")]
     pub fn start_tls<S, F>(config: Config, make: F) -> TestServer
     where
         S: Service + 'static,
@@ -53,10 +59,11 @@ impl TestServer {
             .unwrap()
             .alpn(&[b"h2", b"http/1.1"])
             .unwrap();
-        TestServer::start_with(config, Some(Arc::new(tls)), make)
+        TestServer::start_with(config, Arc::new(tls), make)
     }
 
     /// Serve HTTP/3 over UDP with the test certificate for `localhost`.
+    #[cfg(feature = "http3")]
     pub fn start_h3<S, F>(config: Config, make: F) -> TestServer
     where
         S: Service + 'static,
@@ -73,7 +80,7 @@ impl TestServer {
             runtime.block_on(async move {
                 let socket = kinetio::net::UdpSocket::bind("127.0.0.1:0").unwrap();
                 tx.send(socket.local_addr().unwrap()).unwrap();
-                serve_h3_on(socket, make(), config, tls, Some(handle))
+                kinetio_http::serve_h3_on(socket, make(), config, tls, Some(handle))
                     .await
                     .unwrap();
             });
@@ -86,14 +93,29 @@ impl TestServer {
         }
     }
 
+    /// As [`TestServer::start`], over TLS with `tls`.
+    #[cfg(feature = "tls")]
     pub fn start_with<S, F>(
         config: Config,
-        tls: Option<Arc<kinetio_http::tls::ServerConfig>>,
+        tls: Arc<kinetio_http::tls::ServerConfig>,
         make: F,
     ) -> TestServer
     where
         S: Service + 'static,
         F: FnOnce() -> S + Send + 'static,
+    {
+        TestServer::run(config, make, |listener, service, config, shutdown| {
+            kinetio_http::serve_tls_on(listener, service, config, tls, Some(shutdown))
+        })
+    }
+
+    /// Run `serve` with `make()` on a new thread's runtime.
+    fn run<S, F, G, R>(config: Config, make: F, serve: G) -> TestServer
+    where
+        S: Service + 'static,
+        F: FnOnce() -> S + Send + 'static,
+        G: FnOnce(kinetio::net::TcpListener, S, Config, Shutdown) -> R + Send + 'static,
+        R: Future<Output = std::io::Result<()>>,
     {
         let shutdown = Shutdown::new();
         let handle = shutdown.clone();
@@ -103,11 +125,7 @@ impl TestServer {
             runtime.block_on(async move {
                 let listener = kinetio::net::TcpListener::bind("127.0.0.1:0").unwrap();
                 tx.send(listener.local_addr().unwrap()).unwrap();
-                match tls {
-                    None => serve_on(listener, make(), config, Some(handle)).await,
-                    Some(tls) => serve_tls_on(listener, make(), config, tls, Some(handle)).await,
-                }
-                .unwrap();
+                serve(listener, make(), config, handle).await.unwrap();
             });
         });
         let addr = rx.recv_timeout(Duration::from_secs(10)).unwrap();

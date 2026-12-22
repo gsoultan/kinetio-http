@@ -4,6 +4,7 @@
 //! The handler, the body reader and the response writer are three futures
 //! polled by the connection's one task, so nothing is spawned.
 
+use std::cell::Cell;
 use std::future::{poll_fn, Future};
 use std::pin::pin;
 use std::task::Poll;
@@ -27,6 +28,11 @@ const WINDOW: usize = 64 * 1024;
 
 /// Least free space in the read buffer before a read.
 const MIN_READ: usize = 8 * 1024;
+
+/// Most of a request body read and thrown away after a response that did
+/// not wait for it, and how long that may take. See [`serve`].
+const MAX_DISCARD: usize = 256 * 1024;
+const DISCARD_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// What the response side needs to know about the request.
 #[derive(Clone, Copy)]
@@ -65,6 +71,12 @@ async fn woken() {
 /// Run one streamed exchange. `rest` holds whatever followed the request
 /// head. Returns the bytes that followed the request body if the
 /// connection can serve another request, and `None` if it must close.
+///
+/// A handler may answer before the client has finished sending, if only
+/// because the chunk that ends the body is still on its way. Closing then
+/// would make the kernel reset the connection when the rest arrives, and
+/// the reset can destroy the response before the client has read it. So
+/// what is left of a body is read first, within limits.
 pub(crate) async fn serve<S: Service>(
     stream: &Io,
     service: &S,
@@ -83,13 +95,14 @@ pub(crate) async fn serve<S: Service>(
     let (reader, writer, transport) = exchange();
     let mut handler = pin!(catch(service.call_stream(request, reader, writer)));
     let raw = mode.upgrade && framing == BodyFraming::None;
-    let mut inbound = pin!(read_body(stream, &transport, framing, raw, rest));
+    let discard = Cell::new(false);
+    let mut inbound = pin!(read_body(stream, &transport, &discard, framing, raw, rest));
     let mut outbound = pin!(write_response(stream, &transport, mode));
     let mut handler_done = false;
     let mut received = None;
     let mut sent = None;
 
-    poll_fn(|cx| {
+    let reusable = poll_fn(|cx| {
         transport.set_waker(Some(cx.waker().clone()));
         if !handler_done {
             if let Poll::Ready(result) = handler.as_mut().poll(cx) {
@@ -109,30 +122,41 @@ pub(crate) async fn serve<S: Service>(
                 sent = Some(result);
             }
         }
-        match (&sent, &mut received) {
+        match (&sent, &received) {
             // Returning drops the handler, which is how it learns that
             // its client has gone.
             (Some(Err(Lost)), _) | (_, Some(Err(Lost))) => Poll::Ready(None),
-            (Some(Ok(reusable)), received) if handler_done => {
-                // A body the handler did not read to its end cannot be
-                // told apart from the next request.
-                let rest = match received {
-                    Some(Ok(rest)) if *reusable && mode.keep_alive => Some(std::mem::take(rest)),
-                    _ => None,
-                };
-                Poll::Ready(rest)
-            }
+            (Some(Ok(reusable)), _) if handler_done => Poll::Ready(Some(*reusable)),
             _ => Poll::Pending,
         }
     })
-    .await
+    .await?;
+    if !reusable {
+        // The client is waiting for the close to know where the response
+        // ends.
+        return None;
+    }
+    let received = match received {
+        Some(received) => received,
+        None if raw => return None,
+        None => {
+            discard.set(true);
+            // Nothing is left for a reader the handler may have kept.
+            transport.close();
+            kinetio::time::timeout(DISCARD_TIMEOUT, inbound)
+                .await
+                .ok()?
+        }
+    };
+    received.ok().filter(|_| mode.keep_alive)
 }
 
-/// Move the request body from the socket to the handler. Returns the
-/// bytes that followed it.
+/// Move the request body from the socket to the handler, or nowhere once
+/// `discard` is set. Returns the bytes that followed it.
 async fn read_body(
     stream: &Io,
     transport: &Transport,
+    discard: &Cell<bool>,
     framing: BodyFraming,
     raw: bool,
     mut buf: Vec<u8>,
@@ -151,14 +175,21 @@ async fn read_body(
     };
     // Delivered to the handler and not yet read by it.
     let mut unread = 0usize;
+    // Thrown away so far, and where it goes on the way.
+    let mut discarded = 0usize;
+    let mut nowhere = Vec::new();
     loop {
-        unread = unread.saturating_sub(transport.take_consumed());
+        unread = if discard.get() {
+            0
+        } else {
+            unread.saturating_sub(transport.take_consumed())
+        };
         let budget = WINDOW.saturating_sub(unread);
         let mut used = 0;
         if budget > 0 && !buf.is_empty() {
             let mut delivered = 0;
             let mut outcome = Ok(0);
-            transport.deliver(|into| {
+            let mut fill = |into: &mut Vec<u8>| {
                 let before = into.len();
                 outcome = match &mut left {
                     Left::Bytes(left) => {
@@ -175,7 +206,13 @@ async fn read_body(
                     }
                 };
                 delivered = into.len() - before;
-            });
+            };
+            if discard.get() {
+                nowhere.clear();
+                fill(&mut nowhere);
+            } else {
+                transport.deliver(fill);
+            }
             let Ok(n) = outcome else {
                 transport.close();
                 return Err(Lost);
@@ -192,6 +229,13 @@ async fn read_body(
         if done {
             transport.end();
             return Ok(buf);
+        }
+        if discard.get() {
+            discarded = discarded.saturating_add(used);
+            let hopeless = matches!(left, Left::Bytes(left) if left > MAX_DISCARD);
+            if discarded > MAX_DISCARD || hopeless {
+                return Err(Lost);
+            }
         }
         if used > 0 {
             continue;

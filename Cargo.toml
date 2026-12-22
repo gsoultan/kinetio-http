@@ -15,14 +15,13 @@ categories = ["network-programming", "web-programming::http-server"]
 
 # kinetio is the runtime, and only `kinetio-http-io` (plus the `kinetio-http`
 # facade's tests) may name it. rustls, with the aws-lc-rs provider, supplies
-# TLS and all cryptography; only `kinetio-http-tls` and `kinetio-http-quic` name it.
+# TLS and all cryptography; only `kinetio-http-tls` and `kinetio-http-quic` name it, and
+# both are optional: a build without the `tls` and `http3` features has no
+# third-party crates, which CI checks.
 # Everything else is written here.
 [workspace.dependencies]
 kinetio = "0.3.0"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
-# The cryptography library rustls already uses, for the one hash the
-# WebSocket handshake needs.
-aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys"] }
 kinetio-http-core = { path = "crates/kinetio-http-core", version = "0.1.0" }
 kinetio-http-codec = { path = "crates/kinetio-http-codec", version = "0.1.0" }
 kinetio-http-build = { path = "crates/kinetio-http-build", version = "0.1.0" }

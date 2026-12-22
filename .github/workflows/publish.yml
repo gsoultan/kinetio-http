@@ -45,7 +45,7 @@ jobs:
             echo "::error::Cargo.toml is version $version but the release tag is $GITHUB_REF_NAME"
             exit 1
           fi
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --all-features --locked
       - name: Publish one crate
         if: inputs.package != ''
         run: cargo publish -p "$PACKAGE" --locked

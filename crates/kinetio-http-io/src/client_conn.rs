@@ -16,10 +16,10 @@ use std::time::Duration;
 
 use kinetio_http_codec::h1::{parse_response_head, ChunkDecoder, ResponseFraming};
 use kinetio_http_core::StatusCode;
-use kinetio_http_tls::ClientConfig;
 
 use crate::client::{dial, ClientError};
 use crate::io::Io;
+use crate::tls::ClientConfig;
 
 /// Least free space in the read buffer before a read.
 const MIN_READ: usize = 16 * 1024;
@@ -104,7 +104,7 @@ pub struct ClientConn {
 impl std::fmt::Debug for ClientConn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ClientConn")
-            .field("tls", &matches!(self.io, Io::Tls(_)))
+            .field("tls", &self.io.is_tls())
             .field("usable", &self.usable)
             .finish_non_exhaustive()
     }
