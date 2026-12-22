@@ -3,8 +3,9 @@
 A thread-per-core HTTP framework for Rust, built from scratch on the
 [kinetio](https://github.com/gsoultan/kinetio) io_uring runtime. The
 HTTP/1.1, HTTP/2, HTTP/3, QUIC, WebSocket, gRPC, JSON, protobuf and gzip
-code is all written here: no tokio, hyper, quinn, tower or serde. The two
-dependencies are kinetio for I/O and
+code is all written here: no tokio, hyper, quinn, tower or serde. By
+default the only dependency is kinetio, for I/O. TLS and HTTP/3 are
+[opt-in features](#features) that add
 [rustls](https://github.com/rustls/rustls), with its aws-lc-rs library,
 for TLS and cryptography.
 
@@ -23,6 +24,22 @@ fn main() -> std::io::Result<()> {
 ```
 
 Run the example with `cargo run --release --example hello`.
+
+## Features
+
+| Feature | Adds | Third-party crates |
+|---|---|---|
+| none (default) | HTTP/1.1, HTTP/2, WebSocket, gRPC and the clients, in cleartext | none |
+| `tls` | TLS for the server and the clients | rustls, aws-lc-rs and what they need |
+| `http3` | HTTP/3 over QUIC; turns on `tls` | the same |
+
+```toml
+kinetio-http = { version = "0.1", features = ["tls"] }
+```
+
+Without `tls`, an `https` request fails with `ClientError::Tls` before
+anything is sent. CI checks that the default build stays free of
+third-party crates.
 
 ## What works today
 
@@ -245,9 +262,10 @@ gRPC-Web as `application/grpc+json`.
 
 ## TLS
 
-TLS is provided by [rustls](https://github.com/rustls/rustls) with the
+With the `tls` feature, TLS is provided by [rustls](https://github.com/rustls/rustls) with the
 aws-lc-rs cryptography provider. kinetio-http contains no cryptography of its
-own; `kinetio_http::tls` is a thin wrapper that connects rustls to the server.
+own (the SHA-1 in the WebSocket handshake is a checksum, not a protection);
+`kinetio_http::tls` is a thin wrapper that connects rustls to the server.
 
 ```rust
 use std::sync::Arc;
@@ -267,6 +285,8 @@ setting, build a `rustls::ServerConfig` yourself and wrap it with
 `crypto/tls` and grpc-go.
 
 ## HTTP/3
+
+With the `http3` feature:
 
 ```rust
 Server::bind("0.0.0.0:443")?
@@ -309,7 +329,8 @@ let response = client.get("https://example.com/").send().await?;
 println!("{} {:?}", response.status(), response.text());
 ```
 
-An HTTP/1.1 client on the same runtime, over TCP or TLS (rustls, with the
+An HTTP/1.1 client on the same runtime, over TCP or, with the `tls`
+feature, TLS (rustls, with the
 system's root certificates unless given others). Connections are kept
 and reused, a request that met a connection the server had closed is
 retried when that is safe, and every request has a deadline. It reads
@@ -361,7 +382,7 @@ been measured; HTTP/2 and HTTP/3 have not.
 | `kinetio-http-service` | `Service` and `Layer` traits without `Send` bounds | core |
 | `kinetio-http-quic` | Sans-I/O QUIC transport: packets, streams, loss recovery | rustls |
 | `kinetio-http-h3` | Sans-I/O HTTP/3 connection and QPACK | core, codec, quic |
-| `kinetio-http-io` | kinetio connection drivers, server and client; the only crate that does I/O | core, codec, compress, service, tls, quic, h3, kinetio |
+| `kinetio-http-io` | kinetio connection drivers, server and client; the only crate that does I/O | core, codec, compress, service, kinetio; optionally tls, quic, h3 |
 | `kinetio-http-compress` | DEFLATE and gzip, both directions | std |
 | `kinetio-http-json` | JSON reader, writer and `Value` | std |
 | `kinetio-http-macros` | JSON and protobuf derives on `proc_macro` alone | none |
@@ -369,7 +390,7 @@ been measured; HTTP/2 and HTTP/3 have not.
 | `kinetio-http-grpc` | gRPC, gRPC-Web and Connect: framing, status, call shapes, routing, health, reflection, gzip | core, compress, service, io, protobuf |
 | `kinetio-http-build` | `.proto` parser and code generator, for `build.rs` | none |
 | `kinetio-http-tls` | Sans-I/O wrapper around rustls, for servers and clients | rustls |
-| `kinetio-http` | Router, extractors and the public facade | all of the above |
+| `kinetio-http` | Router, extractors and the public facade | all of the above; tls, quic and h3 only with their features |
 
 Every crate forbids `unsafe` except one module, `kinetio-http/src/router/slot.rs`,
 which reuses storage for type-erased handler futures and is tested under

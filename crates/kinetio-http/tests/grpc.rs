@@ -209,6 +209,7 @@ fn grpc_go_interop() {
 
 /// The same calls over TLS 1.3, with HTTP/2 chosen by ALPN.
 #[test]
+#[cfg(feature = "tls")]
 fn grpc_go_interop_over_tls() {
     let Some(client) = go_client() else {
         return;
@@ -386,13 +387,17 @@ fn run_client(url: String, tls: Option<kinetio_http::tls::ClientConfig>, peer: P
     kinetio::Runtime::new().unwrap().block_on(async move {
         let channel = match tls {
             None => Channel::connect(&url).await.unwrap(),
+            #[cfg(feature = "tls")]
             Some(tls) => Channel::connect_tls(&url, tls).await.unwrap(),
+            #[cfg(not(feature = "tls"))]
+            Some(_) => unreachable!("a configuration cannot be made without TLS"),
         };
         exercise(channel, peer).await;
     });
 }
 
 /// Trust the test certificate authority that issued `chain.pem`.
+#[cfg(feature = "tls")]
 fn test_roots() -> kinetio_http::tls::ClientConfig {
     let pem = std::fs::read_to_string(common::fixture("ca.pem")).unwrap();
     kinetio_http::tls::ClientConfig::with_roots_pem(&pem).unwrap()
@@ -406,6 +411,7 @@ fn client_calls_tachyon() {
 }
 
 #[test]
+#[cfg(feature = "tls")]
 fn client_calls_tachyon_over_tls() {
     let chain = std::fs::read_to_string(common::fixture("chain.pem")).unwrap();
     let key = std::fs::read_to_string(common::fixture("pkcs8.pem")).unwrap();
@@ -413,7 +419,7 @@ fn client_calls_tachyon_over_tls() {
         .unwrap()
         .alpn(&[b"h2"])
         .unwrap();
-    let server = TestServer::start_with(Config::default(), Some(std::sync::Arc::new(tls)), app);
+    let server = TestServer::start_with(Config::default(), std::sync::Arc::new(tls), app);
     run_client(
         format!("https://localhost:{}", server.addr.port()),
         Some(test_roots()),
@@ -459,6 +465,7 @@ fn client_calls_grpc_go() {
 }
 
 #[test]
+#[cfg(feature = "tls")]
 fn client_calls_grpc_go_over_tls() {
     let cert = common::fixture("chain.pem");
     let key = common::fixture("pkcs8.pem");

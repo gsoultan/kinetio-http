@@ -106,9 +106,9 @@ fn accept_key(key: &str) -> String {
     let mut input = Vec::with_capacity(key.len() + ACCEPT_GUID.len());
     input.extend_from_slice(key.as_bytes());
     input.extend_from_slice(ACCEPT_GUID.as_bytes());
-    let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY, &input);
+    let hash = crate::sha1::digest(&input);
     let mut out = Vec::with_capacity(28);
-    base64_encode(&mut out, hash.as_ref());
+    base64_encode(&mut out, &hash);
     String::from_utf8(out).unwrap_or_default()
 }
 

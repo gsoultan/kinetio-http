@@ -14,17 +14,25 @@ mod date;
 mod h1_stream;
 mod h2;
 mod h2_client;
+#[cfg(feature = "http3")]
 mod h3;
 mod io;
 mod layer;
 mod server;
+mod tls;
+#[cfg(feature = "tls")]
+mod tls_stream;
 
 pub use client::{Client, ClientBuilder, ClientError, ClientResponse, RequestBuilder};
 pub use client_conn::{ClientConn, ConnError, ConnResponse};
 pub use h2_client::{Http2Client, Http2Stream};
+#[cfg(feature = "http3")]
 pub use h3::serve_h3_on;
 pub use layer::{Timeout, TimeoutService};
-pub use server::{serve_on, serve_tls_on, Config, Server, Shutdown};
+#[cfg(feature = "tls")]
+pub use server::serve_tls_on;
+pub use server::{serve_on, Config, Server, Shutdown};
+pub use tls::ClientConfig;
 
 /// Timers on the current core's runtime.
 pub mod time {
