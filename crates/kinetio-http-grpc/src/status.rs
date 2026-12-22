@@ -1,6 +1,7 @@
 //! gRPC status codes and the status a call ends with.
 
 use kinetio_http_core::HeaderList;
+use kinetio_http_protobuf::{put_key, put_len_prefixed, put_varint, Message, Reader, WireType};
 
 /// The gRPC status codes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -53,12 +54,67 @@ impl Code {
     }
 }
 
-/// How a call ended: a code and a message for the caller.
+/// How a call ended: a code, a message for the caller, and any number of
+/// error details.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Status {
     code: Code,
     message: String,
+    details: Vec<ErrorDetail>,
 }
+
+/// One error detail: a protobuf message that tells the caller more about
+/// an error than its code and message, such as a `google.rpc.ErrorInfo`
+/// or `google.rpc.BadRequest`. gRPC carries the details in the
+/// `grpc-status-details-bin` trailer, as a `google.rpc.Status`; Connect
+/// in the error's `details` array.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ErrorDetail {
+    type_name: String,
+    value: Vec<u8>,
+}
+
+impl ErrorDetail {
+    /// A detail holding `message`, named by its [`Message::TYPE_NAME`].
+    #[must_use]
+    pub fn new<M: Message>(message: &M) -> ErrorDetail {
+        ErrorDetail::from_bytes(M::TYPE_NAME, message.encode_to_vec())
+    }
+
+    /// A detail holding the encoded message `value` of the type
+    /// `type_name` (a full name such as `google.rpc.ErrorInfo`).
+    #[must_use]
+    pub fn from_bytes(type_name: impl Into<String>, value: Vec<u8>) -> ErrorDetail {
+        ErrorDetail {
+            type_name: type_name.into(),
+            value,
+        }
+    }
+
+    /// The full name of the message's type, such as `google.rpc.ErrorInfo`.
+    #[must_use]
+    pub fn type_name(&self) -> &str {
+        &self.type_name
+    }
+
+    /// The encoded message.
+    #[must_use]
+    pub fn value(&self) -> &[u8] {
+        &self.value
+    }
+
+    /// The message, if it is an `M`: `None` if the detail holds another
+    /// type.
+    ///
+    /// # Errors
+    /// If it is an `M` that does not decode.
+    pub fn decode<M: Message>(&self) -> Option<Result<M, kinetio_http_protobuf::DecodeError>> {
+        (self.type_name == M::TYPE_NAME).then(|| M::decode(&self.value))
+    }
+}
+
+/// The prefix of the type URL of an `Any`.
+const TYPE_URL_PREFIX: &str = "type.googleapis.com/";
 
 macro_rules! constructors {
     ($($(#[$doc:meta])* $name:ident => $code:ident,)*) => {
@@ -79,7 +135,38 @@ impl Status {
         Status {
             code,
             message: message.into(),
+            details: Vec::new(),
         }
+    }
+
+    /// Add an error detail: `message`, which the caller can read back by
+    /// its type. The type must have a name ([`Message::TYPE_NAME`]), as
+    /// every generated message does.
+    #[must_use]
+    pub fn with_detail<M: Message>(self, message: &M) -> Status {
+        self.with_error_detail(ErrorDetail::new(message))
+    }
+
+    /// Add an error detail.
+    #[must_use]
+    pub fn with_error_detail(mut self, detail: ErrorDetail) -> Status {
+        self.details.push(detail);
+        self
+    }
+
+    /// The error details, in the order they were added.
+    #[must_use]
+    pub fn details(&self) -> &[ErrorDetail] {
+        &self.details
+    }
+
+    /// The first detail that is an `M`, decoded. Details that are another
+    /// type, or do not decode, are passed over.
+    #[must_use]
+    pub fn detail<M: Message>(&self) -> Option<M> {
+        self.details
+            .iter()
+            .find_map(|detail| detail.decode::<M>().and_then(Result::ok))
     }
 
     /// Success.
@@ -141,7 +228,44 @@ impl Status {
             .get("grpc-message")
             .map(percent_decode)
             .unwrap_or_default();
-        Some(Status::new(code, message))
+        let mut status = Status::new(code, message);
+        if let Some(bin) = headers.get("grpc-status-details-bin") {
+            let mut bytes = Vec::new();
+            if kinetio_http_protobuf::json::decode_base64(bin.trim().as_bytes(), &mut bytes) {
+                // Details that do not parse are dropped; the code and
+                // message stand.
+                status.details = decode_details(&bytes).unwrap_or_default();
+            }
+        }
+        Some(status)
+    }
+
+    /// The details as an encoded `google.rpc.Status`, for
+    /// `grpc-status-details-bin`.
+    fn encode_rpc_status(&self, out: &mut Vec<u8>) {
+        let code = self.code as u8;
+        if code != 0 {
+            put_key(out, 1, WireType::Varint);
+            put_varint(out, u64::from(code));
+        }
+        if !self.message.is_empty() {
+            put_key(out, 2, WireType::Len);
+            put_len_prefixed(out, |o| o.extend_from_slice(self.message.as_bytes()));
+        }
+        for detail in &self.details {
+            put_key(out, 3, WireType::Len);
+            put_len_prefixed(out, |any| {
+                put_key(any, 1, WireType::Len);
+                put_len_prefixed(any, |url| {
+                    url.extend_from_slice(TYPE_URL_PREFIX.as_bytes());
+                    url.extend_from_slice(detail.type_name.as_bytes());
+                });
+                if !detail.value.is_empty() {
+                    put_key(any, 2, WireType::Len);
+                    put_len_prefixed(any, |v| v.extend_from_slice(&detail.value));
+                }
+            });
+        }
     }
 
     /// Append `grpc-status` and, if there is a message, `grpc-message`.
@@ -161,7 +285,46 @@ impl Status {
         if !self.message.is_empty() {
             let _ = headers.insert("grpc-message", percent_encode(&self.message));
         }
+        if !self.details.is_empty() {
+            let mut proto = Vec::new();
+            self.encode_rpc_status(&mut proto);
+            let mut text = Vec::with_capacity(proto.len().div_ceil(3) * 4);
+            crate::base64::encode(&proto, &mut text);
+            while text.last() == Some(&b'=') {
+                text.pop();
+            }
+            let text = String::from_utf8(text).unwrap_or_default();
+            let _ = headers.insert("grpc-status-details-bin", text);
+        }
     }
+}
+
+/// The details of an encoded `google.rpc.Status`.
+fn decode_details(bytes: &[u8]) -> Result<Vec<ErrorDetail>, kinetio_http_protobuf::DecodeError> {
+    let mut details = Vec::new();
+    let mut reader = Reader::new(bytes);
+    while !reader.is_empty() {
+        let (tag, wire) = reader.key()?;
+        if tag != 3 || wire != WireType::Len {
+            reader.skip(wire)?;
+            continue;
+        }
+        let mut any = Reader::new(reader.bytes()?);
+        let (mut url, mut value) = ("", &[][..]);
+        while !any.is_empty() {
+            match any.key()? {
+                (1, WireType::Len) => {
+                    url = std::str::from_utf8(any.bytes()?)
+                        .map_err(|_| kinetio_http_protobuf::DecodeError::Utf8)?;
+                }
+                (2, WireType::Len) => value = any.bytes()?,
+                (_, wire) => any.skip(wire)?,
+            }
+        }
+        let name = url.rsplit('/').next().unwrap_or(url);
+        details.push(ErrorDetail::from_bytes(name, value.to_vec()));
+    }
+    Ok(details)
 }
 
 impl std::fmt::Display for Status {
@@ -293,6 +456,32 @@ mod tests {
         assert_eq!(Status::from_headers(&HeaderList::new()), None);
         assert_eq!(Code::from_u8(16), Some(Code::Unauthenticated));
         assert_eq!(Code::from_u8(17), None);
+    }
+
+    #[test]
+    fn details_round_trip() {
+        let status = Status::not_found("gone")
+            .with_error_detail(ErrorDetail::from_bytes(
+                "google.rpc.ErrorInfo",
+                vec![10, 1, b'R'],
+            ))
+            .with_error_detail(ErrorDetail::from_bytes("x.Empty", Vec::new()));
+        let mut headers = HeaderList::new();
+        status.write(&mut headers);
+        let bin = headers.get("grpc-status-details-bin").unwrap();
+        assert!(!bin.ends_with('='));
+        assert_eq!(Status::from_headers(&headers), Some(status.clone()));
+        assert_eq!(status.details()[0].type_name(), "google.rpc.ErrorInfo");
+        assert_eq!(status.details()[1].value(), b"");
+        // Without details there is no trailer; broken details are dropped.
+        let mut headers = HeaderList::new();
+        Status::not_found("gone").write(&mut headers);
+        assert_eq!(headers.get("grpc-status-details-bin"), None);
+        headers.insert("grpc-status-details-bin", "Gg").unwrap();
+        assert_eq!(
+            Status::from_headers(&headers),
+            Some(Status::not_found("gone"))
+        );
     }
 
     #[test]
