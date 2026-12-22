@@ -8,6 +8,7 @@ use kinetio_http_core::{HeaderList, Headers, Request, StatusCode};
 use kinetio_http_protobuf::Message;
 use kinetio_http_service::{BodyReader, ResponseWriter};
 
+use crate::context::{Context, ResponseMetadata};
 use crate::Status;
 
 /// Length of the prefix before every message: a compression flag and a
@@ -299,14 +300,24 @@ impl Out {
         self.encoding = encoding;
     }
 
-    fn cors(&self, headers: &mut HeaderList, expose: &'static str) {
+    fn cors(
+        &self,
+        headers: &mut HeaderList,
+        meta: &ResponseMetadata,
+        expose: &'static str,
+        trailer_prefix: Option<&str>,
+    ) {
         if let (Some(origin), false) = (self.cors, self.protocol == Protocol::Grpc) {
             let _ = headers.insert("access-control-allow-origin", origin);
-            let _ = headers.insert("access-control-expose-headers", expose);
+            let _ = headers.insert(
+                "access-control-expose-headers",
+                meta.expose(expose, trailer_prefix),
+            );
         }
     }
 
-    fn head(&self) -> HeaderList {
+    /// The response head: the protocol's headers, then the handler's.
+    fn head(&self, meta: &ResponseMetadata) -> HeaderList {
         let mut headers = HeaderList::new();
         let _ = headers.insert("content-type", self.protocol.content_type(self.format));
         let gzip = self.encoding == Encoding::Gzip;
@@ -332,9 +343,10 @@ impl Out {
         let expose = if self.protocol.is_connect() {
             "content-encoding, connect-content-encoding, connect-accept-encoding"
         } else {
-            "grpc-status, grpc-message, grpc-encoding"
+            "grpc-status, grpc-message, grpc-encoding, grpc-status-details-bin"
         };
-        self.cors(&mut headers, expose);
+        self.cors(&mut headers, meta, expose, None);
+        meta.send_headers(&mut headers);
         headers
     }
 
@@ -354,7 +366,11 @@ impl Out {
             .map_err(|_| Status::cancelled("the stream was reset"))
     }
 
-    async fn send<T: Message>(&mut self, message: &T) -> Result<(), Status> {
+    async fn send<T: Message>(
+        &mut self,
+        message: &T,
+        meta: &ResponseMetadata,
+    ) -> Result<(), Status> {
         if self.protocol == Protocol::ConnectUnary {
             if self.held {
                 return Err(Status::internal(
@@ -368,7 +384,7 @@ impl Out {
         }
         if !self.started {
             self.started = true;
-            self.response.send_head(StatusCode::OK, self.head());
+            self.response.send_head(StatusCode::OK, self.head(meta));
         }
         self.buf.clear();
         frame_message_as(
@@ -388,21 +404,23 @@ impl Out {
     /// streams end with an envelope flagged 0x02 holding the status as
     /// JSON; Connect unary calls answer with the message, or with an HTTP
     /// status and the error as JSON.
-    pub(crate) async fn finish(mut self, status: &Status) {
+    ///
+    /// The handler's trailers go wherever the status does.
+    pub(crate) async fn finish(mut self, status: &Status, meta: &ResponseMetadata) {
         match self.protocol {
             Protocol::ConnectUnary => {
-                if self.finish_unary(status).await {
+                if self.finish_unary(status, meta).await {
                     self.response.finish(None);
                 }
             }
             Protocol::ConnectStream => {
                 if !self.started {
                     self.started = true;
-                    self.response.send_head(StatusCode::OK, self.head());
+                    self.response.send_head(StatusCode::OK, self.head(meta));
                 }
                 self.buf.clear();
                 self.buf.extend_from_slice(&[0x02, 0, 0, 0, 0]);
-                crate::connect::end_stream_json(status, &mut self.buf);
+                crate::connect::end_stream_json(status, meta, &mut self.buf);
                 let len = u32::try_from(self.buf.len() - PREFIX).unwrap_or(0);
                 if let Some(slot) = self.buf.get_mut(1..PREFIX) {
                     slot.copy_from_slice(&len.to_be_bytes());
@@ -413,6 +431,7 @@ impl Out {
             }
             Protocol::Web | Protocol::WebText if self.started => {
                 let mut trailers = HeaderList::new();
+                meta.append_trailers(&mut trailers, "");
                 status.write(&mut trailers);
                 self.buf.clear();
                 self.buf.extend_from_slice(&[0x80, 0, 0, 0, 0]);
@@ -432,11 +451,13 @@ impl Out {
             }
             _ if self.started => {
                 let mut trailers = HeaderList::new();
+                meta.append_trailers(&mut trailers, "");
                 status.write(&mut trailers);
                 self.response.finish(Some(trailers));
             }
             _ => {
-                let mut headers = self.head();
+                let mut headers = self.head(meta);
+                meta.append_trailers(&mut headers, "");
                 status.write(&mut headers);
                 self.response.respond(StatusCode::OK, headers);
             }
@@ -447,7 +468,7 @@ impl Out {
     /// The whole response to a unary Connect call, head and body queued
     /// together so they leave in one write. Returns whether the body was
     /// taken, so the response can be finished.
-    async fn finish_unary(&mut self, status: &Status) -> bool {
+    async fn finish_unary(&mut self, status: &Status, meta: &ResponseMetadata) -> bool {
         let missing;
         let status = if status.code() == crate::Code::Ok && !self.held {
             missing = Status::internal("the handler sent no response message");
@@ -471,8 +492,12 @@ impl Out {
         let _ = headers.insert("accept-encoding", ACCEPT_ENCODING);
         self.cors(
             &mut headers,
+            meta,
             "content-encoding, connect-content-encoding, connect-accept-encoding",
+            Some("trailer-"),
         );
+        meta.send_headers(&mut headers);
+        meta.append_trailers(&mut headers, "trailer-");
         self.response.send_head(http, headers);
         self.write_buf().await.is_ok()
     }
@@ -651,6 +676,7 @@ impl<T: Message> Streaming<T> {
 /// The response messages of a call that sends a stream of them.
 pub struct Sink<'a, T> {
     out: &'a mut Out,
+    meta: &'a ResponseMetadata,
     _message: PhantomData<fn(T)>,
 }
 
@@ -666,7 +692,7 @@ impl<T: Message> Sink<'_, T> {
     /// # Errors
     /// If the caller went away; the handler should return.
     pub async fn send(&mut self, message: &T) -> Result<(), Status> {
-        self.out.send(message).await
+        self.out.send(message, self.meta).await
     }
 }
 
@@ -679,6 +705,7 @@ pub struct Call<'a> {
     pub(crate) inbound: Inbound,
     /// The request message of a Connect GET, from the query string.
     pub(crate) prefill: Option<Vec<u8>>,
+    pub(crate) meta: &'a ResponseMetadata,
 }
 
 impl std::fmt::Debug for Call<'_> {
@@ -702,6 +729,14 @@ impl<'a> Call<'a> {
         self.request
     }
 
+    /// The call's context: its request, and the response headers and
+    /// trailers the handler adds. Take it before finishing the call with
+    /// one of the methods below; it outlives them.
+    #[must_use]
+    pub fn context(&self) -> Context<'a> {
+        Context::new(self.request, self.meta)
+    }
+
     /// One request, one response.
     ///
     /// # Errors
@@ -715,7 +750,7 @@ impl<'a> Call<'a> {
         let mut requests = Streaming::new(self.body, self.inbound, self.prefill);
         let request = requests.single().await?;
         let reply = handler(request).await?;
-        self.out.send(&reply).await
+        self.out.send(&reply, self.meta).await
     }
 
     /// One request, a stream of responses.
@@ -732,6 +767,7 @@ impl<'a> Call<'a> {
         let request = requests.single().await?;
         let mut sink = Sink {
             out: self.out,
+            meta: self.meta,
             _message: PhantomData,
         };
         handler(request, &mut sink).await
@@ -749,7 +785,7 @@ impl<'a> Call<'a> {
     {
         let mut requests = Streaming::new(self.body, self.inbound, self.prefill);
         let reply = handler(&mut requests).await?;
-        self.out.send(&reply).await
+        self.out.send(&reply, self.meta).await
     }
 
     /// A stream of requests and a stream of responses, independent of each
@@ -766,6 +802,7 @@ impl<'a> Call<'a> {
         let mut requests = Streaming::new(self.body, self.inbound, self.prefill);
         let mut sink = Sink {
             out: self.out,
+            meta: self.meta,
             _message: PhantomData,
         };
         handler(&mut requests, &mut sink).await
