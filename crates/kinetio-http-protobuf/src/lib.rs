@@ -63,6 +63,12 @@ pub trait Message: Default {
         out
     }
 
+    /// The message's full name in the `.proto` files, such as
+    /// `"google.protobuf.Duration"`: what follows the `/` in an `Any`'s
+    /// type URL. Empty for types that have none. kinetio-http-build sets
+    /// it, through `#[proto(name = "...")]` on the struct.
+    const TYPE_NAME: &'static str = "";
+
     /// Whether JSON `null` is a value of this message rather than "not
     /// set". True only for `google.protobuf.Value`.
     const JSON_NULLABLE: bool = false;

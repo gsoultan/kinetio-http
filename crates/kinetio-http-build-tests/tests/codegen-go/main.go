@@ -17,8 +17,12 @@ import (
 
 	"github.com/bufbuild/protocompile"
 	"github.com/bufbuild/protocompile/linker"
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	reflectionpb "google.golang.org/grpc/reflection/grpc_reflection_v1"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/reflect/protodesc"
@@ -182,6 +186,31 @@ func main() {
 	h.echo(ctx, zero, "echo optional zero")
 	h.echo(ctx, h.new("kitchen.Sink"), "echo empty")
 	must(conn.Invoke(ctx, "/kitchen.Kitchen/Ping", &emptypb.Empty{}, &emptypb.Empty{}), "ping")
+
+	// The handler's header and trailers, and an error with a detail.
+	var header, trailer metadata.MD
+	failing := h.new("kitchen.Sink")
+	failing.Set(sink.Fields().ByName("f_string"), protoreflect.ValueOfString("fail"))
+	err = conn.Invoke(ctx, "/kitchen.Kitchen/Echo", failing, h.new("kitchen.Sink"), grpc.Header(&header), grpc.Trailer(&trailer))
+	st := status.Convert(err)
+	if st.Code() != codes.FailedPrecondition || st.Message() != "asked to fail" {
+		fail("failing echo: %v", err)
+	}
+	if details := st.Details(); len(details) != 1 {
+		fail("failing echo details: %v", details)
+	} else if info, ok := details[0].(*errdetails.ErrorInfo); !ok || info.Reason != "FAIL" || info.Domain != "kitchen" {
+		fail("failing echo detail: %v", details[0])
+	}
+	// Nothing was sent before the error, so the response is trailers
+	// only, and the header travels with the trailers.
+	if fmt.Sprint(trailer.Get("x-echo-len"), trailer.Get("x-trailer")) != "[4] [done twice]" {
+		fail("failing echo metadata: %v %v", header, trailer)
+	}
+	header, trailer = nil, nil
+	must(conn.Invoke(ctx, "/kitchen.Kitchen/Echo", zero, h.new("kitchen.Sink"), grpc.Header(&header), grpc.Trailer(&trailer)), "echo metadata")
+	if fmt.Sprint(header.Get("x-echo-len"), trailer.Get("x-trailer")) != "[0] [done twice]" {
+		fail("echo metadata: %v %v", header, trailer)
+	}
 
 	// RouteGuide: the server answers from the request alone.
 	point := func(lat, lng int32) *dynamicpb.Message {

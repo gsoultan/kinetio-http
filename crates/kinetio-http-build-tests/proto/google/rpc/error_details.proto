@@ -1,0 +1,11 @@
+// The one message of google/rpc/error_details.proto the tests use, as
+// googleapis defines it.
+syntax = "proto3";
+
+package google.rpc;
+
+message ErrorInfo {
+  string reason = 1;
+  string domain = 2;
+  map<string, string> metadata = 3;
+}

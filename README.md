@@ -170,7 +170,8 @@ use routeguide::{Feature, Point, RouteGuide, RouteGuideServer};
 struct Guide;
 
 impl RouteGuide for Guide {
-    async fn get_feature(&self, _meta: Request<'_>, p: Point) -> Result<Feature, Status> {
+    async fn get_feature(&self, ctx: Context<'_>, p: Point) -> Result<Feature, Status> {
+        ctx.add_header("x-served-by", "guide")?;
         Ok(Feature { name: "here".into(), location: Some(p) })
     }
     // ... list_features, record_route, route_chat
@@ -187,6 +188,26 @@ that contains itself is boxed. The usual well-known types
 include path. The tests compile the same files with protocompile in Go and
 check that every field type and all four call shapes agree through
 grpc-go.
+
+Each method gets the call's `Context`: the request (it dereferences to
+`Request`, so `ctx.header("authorization")` works), plus `add_header` and
+`add_trailer` for response metadata. Headers go out with the first
+response message; trailers when the call ends, success or not. gRPC and
+gRPC-Web carry them as metadata; Connect as HTTP headers, as `trailer-…`
+headers on unary calls and as the end-of-stream `metadata` on streams.
+
+An error can carry details, messages that say more than a code and a
+string, which clients read back by type:
+
+```rust
+Err(Status::invalid_argument("bad latitude")
+    .with_detail(&ErrorInfo { reason: "OUT_OF_RANGE".into(), ..Default::default() }))
+// on the client
+let info: Option<ErrorInfo> = status.detail();
+```
+
+They travel as `grpc-status-details-bin` (an encoded `google.rpc.Status`)
+over gRPC and gRPC-Web, and in the error's `details` over Connect.
 
 ### Reflection
 
@@ -222,7 +243,7 @@ and no change to the service code:
 * Unary calls as plain HTTP: `POST /package.Service/Method` with an
   `application/json` or `application/proto` body, or `GET` with the
   message in the query string for clients that use it. A failed call is
-  an HTTP status with the error as JSON: `{"code":"not_found","message":"..."}`.
+  an HTTP status with the error as JSON: `{"code":"not_found","message":"...","details":[...]}`.
 * Streams (server, client and bidirectional) in Connect's envelopes,
   `application/connect+json` or `application/connect+proto`, ending with
   the status in a last envelope, so they work over HTTP/1.1 too
@@ -236,7 +257,8 @@ service in the `Routes` (or it carries `connect-protocol-version`), so a
 `Router` behind `fallback` keeps its own JSON endpoints. A unary response
 is written whole, head and body in one write with a `content-length`. The
 tests run connect-go against a kinetio-http server with every call shape, both
-message formats, POST and GET, gzip, HTTP/1.1 and h2c.
+message formats, POST and GET, gzip, HTTP/1.1 and h2c, and check headers,
+trailers and error details on each.
 
 ### Protobuf JSON
 
@@ -255,10 +277,16 @@ integers are strings, `bytes` are base64, enums are their value names, and
 `NaN` and the infinities are strings. `Timestamp` is RFC 3339, `Duration`
 is `"1.5s"`, the wrappers are their bare value, `FieldMask` is a string
 of lowerCamelCase paths, and `Struct`, `Value` and `ListValue` are plain
-JSON. Unknown fields and enum names are skipped, as connect-go does. `Any`
-is written as `{"@type": ..., "value": base64}`, since there is no
-registry of types to expand it with. The same JSON goes over gRPC and
-gRPC-Web as `application/grpc+json`.
+JSON. Unknown fields and enum names are skipped, as connect-go does.
+
+An `Any` is the message it holds plus `@type`, as protojson writes it:
+`{"@type":"type.googleapis.com/kitchen.common.Tag","key":"k"}`, or with
+the JSON form of a well-known type under `value`. That needs the type
+behind the URL, so types are registered once at startup: every type a
+build compiled with the generated `register_types()`, or one at a time
+with `kinetio_http::protobuf::json::register::<T>()`. An `Any` of a type
+that is not registered keeps its bytes, `{"@type": ..., "value": base64}`.
+The same JSON goes over gRPC and gRPC-Web as `application/grpc+json`.
 
 ## TLS
 
