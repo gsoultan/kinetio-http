@@ -6,6 +6,7 @@ use kinetio_http_core::{HeaderList, Method, Request, Response, StatusCode, Versi
 use kinetio_http_service::{BodyReader, ResponseWriter, Service};
 
 use crate::call::{accepts_gzip, Call, Encoding, Format, Inbound, Out, Protocol};
+use crate::context::ResponseMetadata;
 use crate::status::parse_timeout;
 use crate::Status;
 
@@ -230,6 +231,7 @@ impl<L: Dispatch, F> Routes<L, F> {
         req: Request<'_>,
         body: BodyReader,
         out: &mut Out,
+        meta: &ResponseMetadata,
         protocol: Protocol,
         format: Format,
     ) -> Result<(), Status> {
@@ -299,6 +301,7 @@ impl<L: Dispatch, F> Routes<L, F> {
                 connect: protocol.is_connect(),
             },
             prefill,
+            meta,
         };
         let work = self.services.dispatch(service, method, call);
         match deadline {
@@ -392,10 +395,11 @@ impl<L: Dispatch, F: Service> Service for Routes<L, F> {
             return response.respond(StatusCode::HTTP_VERSION_NOT_SUPPORTED, HeaderList::new());
         }
         let mut out = Out::new(response, protocol, format, self.web_cors);
-        let status = match self.run(req, body, &mut out, protocol, format).await {
+        let meta = ResponseMetadata::new();
+        let status = match self.run(req, body, &mut out, &meta, protocol, format).await {
             Ok(()) => Status::ok(),
             Err(status) => status,
         };
-        out.finish(&status).await;
+        out.finish(&status, &meta).await;
     }
 }

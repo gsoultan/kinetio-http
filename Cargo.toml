@@ -18,7 +18,7 @@ categories = ["network-programming", "web-programming::http-server"]
 # TLS and all cryptography; only `kinetio-http-tls` and `kinetio-http-quic` name it.
 # Everything else is written here.
 [workspace.dependencies]
-kinetio = "0.2.0"
+kinetio = "0.3.0"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 # The cryptography library rustls already uses, for the one hash the
 # WebSocket handshake needs.

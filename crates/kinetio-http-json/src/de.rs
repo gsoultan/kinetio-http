@@ -86,7 +86,7 @@ impl std::error::Error for Error {}
 ///
 /// [`crate::FromJson`] implementations call the `parse_*` methods for the
 /// value they expect; nothing is read ahead and no tree is built.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Parser<'a> {
     input: &'a [u8],
     pos: usize,
