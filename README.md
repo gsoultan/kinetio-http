@@ -34,7 +34,7 @@ Run the example with `cargo run --release --example hello`.
 | `http3` | HTTP/3 over QUIC; turns on `tls` | the same |
 
 ```toml
-kinetio-http = { version = "0.1", features = ["tls"] }
+kinetio-http = { version = "0.2", features = ["tls"] }
 ```
 
 Without `tls`, an `https` request fails with `ClientError::Tls` before
