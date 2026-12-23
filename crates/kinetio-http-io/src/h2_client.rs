@@ -205,7 +205,7 @@ impl Http2Client {
         } else {
             None
         };
-        let io = dial(url.host, url.port, tls.as_ref(), limit).await?;
+        let io = dial(url.host, url.port, tls.as_ref(), None, limit).await?;
         let shared = Rc::new(RefCell::new(Shared {
             conn: ClientConnection::new(H2Config::default()),
             streams: Vec::new(),

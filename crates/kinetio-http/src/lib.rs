@@ -66,7 +66,7 @@ pub use router::{routing, MethodRouter, RouteError, Router};
 pub mod client {
     pub use kinetio_http_io::{
         Client, ClientBuilder, ClientConn, ClientError, ClientResponse, ConnError, ConnResponse,
-        Http2Client, Http2Stream, RequestBuilder,
+        Http2Client, Http2Stream, Proxies, Proxy, RequestBuilder,
     };
 }
 pub use kinetio_http_service::{service_fn, Layer, Service, ServiceExt, ServiceFn};

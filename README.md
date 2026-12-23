@@ -366,9 +366,14 @@ retried when that is safe, and every request has a deadline. It reads
 responses, and can ask for and undo gzip. Tested against kinetio-http's own
 server and Go's `net/http`.
 
-It does not follow redirects, speak HTTP/2 or HTTP/3, go through proxies,
-or stream bodies: requests and responses are held in memory, the latter
-up to a limit. For HTTP/2 there is `kinetio_http::client::Http2Client`, one
+Servers can be reached through an HTTP proxy, `https` ones in a `CONNECT`
+tunnel: give the builder `Proxies`, made by hand or by
+`Proxies::from_env()` from `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`. The
+environment is not looked at unasked.
+
+It does not follow redirects, speak HTTP/2 or HTTP/3, or stream bodies:
+requests and responses are held in memory, the latter up to a limit. For
+HTTP/2 there is `kinetio_http::client::Http2Client`, one
 multiplexed connection whose requests are streams written and read as
 they go; the gRPC `Channel` runs on it. Name lookups use the system resolver on kinetio's
 blocking pool.
@@ -383,6 +388,23 @@ counts). An exchange that fails or is dropped part way leaves the
 connection unusable rather than half read, and a failure on a reused
 connection before any of the response arrived is flagged as stale so the
 caller can decide whether its request is safe to repeat.
+
+For a response too large to hold, or one that must end up in a place of
+the caller's, `ClientConn::start` reads the head alone and `read_body`
+then a piece at a time into the caller's buffer, which without TLS and
+chunks the kernel fills directly:
+
+```rust
+let mut conn = ClientConn::connect("files.local", 80, None, limit).await?;
+conn.start(&mut request, false, |name, value| { /* content-length */ }).await?;
+let mut piece = Vec::with_capacity(256 * 1024);
+while timeout(limit, conn.read_body(&mut piece)).await?? > 0 {
+    file.write_all(&piece)?;
+    piece.clear();
+}
+```
+
+`ClientConn::connect_via` makes the connection through a proxy's tunnel.
 
 ## Not built yet
 
