@@ -14,11 +14,12 @@
 use std::io;
 use std::time::Duration;
 
-use kinetio_http_codec::h1::{parse_response_head, ChunkDecoder, ResponseFraming};
+use kinetio_http_codec::h1::{parse_response_head, ChunkDecoder, ResponseFraming, ResponseHead};
 use kinetio_http_core::StatusCode;
 
-use crate::client::{dial, ClientError};
+use crate::client::{dial, fill, ClientError};
 use crate::io::Io;
+use crate::proxy::Proxy;
 use crate::tls::ClientConfig;
 
 /// Least free space in the read buffer before a read.
@@ -99,6 +100,25 @@ pub struct ClientConn {
     usable: bool,
     /// Whether an exchange has completed on this connection.
     used: bool,
+    /// What is still to come of a body that [`ClientConn::start`] left to
+    /// be read in pieces, from `at` in `buf` and then from the socket.
+    rest: Rest,
+    at: usize,
+    /// Whether the connection can be reused after that.
+    keep: bool,
+}
+
+/// The unread part of a body.
+#[derive(Clone, Copy, Debug)]
+enum Rest {
+    /// Nothing: it was read to its end.
+    Done,
+    /// Nobody knows: a read failed or was dropped, or no response is
+    /// being read.
+    Lost,
+    Length(usize),
+    Chunked(ChunkDecoder),
+    UntilClose,
 }
 
 impl std::fmt::Debug for ClientConn {
@@ -124,15 +144,46 @@ impl ClientConn {
         tls: Option<&ClientConfig>,
         timeout: Duration,
     ) -> Result<ClientConn, ClientError> {
-        let io = dial(host, port, tls, timeout).await?;
-        Ok(ClientConn {
+        let io = dial(host, port, tls, None, timeout).await?;
+        Ok(ClientConn::new(io))
+    }
+
+    /// Connect as [`ClientConn::connect`] does, but through a tunnel that
+    /// `proxy` opens with `CONNECT`; `timeout` covers that too. It is the
+    /// proxy that resolves `host`.
+    ///
+    /// Many proxies open tunnels to port 443 only. A plain `http`
+    /// request goes to the proxy itself instead: connect to its
+    /// [`host`](Proxy::host) and [`port`](Proxy::port), put the whole
+    /// URL in the request line, and add its
+    /// [`authorization`](Proxy::authorization).
+    ///
+    /// # Errors
+    /// [`ClientError::Proxy`] if the proxy refuses; otherwise as
+    /// [`ClientConn::connect`].
+    pub async fn connect_via(
+        proxy: &Proxy,
+        host: &str,
+        port: u16,
+        tls: Option<&ClientConfig>,
+        timeout: Duration,
+    ) -> Result<ClientConn, ClientError> {
+        let io = dial(host, port, tls, Some(proxy), timeout).await?;
+        Ok(ClientConn::new(io))
+    }
+
+    fn new(io: Io) -> ClientConn {
+        ClientConn {
             io,
             buf: Vec::with_capacity(MIN_READ),
             chunked: Vec::new(),
             body: None,
             usable: true,
             used: false,
-        })
+            rest: Rest::Lost,
+            at: 0,
+            keep: false,
+        }
     }
 
     /// Whether the connection can carry another exchange.
@@ -175,8 +226,262 @@ impl ClientConn {
         request: &mut Vec<u8>,
         head: bool,
         max_body: usize,
-        mut on_header: impl FnMut(&str, &str),
+        on_header: impl FnMut(&str, &str),
     ) -> Result<ConnResponse, ConnError> {
+        let parsed = self.head(request, head, on_header).await?;
+        let status = Some(parsed.status);
+        let fail = |error| ConnError {
+            error,
+            stale: false,
+            status,
+        };
+        let start = parsed.head_len;
+        let mut reusable = parsed.keep_alive;
+
+        match parsed.framing {
+            ResponseFraming::None => self.body = Some((start, start)),
+            ResponseFraming::Length(n) if n > max_body => {
+                return Err(fail(ClientError::TooLarge));
+            }
+            ResponseFraming::Length(n) => {
+                let end = start.saturating_add(n);
+                while self.buf.len() < end {
+                    if let Err(error) = fill(&self.io, &mut self.buf).await {
+                        return Err(fail(ClientError::Io(error)));
+                    }
+                }
+                // Bytes beyond the response were never asked for.
+                reusable &= self.buf.len() == end;
+                self.body = Some((start, end));
+            }
+            ResponseFraming::Chunked => {
+                let mut decoder = ChunkDecoder::new();
+                let mut at = start;
+                loop {
+                    let budget = max_body
+                        .saturating_add(1)
+                        .saturating_sub(self.chunked.len());
+                    let input = self.buf.get(at..).unwrap_or(&[]);
+                    match decoder.decode(input, &mut self.chunked, budget) {
+                        Ok(used) => at += used,
+                        Err(_) => return Err(fail(ClientError::InvalidResponse)),
+                    }
+                    if self.chunked.len() > max_body {
+                        return Err(fail(ClientError::TooLarge));
+                    }
+                    if decoder.is_done() {
+                        break;
+                    }
+                    // Keep the undecoded tail at the front so the buffer
+                    // does not grow by the size of the whole body.
+                    self.buf.drain(..at);
+                    at = 0;
+                    if let Err(error) = fill(&self.io, &mut self.buf).await {
+                        return Err(fail(ClientError::Io(error)));
+                    }
+                }
+                reusable &= self.buf.len() == at;
+            }
+            ResponseFraming::UntilClose => {
+                reusable = false;
+                loop {
+                    if self.buf.len().saturating_sub(start) > max_body {
+                        return Err(fail(ClientError::TooLarge));
+                    }
+                    if self.buf.capacity() - self.buf.len() < MIN_READ {
+                        self.buf.reserve(MIN_READ);
+                    }
+                    let (result, buf) = self.io.read(std::mem::take(&mut self.buf)).await;
+                    self.buf = buf;
+                    match result {
+                        Ok(0) => break,
+                        Ok(_) => {}
+                        Err(error) => return Err(fail(ClientError::Io(error))),
+                    }
+                }
+                self.body = Some((start, self.buf.len()));
+            }
+        }
+        reusable &= parsed.status != StatusCode::SWITCHING_PROTOCOLS;
+        self.usable = reusable;
+        self.used = true;
+        Ok(ConnResponse {
+            status: parsed.status,
+            reusable,
+        })
+    }
+
+    /// Send `request`, a complete HTTP/1.1 request, and read the response
+    /// as far as its body, which [`ClientConn::read_body`] then reads
+    /// piece by piece. This is the way to read a body too large to hold
+    /// in memory, to have it go where the caller wants it, or to put a
+    /// time limit on each piece rather than on the whole.
+    ///
+    /// The arguments are those of [`ClientConn::round_trip`], and so is
+    /// what becomes of the request buffer. The connection can carry
+    /// another exchange only once the body has been read to its end, so
+    /// [`ConnResponse::reusable`] is true here only for a response
+    /// without one; ask [`ClientConn::is_reusable`] afterwards. To
+    /// abandon a body, drop the connection.
+    ///
+    /// # Errors
+    /// As [`ClientConn::round_trip`], but never
+    /// [`ClientError::TooLarge`].
+    pub async fn start(
+        &mut self,
+        request: &mut Vec<u8>,
+        head: bool,
+        on_header: impl FnMut(&str, &str),
+    ) -> Result<ConnResponse, ConnError> {
+        let parsed = self.head(request, head, on_header).await?;
+        self.at = parsed.head_len;
+        self.keep = parsed.keep_alive && parsed.status != StatusCode::SWITCHING_PROTOCOLS;
+        match parsed.framing {
+            ResponseFraming::None | ResponseFraming::Length(0) => self.finish(),
+            ResponseFraming::Length(n) => self.rest = Rest::Length(n),
+            ResponseFraming::Chunked => self.rest = Rest::Chunked(ChunkDecoder::new()),
+            ResponseFraming::UntilClose => {
+                self.keep = false;
+                self.rest = Rest::UntilClose;
+            }
+        }
+        Ok(ConnResponse {
+            status: parsed.status,
+            reusable: self.usable,
+        })
+    }
+
+    /// Read some of the body that [`ClientConn::start`] left, as much as
+    /// has arrived, and append it to `out`. Returns how many bytes that
+    /// was; zero means that the body has ended, properly.
+    ///
+    /// `out` grows no further than its capacity, unless that is used up,
+    /// so a caller that wants a body of a known length in one place gives
+    /// a buffer of that capacity until it is full. Without TLS and
+    /// chunks, the kernel writes the bytes straight into it.
+    ///
+    /// The buffer is lent to the socket and handed back, also on an
+    /// error, when it may hold bytes beyond those counted; a future that
+    /// is dropped takes it along, and leaves the connection unusable.
+    ///
+    /// # Errors
+    /// [`ClientError::Io`] or [`ClientError::InvalidResponse`], after
+    /// which the connection is unusable;
+    /// [`ClientError::InvalidRequest`] if there is no body to read
+    /// because no response was started or an earlier read failed.
+    pub async fn read_body(&mut self, out: &mut Vec<u8>) -> Result<usize, ClientError> {
+        // Lost until this read is done, in case it is dropped.
+        let rest = std::mem::replace(&mut self.rest, Rest::Lost);
+        match rest {
+            Rest::Done => {
+                self.rest = Rest::Done;
+                return Ok(0);
+            }
+            Rest::Lost => {
+                return Err(ClientError::InvalidRequest("there is no body to read"));
+            }
+            _ => {}
+        }
+        if out.capacity() == out.len() {
+            out.reserve(MIN_READ);
+        }
+        let before = out.len();
+        let room = out.capacity() - before;
+        let left = match rest {
+            Rest::Chunked(decoder) => return self.read_chunks(decoder, out, room).await,
+            Rest::Length(left) => Some(left),
+            _ => None,
+        };
+        let want = left.unwrap_or(usize::MAX).min(room);
+        if self.at == self.buf.len() {
+            self.buf.clear();
+            self.at = 0;
+            // A read of a few bytes costs as much as one of many, so
+            // small ones are made through the buffer.
+            let worth_it = want >= MIN_READ || Some(want) == left;
+            let read = if worth_it && !self.io.is_tls() {
+                let (read, lent) = self.io.read(std::mem::take(out)).await;
+                *out = lent;
+                read
+            } else {
+                self.buf.reserve(MIN_READ);
+                let (read, lent) = self.io.read(std::mem::take(&mut self.buf)).await;
+                self.buf = lent;
+                read
+            };
+            if read.map_err(ClientError::Io)? == 0 {
+                if left.is_some() {
+                    return Err(ClientError::Io(io::ErrorKind::UnexpectedEof.into()));
+                }
+                self.finish();
+                return Ok(0);
+            }
+        }
+        let have = self.buf.get(self.at..).unwrap_or(&[]);
+        let piece = have.get(..want.min(have.len())).unwrap_or(&[]);
+        out.extend_from_slice(piece);
+        self.at += piece.len();
+        let mut n = out.len() - before;
+        if n > want {
+            // Bytes beyond the response were never asked for.
+            out.truncate(before + want);
+            n = want;
+            self.keep = false;
+        }
+        match left {
+            Some(left) if left == n => self.finish(),
+            Some(left) => self.rest = Rest::Length(left - n),
+            None => self.rest = Rest::UntilClose,
+        }
+        Ok(n)
+    }
+
+    async fn read_chunks(
+        &mut self,
+        mut decoder: ChunkDecoder,
+        out: &mut Vec<u8>,
+        room: usize,
+    ) -> Result<usize, ClientError> {
+        let before = out.len();
+        loop {
+            let input = self.buf.get(self.at..).unwrap_or(&[]);
+            let used = decoder
+                .decode(input, out, room)
+                .map_err(|_| ClientError::InvalidResponse)?;
+            self.at += used;
+            if decoder.is_done() {
+                self.finish();
+                return Ok(out.len() - before);
+            }
+            if out.len() > before {
+                self.rest = Rest::Chunked(decoder);
+                return Ok(out.len() - before);
+            }
+            // Keep what was not decoded, a piece of a line, at the front.
+            self.buf.drain(..self.at);
+            self.at = 0;
+            fill(&self.io, &mut self.buf)
+                .await
+                .map_err(ClientError::Io)?;
+        }
+    }
+
+    /// The body was read to its end.
+    fn finish(&mut self) {
+        self.rest = Rest::Done;
+        // Bytes beyond the response were never asked for.
+        self.usable = self.keep && self.at == self.buf.len();
+        self.used = true;
+    }
+
+    /// Send a request and read the response's head, which is left at the
+    /// front of the buffer.
+    async fn head(
+        &mut self,
+        request: &mut Vec<u8>,
+        head: bool,
+        mut on_header: impl FnMut(&str, &str),
+    ) -> Result<ResponseHead, ConnError> {
         if !self.usable {
             return Err(ConnError {
                 error: ClientError::InvalidRequest("the connection is no longer usable"),
@@ -187,6 +492,7 @@ impl ClientConn {
         // Unusable until this exchange finishes: a future dropped part way
         // leaves it so.
         self.usable = false;
+        self.rest = Rest::Lost;
         self.body = None;
         self.chunked.clear();
         self.buf.clear();
@@ -230,104 +536,14 @@ impl ClientConn {
         };
         // Once more, now that it is known to be the final head, for the
         // caller's headers. Parsing a head is cheap next to a round trip.
-        let status = Some(parsed.status);
         if parse_response_head(&self.buf, MAX_HEAD, head, &mut on_header).is_err() {
             return Err(fail(ClientError::InvalidResponse, true, None));
         }
-        let start = parsed.head_len;
-        let mut reusable = parsed.keep_alive;
-
-        match parsed.framing {
-            ResponseFraming::None => self.body = Some((start, start)),
-            ResponseFraming::Length(n) if n > max_body => {
-                return Err(fail(ClientError::TooLarge, true, status));
-            }
-            ResponseFraming::Length(n) => {
-                let end = start.saturating_add(n);
-                while self.buf.len() < end {
-                    if let Err(error) = fill(&self.io, &mut self.buf).await {
-                        return Err(fail(ClientError::Io(error), true, status));
-                    }
-                }
-                // Bytes beyond the response were never asked for.
-                reusable &= self.buf.len() == end;
-                self.body = Some((start, end));
-            }
-            ResponseFraming::Chunked => {
-                let mut decoder = ChunkDecoder::new();
-                let mut at = start;
-                loop {
-                    let budget = max_body
-                        .saturating_add(1)
-                        .saturating_sub(self.chunked.len());
-                    let input = self.buf.get(at..).unwrap_or(&[]);
-                    match decoder.decode(input, &mut self.chunked, budget) {
-                        Ok(used) => at += used,
-                        Err(_) => return Err(fail(ClientError::InvalidResponse, true, status)),
-                    }
-                    if self.chunked.len() > max_body {
-                        return Err(fail(ClientError::TooLarge, true, status));
-                    }
-                    if decoder.is_done() {
-                        break;
-                    }
-                    // Keep the undecoded tail at the front so the buffer
-                    // does not grow by the size of the whole body.
-                    self.buf.drain(..at);
-                    at = 0;
-                    if let Err(error) = fill(&self.io, &mut self.buf).await {
-                        return Err(fail(ClientError::Io(error), true, status));
-                    }
-                }
-                reusable &= self.buf.len() == at;
-            }
-            ResponseFraming::UntilClose => {
-                reusable = false;
-                loop {
-                    if self.buf.len().saturating_sub(start) > max_body {
-                        return Err(fail(ClientError::TooLarge, true, status));
-                    }
-                    if self.buf.capacity() - self.buf.len() < MIN_READ {
-                        self.buf.reserve(MIN_READ);
-                    }
-                    let (result, buf) = self.io.read(std::mem::take(&mut self.buf)).await;
-                    self.buf = buf;
-                    match result {
-                        Ok(0) => break,
-                        Ok(_) => {}
-                        Err(error) => return Err(fail(ClientError::Io(error), true, status)),
-                    }
-                }
-                self.body = Some((start, self.buf.len()));
-            }
-        }
-        reusable &= parsed.status != StatusCode::SWITCHING_PROTOCOLS;
-        self.usable = reusable;
-        self.used = true;
-        Ok(ConnResponse {
-            status: parsed.status,
-            reusable,
-        })
+        Ok(parsed)
     }
 
     /// Close the connection, sending TLS's `close_notify` first.
     pub async fn close(self) {
         self.io.close().await;
-    }
-}
-
-/// Read more of the response into `buf`. The end of the connection is an
-/// error here: the response is not complete.
-async fn fill(io: &Io, buf: &mut Vec<u8>) -> io::Result<()> {
-    let mut chunk = std::mem::take(buf);
-    if chunk.capacity() - chunk.len() < MIN_READ {
-        chunk.reserve(MIN_READ);
-    }
-    let (result, chunk) = io.read(chunk).await;
-    *buf = chunk;
-    match result {
-        Ok(0) => Err(io::ErrorKind::UnexpectedEof.into()),
-        Ok(_) => Ok(()),
-        Err(error) => Err(error),
     }
 }
