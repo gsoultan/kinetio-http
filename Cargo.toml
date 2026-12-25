@@ -20,7 +20,7 @@ categories = ["network-programming", "web-programming::http-server"]
 # third-party crates, which CI checks.
 # Everything else is written here.
 [workspace.dependencies]
-kinetio = "0.3.2"
+kinetio = "0.3.3"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 kinetio-http-core = { path = "crates/kinetio-http-core", version = "0.2.2" }
 kinetio-http-codec = { path = "crates/kinetio-http-codec", version = "0.2.2" }

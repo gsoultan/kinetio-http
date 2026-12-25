@@ -1911,7 +1911,9 @@ impl Connection {
             let Some(send) = stream.send.as_mut().filter(|send| send.reset.is_none()) else {
                 continue;
             };
-            let max = room(out) - frame::STREAM_OVERHEAD;
+            // Fill the datagram to the last byte: datagrams of one size can
+            // go to the kernel together.
+            let max = room(out) - frame::stream_overhead(id, send.buf.next_offset());
             let fresh_from = send.buf.sent();
             let connection_window = self.peer_max_data - self.data_sent;
             let limit = send.max.min(fresh_from + connection_window);

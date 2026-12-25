@@ -282,6 +282,11 @@ impl SendBuf {
         self.data.extend(bytes);
     }
 
+    /// The offset of the range that [`SendBuf::next_range`] would return.
+    pub(crate) fn next_offset(&self) -> u64 {
+        self.lost.first().map_or(self.sent, |(start, _)| start)
+    }
+
     /// The next range to transmit, at most `max` bytes: lost bytes first,
     /// then new ones up to offset `limit` (flow control). Returns the
     /// offset and length, and marks them sent.
