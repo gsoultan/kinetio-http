@@ -215,6 +215,16 @@ impl std::fmt::Display for RouteError {
 
 impl std::error::Error for RouteError {}
 
+/// Whether two path segments are equal.
+///
+/// The empty segment, which is what `/` has, is not passed on to `memcmp`:
+/// an empty string may point nowhere, and on x86-64 with AVX-512 glibc reads
+/// it with a masked load, which the processor handles hundreds of cycles
+/// slower when the address is not mapped.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && (a.is_empty() || a == b)
+}
+
 #[derive(Default)]
 struct Node {
     statics: Vec<(Box<str>, Node)>,
@@ -347,7 +357,7 @@ impl Node {
             None => (rest, None),
         };
         for (text, child) in &self.statics {
-            if &**text == segment {
+            if same(text, segment) {
                 if let Some(found) = child.find(tail, params) {
                     return Some(found);
                 }

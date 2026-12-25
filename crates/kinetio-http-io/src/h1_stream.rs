@@ -89,7 +89,11 @@ pub(crate) async fn serve<S: Service>(
     // Written before anything else can be, so that it cannot land in the
     // middle of the response.
     if expect_continue && framing != BodyFraming::None && rest.is_empty() {
-        stream.write_all(CONTINUE).await.0.ok()?;
+        kinetio::time::timeout(mode.write_timeout, stream.write_all(CONTINUE))
+            .await
+            .ok()?
+            .0
+            .ok()?;
     }
 
     let (reader, writer, transport) = exchange();

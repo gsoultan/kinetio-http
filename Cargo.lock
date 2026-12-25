@@ -167,6 +167,7 @@ dependencies = [
  "kinetio-http-codec",
  "kinetio-http-core",
  "kinetio-http-quic",
+ "rustls",
 ]
 
 [[package]]

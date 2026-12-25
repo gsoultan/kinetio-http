@@ -173,6 +173,10 @@ pub struct Json<T>(pub T);
 
 impl<T: ToJson> IntoResponse for Json<T> {
     fn into_response(self) -> Response {
-        Response::json(kinetio_http_json::to_vec(&self.0))
+        // The connection gives the buffer back once it is sent.
+        let mut out = kinetio_http_core::pool::take();
+        out.reserve(kinetio_http_core::pool::MIN_CAPACITY);
+        self.0.write_json(&mut out);
+        Response::json(out)
     }
 }

@@ -1,6 +1,6 @@
-use kinetio_http_core::{is_token_byte, is_value_byte, HeaderIndex, Method, StatusCode, Version};
+use kinetio_http_core::{is_token_byte, HeaderIndex, Method, StatusCode, Version};
 
-use super::find_crlf;
+use super::scan::{find_byte, find_crlf, find_head_end, find_non_value, find_non_visible};
 
 /// The most header lines one request may carry.
 pub const MAX_HEADERS: usize = 64;
@@ -134,7 +134,7 @@ pub fn parse_head(
 
     let window_end = buf.len().min(start.saturating_add(limits.max_head));
     let window = buf.get(start..window_end).unwrap_or(&[]);
-    let Some(rel_end) = window.windows(4).position(|w| w == b"\r\n\r\n") else {
+    let Some(rel_end) = find_head_end(window, 0) else {
         return if window.len() >= limits.max_head {
             Err(ParseError::HeadTooLarge)
         } else {
@@ -146,12 +146,11 @@ pub fn parse_head(
     // Request line.
     let line_end = find_crlf(buf, start).ok_or(ParseError::Malformed)?;
     let line = buf.get(start..line_end).ok_or(ParseError::Malformed)?;
-    let mut parts = line.split(|&b| b == b' ');
-    let (Some(method), Some(target), Some(version), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
+    let (method, rest) = split_at_space(line)?;
+    let (target, version) = split_at_space(rest)?;
+    if version.contains(&b' ') {
         return Err(ParseError::Malformed);
-    };
+    }
 
     if method.is_empty() || !method.iter().copied().all(is_token_byte) {
         return Err(ParseError::Malformed);
@@ -184,25 +183,28 @@ pub fn parse_head(
     let mut expect_continue = false;
 
     loop {
-        let end = find_crlf(buf, pos).ok_or(ParseError::Malformed)?;
-        if end == pos {
+        let rest = buf.get(pos..).ok_or(ParseError::Malformed)?;
+        if rest.starts_with(b"\r\n") {
             break;
         }
-        let line = buf.get(pos..end).ok_or(ParseError::Malformed)?;
-        let colon = line
+        // The name ends at the first byte that cannot be part of one, and
+        // that must be the colon. An empty name, whitespace before the
+        // colon and a folded line (leading whitespace) all fail here.
+        let colon = rest
             .iter()
-            .position(|&b| b == b':')
+            .position(|&b| !TOKEN.get(usize::from(b)).copied().unwrap_or(false))
+            .filter(|&at| at > 0 && rest.get(at) == Some(&b':'))
             .ok_or(ParseError::Malformed)?;
-        let (name, rest) = line.split_at(colon);
-        // An empty name, whitespace before the colon, or a folded line
-        // (leading whitespace) all fail the token check.
-        if name.is_empty() || !name.iter().copied().all(is_token_byte) {
+        let (name, rest) = rest.split_at(colon);
+        let rest = rest.get(1..).unwrap_or(&[]);
+        // Likewise the value ends at the first control character, and
+        // that must be the line's CRLF.
+        let len = find_non_value(rest).ok_or(ParseError::Malformed)?;
+        let (raw, after) = rest.split_at(len);
+        if !after.starts_with(b"\r\n") {
             return Err(ParseError::Malformed);
         }
-        let raw = rest.get(1..).unwrap_or(&[]);
-        if !raw.iter().copied().all(is_value_byte) {
-            return Err(ParseError::Malformed);
-        }
+        let end = pos + colon + 1 + len;
         let lead = raw.iter().take_while(|&&b| is_ows(b)).count();
         let trail = raw
             .iter()
@@ -298,6 +300,29 @@ pub fn parse_head(
     }))
 }
 
+/// [`is_token_byte`] as a table.
+static TOKEN: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut b = 0u8;
+    loop {
+        #[allow(clippy::indexing_slicing)] // Evaluated at compile time.
+        {
+            table[b as usize] = is_token_byte(b);
+        }
+        if b == u8::MAX {
+            break table;
+        }
+        b += 1;
+    }
+};
+
+/// The parts of `line` before and after its first space.
+fn split_at_space(line: &[u8]) -> Result<(&[u8], &[u8]), ParseError> {
+    let at = find_byte(line, b' ').ok_or(ParseError::Malformed)?;
+    let (before, after) = line.split_at(at);
+    Ok((before, after.get(1..).unwrap_or(&[])))
+}
+
 const fn is_ows(b: u8) -> bool {
     b == b' ' || b == b'\t'
 }
@@ -309,7 +334,7 @@ fn offset(n: usize) -> Result<u32, ParseError> {
 /// Validate the request target and reduce it to origin-form (`/path?query`).
 /// `at` is the offset of `target` in the buffer.
 fn origin_form(target: &[u8], at: usize, method: Method) -> Result<(usize, usize), ParseError> {
-    if target.is_empty() || !target.iter().all(|&b| (0x21..=0x7e).contains(&b)) {
+    if target.is_empty() || find_non_visible(target).is_some() {
         return Err(ParseError::Malformed);
     }
     let end = at + target.len();

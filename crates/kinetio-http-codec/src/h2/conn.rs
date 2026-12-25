@@ -1198,6 +1198,9 @@ impl Connection {
         if let Some(req) = stream.req {
             self.recycle(req);
         }
+        if let Some(sent) = stream.out {
+            sent.body.recycle();
+        }
         kinetio_http_core::pool::give(stream.sbuf);
         kinetio_http_core::pool::give(stream.inbox);
         if notify && stream.delivered && !stream.closed_local {

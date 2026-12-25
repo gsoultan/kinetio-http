@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
 
 use crate::{is_token_byte, is_value_byte, StatusCode};
 
@@ -39,6 +40,18 @@ impl Body {
     }
 }
 
+impl Body {
+    /// Give the body's memory, if it owns any, back to [`pool`](crate::pool)
+    /// once it has been sent.
+    pub fn recycle(self) {
+        if let Body::Owned(bytes) = self {
+            if bytes.capacity() >= crate::pool::MIN_CAPACITY {
+                crate::pool::give(bytes);
+            }
+        }
+    }
+}
+
 impl From<&'static str> for Body {
     fn from(s: &'static str) -> Body {
         Body::Static(s.as_bytes())
@@ -75,29 +88,31 @@ impl std::error::Error for InvalidHeader {}
 
 type Pair = (Cow<'static, str>, Cow<'static, str>);
 
-const EMPTY_PAIR: Pair = (Cow::Borrowed(""), Cow::Borrowed(""));
+/// Header lists kept per thread, and the largest worth keeping.
+const KEEP_LISTS: usize = 256;
+const KEEP_LIST_CAPACITY: usize = 64;
 
-/// Response headers. The first [`HeaderList::INLINE`] live inside the
-/// response, so typical responses allocate nothing for headers.
-#[derive(Clone, Debug)]
+thread_local! {
+    /// The storage of dropped header lists, for the next ones.
+    static LISTS: RefCell<Vec<Vec<Pair>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Response headers. Their storage is reused from a per-thread pool, so
+/// after warmup a response allocates nothing for its headers, and moving a
+/// response from the handler to the connection copies a few words.
+#[derive(Debug)]
 pub struct HeaderList {
-    inline: [Pair; HeaderList::INLINE],
-    len: usize,
-    overflow: Vec<Pair>,
+    pairs: Vec<Pair>,
 }
 
 impl HeaderList {
-    /// Headers stored without allocating.
+    /// Headers a new list has room for.
     pub const INLINE: usize = 6;
 
     /// No headers.
     #[must_use]
     pub const fn new() -> HeaderList {
-        HeaderList {
-            inline: [EMPTY_PAIR; HeaderList::INLINE],
-            len: 0,
-            overflow: Vec::new(),
-        }
+        HeaderList { pairs: Vec::new() }
     }
 
     /// Append a header after validating it.
@@ -115,26 +130,31 @@ impl HeaderList {
         if !name_ok || !value_ok {
             return Err(InvalidHeader);
         }
-        match self.inline.get_mut(self.len) {
-            Some(slot) => {
-                *slot = (name, value);
-                self.len += 1;
-            }
-            None => self.overflow.push((name, value)),
-        }
+        self.push((name, value));
         Ok(())
+    }
+
+    fn push(&mut self, pair: Pair) {
+        if self.pairs.capacity() == 0 {
+            self.pairs = LISTS
+                .try_with(|lists| lists.try_borrow_mut().ok().and_then(|mut l| l.pop()))
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| Vec::with_capacity(HeaderList::INLINE));
+        }
+        self.pairs.push(pair);
     }
 
     /// Number of headers.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.len + self.overflow.len()
+        self.pairs.len()
     }
 
     /// Whether there are no headers.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.pairs.is_empty()
     }
 
     /// The first value of header `name` (case-insensitive).
@@ -147,11 +167,34 @@ impl HeaderList {
 
     /// Iterate over `(name, value)` pairs in insertion order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.inline
-            .iter()
-            .take(self.len)
-            .chain(self.overflow.iter())
-            .map(|(n, v)| (n.as_ref(), v.as_ref()))
+        self.pairs.iter().map(|(n, v)| (n.as_ref(), v.as_ref()))
+    }
+}
+
+impl Clone for HeaderList {
+    fn clone(&self) -> HeaderList {
+        let mut list = HeaderList::new();
+        for pair in &self.pairs {
+            list.push(pair.clone());
+        }
+        list
+    }
+}
+
+impl Drop for HeaderList {
+    fn drop(&mut self) {
+        if self.pairs.capacity() == 0 || self.pairs.capacity() > KEEP_LIST_CAPACITY {
+            return;
+        }
+        let mut pairs = std::mem::take(&mut self.pairs);
+        pairs.clear();
+        let _ = LISTS.try_with(|lists| {
+            if let Ok(mut lists) = lists.try_borrow_mut() {
+                if lists.len() < KEEP_LISTS {
+                    lists.push(pairs);
+                }
+            }
+        });
     }
 }
 
@@ -185,17 +228,45 @@ impl Response {
 
     /// `200 OK` with a `text/plain` body.
     pub fn text(body: impl Into<Body>) -> Response {
-        Response::new(StatusCode::OK)
-            .header("content-type", "text/plain; charset=utf-8")
-            .body(body)
+        Response::with_type("text/plain; charset=utf-8", body.into())
+    }
+
+    /// `200 OK` with a `text/plain` body formatted into a reused buffer,
+    /// so that, unlike returning `format!(..)`, it allocates nothing after
+    /// warmup.
+    ///
+    /// ```
+    /// use kinetio_http_core::Response;
+    ///
+    /// let name = "ada";
+    /// let response = Response::text_fmt(format_args!("Hello, {name}!"));
+    /// assert_eq!(response.body_ref().as_bytes(), b"Hello, ada!");
+    /// ```
+    pub fn text_fmt(args: std::fmt::Arguments<'_>) -> Response {
+        let mut body = crate::pool::take();
+        body.reserve(crate::pool::MIN_CAPACITY);
+        // Writing to a `Vec` fails only if a `Display` inside `args` does.
+        if std::io::Write::write_fmt(&mut body, args).is_err() {
+            return Response::new(StatusCode::INTERNAL_SERVER_ERROR);
+        }
+        Response::text(body)
+    }
+
+    /// `content_type` must be a valid header value.
+    fn with_type(content_type: &'static str, body: Body) -> Response {
+        let mut headers = HeaderList::new();
+        headers.push((Cow::Borrowed("content-type"), Cow::Borrowed(content_type)));
+        Response {
+            status: StatusCode::OK,
+            headers,
+            body,
+        }
     }
 
     /// `200 OK` with an `application/json` body. The bytes are sent as
     /// given; they are not checked to be JSON.
     pub fn json(body: impl Into<Body>) -> Response {
-        Response::new(StatusCode::OK)
-            .header("content-type", "application/json")
-            .body(body)
+        Response::with_type("application/json", body.into())
     }
 
     /// Replace the status.
@@ -340,7 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn headers_overflow_inline_storage() {
+    fn headers_keep_their_order_and_reuse_storage() {
         let mut r = Response::new(StatusCode::OK);
         for _ in 0..10 {
             r = r.header("x-n", "v");
@@ -348,6 +419,13 @@ mod tests {
         assert_eq!(r.headers().len(), 10);
         assert_eq!(r.headers().iter().count(), 10);
         assert_eq!(r.headers().get("X-N"), Some("v"));
+        let copy = r.clone();
+        let at = r.headers.pairs.as_ptr();
+        drop(r);
+        assert_eq!(copy.headers().len(), 10);
+        let next = Response::text("hi");
+        assert_eq!(next.headers.pairs.as_ptr(), at);
+        assert_eq!(next.headers().len(), 1);
     }
 
     #[test]

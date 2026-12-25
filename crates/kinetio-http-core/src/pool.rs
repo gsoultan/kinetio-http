@@ -13,6 +13,10 @@ const KEEP: usize = 256;
 /// Buffers larger than this are freed rather than kept.
 const MAX_CAPACITY: usize = 64 * 1024;
 
+/// The room to ask for in a buffer that a response body is written to.
+/// Bodies with less than this are not worth keeping for the next response.
+pub const MIN_CAPACITY: usize = 128;
+
 thread_local! {
     static POOL: RefCell<Vec<Vec<u8>>> = const { RefCell::new(Vec::new()) };
 }
@@ -21,7 +25,7 @@ thread_local! {
 /// with no capacity (which allocates only when written to).
 #[must_use]
 pub fn take() -> Vec<u8> {
-    POOL.try_with(|pool| pool.borrow_mut().pop())
+    POOL.try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
         .ok()
         .flatten()
         .unwrap_or_default()
