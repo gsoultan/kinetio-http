@@ -35,7 +35,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal
+      - run: rustup toolchain install # version and components: rust-toolchain.toml
       - name: Check the tag matches the workspace version
         if: github.ref_type == 'tag'
         run: |
