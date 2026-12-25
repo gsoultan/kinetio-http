@@ -9,13 +9,20 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use kinetio::net::{TcpListener, UdpSocket};
+use kinetio::net::TcpListener;
+#[cfg(feature = "http3")]
+use kinetio::net::UdpSocket;
 use kinetio_http_service::Service;
-
+#[cfg(feature = "tls")]
 use kinetio_http_tls::ServerConfig as TlsConfig;
 
 use crate::conn;
 use crate::io::Io;
+
+/// Without TLS no value of this exists, and every connection is plain.
+#[cfg(not(feature = "tls"))]
+#[derive(Debug)]
+enum TlsConfig {}
 
 /// How often an accept loop checks its [`Shutdown`] handle.
 const SHUTDOWN_POLL: Duration = Duration::from_millis(100);
@@ -109,6 +116,7 @@ pub struct Server {
     config: Config,
     shutdown: Option<Shutdown>,
     tls: Option<Arc<TlsConfig>>,
+    #[cfg(feature = "http3")]
     http3: bool,
 }
 
@@ -128,6 +136,7 @@ impl Server {
             config: Config::default(),
             shutdown: None,
             tls: None,
+            #[cfg(feature = "http3")]
             http3: false,
         })
     }
@@ -147,6 +156,7 @@ impl Server {
     /// Serve TLS 1.3 with this certificate and key. Set the
     /// configuration's ALPN protocols to `h2` and `http/1.1` so that
     /// clients can choose HTTP/2.
+    #[cfg(feature = "tls")]
     pub fn with_tls(mut self, tls: Arc<TlsConfig>) -> Server {
         self.tls = Some(tls);
         self
@@ -159,6 +169,7 @@ impl Server {
     /// yet share one UDP port between cores. Browsers move to HTTP/3
     /// when a response over TCP carries an `alt-svc` header naming it,
     /// such as `h3=":443"`.
+    #[cfg(feature = "http3")]
     pub fn with_http3(mut self) -> Server {
         self.http3 = true;
         self
@@ -187,8 +198,10 @@ impl Server {
             config,
             shutdown,
             tls,
+            #[cfg(feature = "http3")]
             http3,
         } = self;
+        #[cfg(feature = "http3")]
         if http3 && tls.is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -202,6 +215,7 @@ impl Server {
             .run(move |core| async move {
                 let listener = TcpListener::bind_reuseport(addr)?;
                 let service = Rc::new(make_service(core));
+                #[cfg(feature = "http3")]
                 let quic = match tls {
                     Some(tls) if http3 && core == 0 => {
                         let socket = UdpSocket::bind(addr)?;
@@ -216,12 +230,15 @@ impl Server {
                     _ => None,
                 };
                 accept_loop(listener, service, config, tls.clone(), shutdown.clone()).await?;
+                #[cfg(feature = "http3")]
                 match quic {
                     Some(quic) => quic
                         .await
                         .unwrap_or_else(|_| Err(io::Error::other("the HTTP/3 task failed"))),
                     None => Ok(()),
                 }
+                #[cfg(not(feature = "http3"))]
+                Ok(())
             })?;
         results.into_iter().collect()
     }
@@ -251,6 +268,7 @@ where
 ///
 /// # Errors
 /// Currently never; accept failures are retried after a short pause.
+#[cfg(feature = "tls")]
 pub async fn serve_tls_on<S>(
     listener: TcpListener,
     service: S,
@@ -311,6 +329,9 @@ where
                 drop(kinetio::spawn(async move {
                     let io = match tls {
                         None => Io::Plain(stream),
+                        #[cfg(not(feature = "tls"))]
+                        Some(tls) => match *tls {},
+                        #[cfg(feature = "tls")]
                         Some(tls) => match Io::tls(stream, &tls) {
                             Ok(io) => io,
                             // Without random numbers there can be no

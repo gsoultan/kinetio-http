@@ -9,8 +9,19 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - run: rustup toolchain install # version and components: rust-toolchain.toml
       - run: cargo fmt --all --check
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
-      - run: cargo test --workspace --release
+      - name: The default build has no third-party crates
+        run: |
+          tree=$(cargo tree --locked -p kinetio-http -e normal,build --target all --prefix none --format '{p}')
+          if grep -vE '^kinetio(-[a-z0-9-]+)? v' <<< "$tree"; then
+            echo "::error::the crates above are in kinetio-http's default build"
+            exit 1
+          fi
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo clippy -p kinetio-http --all-targets -- -D warnings
+      - run: cargo clippy -p kinetio-http --all-targets --features tls -- -D warnings
+      - run: cargo test --workspace --all-features
+      - run: cargo test -p kinetio-http
+      - run: cargo test -p kinetio-http --features tls
+      - run: cargo test --workspace --all-features --release

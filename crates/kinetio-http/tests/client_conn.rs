@@ -9,6 +9,7 @@
     clippy::indexing_slicing
 )]
 
+#[cfg(feature = "tls")]
 mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -17,14 +18,9 @@ use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
-use common::{fixture, TestServer};
-use kinetio_http::client::{ClientConn, ClientError};
-use kinetio_http::routing::post;
-use kinetio_http::tls::ClientConfig;
-use kinetio_http::{Config, Request, Router};
+use kinetio_http::client::{Client, ClientConn, ClientError, Proxies, Proxy};
 
 thread_local! {
     /// Set on the client's thread only: the scripted servers run on
@@ -186,6 +182,285 @@ fn reuses_one_connection_and_allocates_nothing_once_warm() {
         assert_eq!(after - before, 0, "900 warm exchanges allocated");
         // The request is handed back intact, capacity and all.
         assert_eq!(req, request("hello"));
+    });
+}
+
+#[test]
+fn a_body_is_read_in_pieces_without_allocating() {
+    let addr = server(
+        vec![
+            b"HTTP/1.1 206 Partial Content\r\ncontent-length: 10\r\n\r\n0123456789",
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nabc\r\nA;x\r\n0123456789\r\n0\r\nx: y\r\n\r\n",
+            b"HTTP/1.1 204 No Content\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n",
+        ],
+        usize::MAX,
+    );
+    let want: [&[u8]; 4] = [b"0123456789", b"abc0123456789", b"", b""];
+    run(async {
+        let mut conn = ClientConn::connect("127.0.0.1", addr.port(), None, TIMEOUT)
+            .await
+            .unwrap();
+        assert!(conn.read_body(&mut Vec::new()).await.is_err());
+        let mut req = request("hello");
+        let mut all = Vec::with_capacity(64);
+        // Four bytes at a time, then in a buffer with room for all.
+        let mut piece = Vec::with_capacity(4);
+        let room = piece.capacity();
+        for turn in 0..40 {
+            if turn == 8 {
+                TRACKED.set(true);
+            }
+            all.clear();
+            let response = conn.start(&mut req, false, |_, _| {}).await.unwrap();
+            let want = want[turn % 4];
+            assert_eq!(response.reusable, want.is_empty());
+            loop {
+                assert_eq!(conn.is_reusable(), all.len() == want.len());
+                let n = if turn % 8 < 4 {
+                    piece.clear();
+                    let n = conn.read_body(&mut piece).await.unwrap();
+                    assert!(n == piece.len() && n <= room);
+                    all.extend_from_slice(&piece);
+                    n
+                } else {
+                    conn.read_body(&mut all).await.unwrap()
+                };
+                if n == 0 {
+                    break;
+                }
+                // The end of the chunks may take another read to see.
+                if all.len() == want.len() && !conn.is_reusable() {
+                    assert_eq!(conn.read_body(&mut all).await.unwrap(), 0);
+                }
+            }
+            assert_eq!(all, want);
+        }
+        TRACKED.set(false);
+        assert_eq!(ALLOCATIONS.load(Ordering::Relaxed), 0);
+        // Whole again, on the same connection.
+        conn.round_trip(&mut req, false, 1024, |_, _| {})
+            .await
+            .unwrap();
+        assert_eq!(conn.body(), b"0123456789");
+    });
+}
+
+#[test]
+fn a_large_body_goes_where_the_caller_says() {
+    let body: Vec<u8> = (0..3_000_000u32)
+        .map(|i| (i.wrapping_mul(i) >> 7) as u8)
+        .collect();
+    let mut reply =
+        format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len()).into_bytes();
+    reply.extend_from_slice(&body);
+    let addr = server(vec![reply.leak()], usize::MAX);
+    run(async {
+        let mut conn = ClientConn::connect("127.0.0.1", addr.port(), None, TIMEOUT)
+            .await
+            .unwrap();
+        for _ in 0..3 {
+            let mut all = Vec::with_capacity(body.len());
+            let place = all.as_ptr();
+            conn.start(&mut request("x"), false, |_, _| {})
+                .await
+                .unwrap();
+            while conn.read_body(&mut all).await.unwrap() > 0 {}
+            assert!(all == body && all.as_ptr() == place && conn.is_reusable());
+        }
+    });
+}
+
+#[test]
+fn a_body_that_fails_part_way_leaves_the_connection_unusable() {
+    for (reply, good, error) in [
+        (
+            &b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nab"[..],
+            &b"ab"[..],
+            true,
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nab\r\n",
+            b"ab",
+            true,
+        ),
+        (
+            b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n2\r\nabc\r\n",
+            b"ab",
+            true,
+        ),
+        // Until the end, and more than was asked for: no error, but the
+        // connection is not used again.
+        (b"HTTP/1.1 200 OK\r\n\r\nab", b"ab", false),
+        (
+            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nabHTTP/1.1 200 OK\r\n\r\n",
+            b"ab",
+            false,
+        ),
+    ] {
+        let addr = server(vec![reply], 1);
+        run(async {
+            let mut conn = ClientConn::connect("127.0.0.1", addr.port(), None, TIMEOUT)
+                .await
+                .unwrap();
+            conn.start(&mut request("x"), false, |_, _| {})
+                .await
+                .unwrap();
+            let mut all = Vec::with_capacity(64);
+            let end = loop {
+                match conn.read_body(&mut all).await {
+                    Ok(0) => break Ok(()),
+                    Ok(_) => {}
+                    Err(e) => break Err(e),
+                }
+            };
+            assert_eq!(all, good);
+            assert_eq!(end.is_err(), error, "{end:?}");
+            if error {
+                assert!(conn.read_body(&mut all).await.is_err());
+                assert!(!conn.is_reusable());
+            }
+        });
+    }
+}
+
+#[test]
+fn a_dropped_read_leaves_the_connection_unusable() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        read_request(&mut socket, &mut Vec::new());
+        let _ = socket.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\nab");
+        std::thread::sleep(Duration::from_secs(3));
+    });
+    run(async {
+        let mut conn = ClientConn::connect("127.0.0.1", addr.port(), None, TIMEOUT)
+            .await
+            .unwrap();
+        conn.start(&mut request("x"), false, |_, _| {})
+            .await
+            .unwrap();
+        let mut all = Vec::with_capacity(64);
+        while all.len() < 2 {
+            conn.read_body(&mut all).await.unwrap();
+        }
+        let short = Duration::from_millis(100);
+        let read = kinetio::time::timeout(short, conn.read_body(&mut all)).await;
+        assert!(read.is_err());
+        assert!(!conn.is_reusable());
+        assert!(conn.read_body(&mut all).await.is_err());
+        assert!(conn
+            .start(&mut request("x"), false, |_, _| {})
+            .await
+            .is_err());
+    });
+}
+
+/// A proxy that opens tunnels to `to`, whatever host is named, for those
+/// who say `user:pass`, and answers plain requests itself.
+fn proxy(to: SocketAddr) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for client in listener.incoming().map_while(Result::ok) {
+            std::thread::spawn(move || {
+                let mut client = client;
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    if client.read(&mut byte).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8(head).unwrap();
+                if !head.contains("proxy-authorization: Basic dXNlcjpwYXNz\r\n") {
+                    let _ = client.write_all(b"HTTP/1.1 407 No\r\ncontent-length: 2\r\n\r\nno");
+                    return;
+                }
+                if head.starts_with("GET http://far.test/x?y HTTP/1.1\r\nhost: far.test\r\n") {
+                    let _ = client.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nplain");
+                    return;
+                }
+                assert!(
+                    head.starts_with("CONNECT localhost:443 HTTP/1.1\r\nhost: localhost:443\r\n")
+                        || head.starts_with("CONNECT far.test:"),
+                    "{head}"
+                );
+                let server = TcpStream::connect(to).unwrap();
+                client.write_all(b"HTTP/1.1 200 Connected\r\n\r\n").unwrap();
+                let (mut a, mut b) = (client.try_clone().unwrap(), server.try_clone().unwrap());
+                std::thread::spawn(move || std::io::copy(&mut a, &mut b));
+                let (mut a, mut b) = (client, server);
+                let _ = std::io::copy(&mut b, &mut a);
+            });
+        }
+    });
+    addr
+}
+
+#[test]
+fn through_a_proxy() {
+    let behind = server(
+        vec![b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"],
+        usize::MAX,
+    );
+    let addr = proxy(behind);
+    let known = Proxy::parse(&format!("http://user:pass@{addr}")).unwrap();
+    let unknown = Proxy::parse(&addr.to_string()).unwrap();
+    run(async {
+        let mut conn = ClientConn::connect_via(&known, "far.test", 80, None, TIMEOUT)
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            conn.round_trip(&mut request("x"), false, 64, |_, _| {})
+                .await
+                .unwrap();
+            assert_eq!(conn.body(), b"ok");
+        }
+        let refused = ClientConn::connect_via(&unknown, "far.test", 80, None, TIMEOUT).await;
+        assert!(
+            matches!(&refused, Err(ClientError::Proxy(status)) if status.as_u16() == 407),
+            "{refused:?}"
+        );
+        // One that goes silent, one that is no proxy, and one that says
+        // more than it should.
+        for (reply, slow) in [
+            (&b""[..], true),
+            (b"220 smtp ready\r\n\r\n", false),
+            (b"HTTP/1.1 200 OK\r\n\r\nhello", false),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let bad = Proxy::parse(&listener.local_addr().unwrap().to_string()).unwrap();
+            std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                read_request(&mut socket, &mut Vec::new());
+                let _ = socket.write_all(reply);
+                std::thread::sleep(Duration::from_secs(2));
+            });
+            let limit = Duration::from_millis(300);
+            let failed = ClientConn::connect_via(&bad, "far.test", 80, None, limit).await;
+            match failed {
+                Err(ClientError::TimedOut) => assert!(slow),
+                Err(ClientError::InvalidResponse) => assert!(!slow),
+                other => panic!("{other:?}"),
+            }
+        }
+        // The other client: a plain request is handed over whole.
+        let client = Client::builder()
+            .proxies(Proxies::all(known).except("near.test"))
+            .build();
+        for _ in 0..2 {
+            let response = client.get("http://far.test/x?y").send().await.unwrap();
+            assert_eq!(response.body(), b"plain");
+        }
+        // This machine is reached directly. (The first server is busy with
+        // its first connection.)
+        let near = server(vec![b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok"], 1);
+        let url = format!("http://{near}/");
+        let response = client.get(&url).send().await.unwrap();
+        assert_eq!(response.body(), b"ok");
     });
 }
 
@@ -361,14 +636,22 @@ fn connect_failures() {
 }
 
 #[test]
+#[cfg(feature = "tls")]
 fn over_tls() {
+    use std::sync::Arc;
+
+    use common::{fixture, TestServer};
+    use kinetio_http::routing::post;
+    use kinetio_http::tls::ClientConfig;
+    use kinetio_http::{Config, Request, Router};
+
     let chain = std::fs::read_to_string(fixture("chain.pem")).unwrap();
     let key = std::fs::read_to_string(fixture("pkcs8.pem")).unwrap();
     let tls = kinetio_http::tls::ServerConfig::from_pem(&chain, &key)
         .unwrap()
         .alpn(&[b"http/1.1"])
         .unwrap();
-    let server = TestServer::start_with(Config::default(), Some(Arc::new(tls)), || {
+    let server = TestServer::start_with(Config::default(), Arc::new(tls), || {
         Router::new().route("/echo", post(async |req: Request<'_>| req.body().to_vec()))
     });
     let port = server.addr.port();
@@ -385,6 +668,23 @@ fn over_tls() {
                 .unwrap();
             assert_eq!(response.status.as_u16(), 200);
             assert_eq!(conn.body(), body.as_bytes());
+        }
+        conn.close().await;
+
+        // In a tunnel, and the body in pieces that fit the buffer.
+        let through = Proxy::parse(&format!("user:pass@{}", proxy(server.addr))).unwrap();
+        let mut conn = ClientConn::connect_via(&through, "localhost", 443, Some(&trusted), TIMEOUT)
+            .await
+            .unwrap();
+        let body = "0123456789abcdef".repeat(10_000);
+        for _ in 0..2 {
+            let mut all = Vec::with_capacity(body.len());
+            let place = all.as_ptr();
+            conn.start(&mut request(&body), false, |_, _| {})
+                .await
+                .unwrap();
+            while conn.read_body(&mut all).await.unwrap() > 0 {}
+            assert!(all == body.as_bytes() && all.as_ptr() == place);
         }
         conn.close().await;
 

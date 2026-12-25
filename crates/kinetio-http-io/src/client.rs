@@ -16,9 +16,10 @@ use kinetio_http_codec::h1::{
     encode_request_head, parse_response_head, ChunkDecoder, ResponseFraming, Url,
 };
 use kinetio_http_core::{HeaderList, Method, StatusCode, Version};
-use kinetio_http_tls::ClientConfig;
 
 use crate::io::Io;
+use crate::proxy::{Proxies, Proxy};
+use crate::tls::{self, ClientConfig};
 
 /// Least free space in a read buffer before a read.
 const MIN_READ: usize = 16 * 1024;
@@ -35,8 +36,11 @@ pub enum ClientError {
     /// No connection could be made.
     Connect(io::Error),
     /// The TLS handshake failed: most often a certificate that is not
-    /// trusted or does not name the host.
+    /// trusted or does not name the host. Without the `tls` feature,
+    /// every `https` request fails with this.
     Tls(io::Error),
+    /// The proxy would not connect to the server, and answered this.
+    Proxy(StatusCode),
     /// The connection failed while the request was under way.
     Io(io::Error),
     /// The whole exchange took longer than the client's timeout.
@@ -57,6 +61,9 @@ impl std::fmt::Display for ClientError {
             ClientError::Resolve(error) => write!(f, "could not resolve host: {error}"),
             ClientError::Connect(error) => write!(f, "could not connect: {error}"),
             ClientError::Tls(error) => write!(f, "TLS handshake failed: {error}"),
+            ClientError::Proxy(status) => {
+                write!(f, "the proxy refused with status {}", status.as_u16())
+            }
             ClientError::Io(error) => write!(f, "connection failed: {error}"),
             ClientError::TimedOut => f.write_str("request timed out"),
             ClientError::InvalidResponse => f.write_str("invalid response"),
@@ -144,6 +151,7 @@ pub struct ClientBuilder {
     max_head: usize,
     gzip: bool,
     tls: Option<ClientConfig>,
+    proxies: Proxies,
 }
 
 impl ClientBuilder {
@@ -190,8 +198,16 @@ impl ClientBuilder {
 
     /// Trust these roots for `https`, instead of the operating system's,
     /// which are otherwise loaded on the first `https` request.
+    #[cfg(feature = "tls")]
     pub fn tls(mut self, config: ClientConfig) -> ClientBuilder {
         self.tls = Some(config);
+        self
+    }
+
+    /// Reach servers through these proxies. Default none;
+    /// [`Proxies::from_env`] takes them from the environment.
+    pub fn proxies(mut self, proxies: Proxies) -> ClientBuilder {
+        self.proxies = proxies;
         self
     }
 
@@ -282,6 +298,7 @@ impl Client {
             max_response: 16 * 1024 * 1024,
             max_head: 64 * 1024,
             gzip: false,
+            proxies: Proxies::none(),
             tls: None,
         }
     }
@@ -352,13 +369,12 @@ impl Client {
     }
 
     fn tls_config(&self) -> Result<ClientConfig, ClientError> {
-        let mut tls = self.inner.tls.borrow_mut();
-        if let Some(config) = tls.as_ref() {
+        let mut cached = self.inner.tls.borrow_mut();
+        if let Some(config) = cached.as_ref() {
             return Ok(config.clone());
         }
-        let config = ClientConfig::system()
-            .map_err(|error| ClientError::Tls(io::Error::new(io::ErrorKind::NotFound, error)))?;
-        *tls = Some(config.clone());
+        let config = tls::system()?;
+        *cached = Some(config.clone());
         Ok(config)
     }
 
@@ -368,41 +384,29 @@ impl Client {
         } else {
             None
         };
-        dial(
-            url.host,
-            url.port,
-            tls.as_ref(),
-            self.inner.settings.connect_timeout,
-        )
-        .await
+        let settings = &self.inner.settings;
+        let limit = settings.connect_timeout;
+        match settings.proxies.proxy_for(url.secure, url.host, url.port) {
+            // Plain requests are handed to the proxy, not tunnelled.
+            Some(proxy) if !url.secure => dial(proxy.host(), proxy.port(), None, None, limit).await,
+            proxy => dial(url.host, url.port, tls.as_ref(), proxy, limit).await,
+        }
     }
 }
 
-/// Connect to `host` on `port`, over TLS when `tls` is given, within
-/// `limit`.
+/// Connect to `host` on `port`, over TLS when `tls` is given and in a
+/// tunnel through `proxy` when that is, within `limit`.
 pub(crate) async fn dial(
     host: &str,
     port: u16,
     tls: Option<&ClientConfig>,
+    proxy: Option<&Proxy>,
     limit: Duration,
 ) -> Result<Io, ClientError> {
-    let addrs = match host.parse::<IpAddr>() {
-        Ok(ip) => vec![SocketAddr::new(ip, port)],
-        Err(_) => {
-            // Name lookups block, so they go to the blocking pool.
-            let target = (host.to_owned(), port);
-            let found = kinetio::spawn_blocking(move || {
-                target.to_socket_addrs().map(Iterator::collect::<Vec<_>>)
-            })
-            .await;
-            match found {
-                Ok(addrs) if !addrs.is_empty() => addrs,
-                Ok(_) => return Err(ClientError::Resolve(io::ErrorKind::NotFound.into())),
-                Err(error) => return Err(ClientError::Resolve(error)),
-            }
-        }
-    };
     let connect = async {
+        let (first_host, first_port) =
+            proxy.map_or((host, port), |proxy| (proxy.host(), proxy.port()));
+        let addrs = resolve(first_host, first_port).await?;
         // A name may resolve to addresses the server does not listen
         // on, `localhost` to `::1` before `127.0.0.1` for one: try
         // each in turn.
@@ -419,8 +423,23 @@ pub(crate) async fn dial(
         }
         let tcp = connected.ok_or(ClientError::Connect(last))?;
         let _ = tcp.set_nodelay(true);
+        let tcp = match proxy {
+            None => tcp,
+            Some(proxy) => {
+                let io = Io::Plain(tcp);
+                proxy.tunnel(&io, host, port).await?;
+                match io {
+                    Io::Plain(tcp) => tcp,
+                    #[cfg(feature = "tls")]
+                    Io::Tls(_) => return Err(ClientError::InvalidResponse),
+                }
+            }
+        };
         match tls {
             None => Ok(Io::Plain(tcp)),
+            #[cfg(not(feature = "tls"))]
+            Some(config) => config.absent(),
+            #[cfg(feature = "tls")]
             Some(config) => Io::tls_client(tcp, config, host)
                 .await
                 .map_err(ClientError::Tls),
@@ -429,6 +448,23 @@ pub(crate) async fn dial(
     kinetio::time::timeout(limit, connect)
         .await
         .unwrap_or(Err(ClientError::TimedOut))
+}
+
+/// The addresses of `host`.
+async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, ClientError> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    // Name lookups block, so they go to the blocking pool.
+    let target = (host.to_owned(), port);
+    let found =
+        kinetio::spawn_blocking(move || target.to_socket_addrs().map(Iterator::collect::<Vec<_>>))
+            .await;
+    match found {
+        Ok(addrs) if !addrs.is_empty() => Ok(addrs),
+        Ok(_) => Err(ClientError::Resolve(io::ErrorKind::NotFound.into())),
+        Err(error) => Err(ClientError::Resolve(error)),
+    }
 }
 
 /// A request being put together. Nothing is sent until
@@ -496,11 +532,19 @@ impl RequestBuilder {
         if settings.gzip && headers.get("accept-encoding").is_none() {
             let _ = headers.insert("accept-encoding", "gzip");
         }
+        let authority = url.authority();
+        // A proxy is told the whole URL of a plain request.
+        let proxy = settings.proxies.proxy_for(url.secure, url.host, url.port);
+        let proxy = proxy.filter(|_| !url.secure);
+        let whole = proxy.map(|_| format!("http://{authority}{}", url.target));
+        if let Some(value) = proxy.and_then(Proxy::authorization) {
+            let _ = headers.insert("proxy-authorization", value.to_owned());
+        }
         encode_request_head(
             &mut head,
             self.method,
-            url.target,
-            &url.authority(),
+            whole.as_deref().unwrap_or(url.target),
+            &authority,
             &headers,
             self.body.len(),
         );
@@ -689,7 +733,7 @@ async fn exchange(
 
 /// Read more of the response into `buf`. The end of the connection is
 /// an error here: the response is not complete.
-async fn fill(io: &Io, buf: &mut Vec<u8>) -> io::Result<()> {
+pub(crate) async fn fill(io: &Io, buf: &mut Vec<u8>) -> io::Result<()> {
     let mut chunk = std::mem::take(buf);
     if chunk.capacity() - chunk.len() < MIN_READ {
         chunk.reserve(MIN_READ);

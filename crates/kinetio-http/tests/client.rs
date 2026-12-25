@@ -15,7 +15,6 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::time::Duration;
 
 use common::{fixture, TestServer};
@@ -23,6 +22,7 @@ use kinetio_http::client::{Client, ClientError};
 use kinetio_http::layer::Compression;
 use kinetio_http::routing::{get, post, stream};
 use kinetio_http::stream::{BodyReader, ResponseWriter};
+#[cfg(feature = "tls")]
 use kinetio_http::tls::ClientConfig;
 use kinetio_http::{Config, Method, Request, Response, Router, ServiceExt, StatusCode};
 
@@ -32,11 +32,13 @@ fn run<F: Future>(future: F) -> F::Output {
 }
 
 /// Trust the test certificate authority that issued `chain.pem`.
+#[cfg(feature = "tls")]
 fn trusted() -> ClientConfig {
     ClientConfig::with_roots_pem(&std::fs::read_to_string(fixture("ca.pem")).unwrap()).unwrap()
 }
 
 /// Serve `app` over TLS with a certificate issued by the test authority.
+#[cfg(feature = "tls")]
 fn start_tls() -> TestServer {
     let chain = std::fs::read_to_string(fixture("chain.pem")).unwrap();
     let key = std::fs::read_to_string(fixture("pkcs8.pem")).unwrap();
@@ -44,7 +46,7 @@ fn start_tls() -> TestServer {
         .unwrap()
         .alpn(&[b"http/1.1"])
         .unwrap();
-    TestServer::start_with(Config::default(), Some(Arc::new(tls)), app)
+    TestServer::start_with(Config::default(), std::sync::Arc::new(tls), app)
 }
 
 fn app() -> Router {
@@ -161,6 +163,7 @@ fn talks_to_tachyon_and_reuses_connections() {
 }
 
 #[test]
+#[cfg(feature = "tls")]
 fn tls_to_tachyon() {
     let server = start_tls();
     let port = server.addr.port();
@@ -238,11 +241,17 @@ fn talks_to_go() {
     let plain = plain.to_owned();
 
     run(async {
-        let client = Client::builder().tls(trusted()).build();
-        for base in [
-            format!("http://{plain}"),
-            format!("https://localhost:{secure_port}"),
-        ] {
+        let client = Client::builder();
+        #[cfg(feature = "tls")]
+        let client = client.tls(trusted());
+        let client = client.build();
+        let mut servers = vec![format!("http://{plain}")];
+        if cfg!(feature = "tls") {
+            servers.push(format!("https://localhost:{secure_port}"));
+        }
+        // One connection to each, and one from the gzip client below.
+        let connections = (servers.len() + 1).to_string();
+        for base in servers {
             let hello = client
                 .get(&format!("{base}/hello?x=1"))
                 .send()
@@ -287,7 +296,7 @@ fn talks_to_go() {
             .send()
             .await
             .unwrap();
-        assert_eq!(count.text(), Some("3"), "plain, TLS and the gzip client");
+        assert_eq!(count.text(), Some(connections.as_str()));
     });
     drop(child.stdin.take());
     child.wait().unwrap();
@@ -455,4 +464,29 @@ fn requests_that_cannot_be_sent() {
             "{unknown:?}"
         );
     });
+}
+
+/// Without TLS compiled in, `https` fails with an error that says so, and
+/// nothing is sent.
+#[cfg(not(feature = "tls"))]
+#[test]
+fn https_needs_the_tls_feature() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("https://{}/", listener.local_addr().unwrap());
+    run(async {
+        let http1 = Client::new().get(&url).send().await.err();
+        let http2 = kinetio_http::client::Http2Client::connect(&url, None)
+            .await
+            .err();
+        for error in [http1, http2] {
+            let Some(ClientError::Tls(error)) = error else {
+                panic!("{error:?}");
+            };
+            assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+            assert!(error.to_string().contains("`tls` feature"), "{error}");
+        }
+    });
+    let nobody = listener.accept().map(drop).unwrap_err();
+    assert_eq!(nobody.kind(), std::io::ErrorKind::WouldBlock);
 }

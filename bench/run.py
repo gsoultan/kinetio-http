@@ -6,7 +6,8 @@
 
 Suites:
 
-* http1: kinetio-http against axum (hyper) and Go's net/http over HTTP/1.1, with the closed-loop
+* http1: kinetio-http against hyper and axum, each on kinetio and on tokio,
+  and Go's net/http, over HTTP/1.1, with the closed-loop
   load generator in src/bin/load.rs.
 * h2: kinetio-http against axum (hyper) and Go's net/http over cleartext HTTP/2, with h2load.
 * grpc: kinetio-http's gRPC server against tonic and grpc-go, unary helloworld.Greeter,
@@ -44,7 +45,11 @@ GRPC_PATH = "/helloworld.Greeter/SayHello"
 
 SUITES = {
     "http1": {
-        "servers": [("kinetio-http", "kinetio-http-server", 18080), ("axum", "axum-server", 18081),
+        "servers": [("kinetio-http", "kinetio-http-server", 18080),
+                    ("hyper on kinetio", "hyper-server", 18083, {"RUNTIME": "kinetio"}),
+                    ("axum on kinetio", "axum-server", 18084, {"RUNTIME": "kinetio"}),
+                    ("hyper on tokio", "hyper-server", 18085),
+                    ("axum on tokio", "axum-server", 18081),
                     ("go net/http", "go-http-server", 18082)],
         # (label, path, connections, streams per connection)
         # For http1 the streams column is the pipelining depth.
@@ -52,7 +57,7 @@ SUITES = {
         + [("/", "/", 64, 16), ("/", "/", 512, 16)],
     },
     "h2": {
-        "servers": [("kinetio-http", "kinetio-http-server", 18080), ("axum", "axum-server", 18081),
+        "servers": [("kinetio-http", "kinetio-http-server", 18080), ("axum on tokio", "axum-server", 18081),
                     ("go net/http", "go-http-server", 18082)],
         "cases": [("/", "/", 1, 1), ("/", "/", 64, 1), ("/", "/", 64, 10),
                   ("/", "/", 512, 1), ("/json", "/json", 64, 10)],
@@ -187,6 +192,12 @@ def main():
     parser.add_argument("--allocs", action="store_true")
     parser.add_argument("--servers", default="",
                         help="comma-separated server names to run (default: all)")
+    parser.add_argument("--rounds", type=int, default=1,
+                        help="runs per case, taken in turn; the table shows the "
+                             "run with the median requests/s, and the range")
+    parser.add_argument("--depth1", action="store_true",
+                        help="leave out the cases with more than one stream or "
+                             "pipelined request per connection")
     parser.add_argument("--no-spin-variant", action="store_true",
                         help="also run kinetio-http with idle polling off (idle_spin = 0)")
     args = parser.parse_args()
@@ -198,23 +209,36 @@ def main():
         print("| Case | Connections | Streams | Server | Requests/s | p50 | p99 "
               f"| Server CPU per request | Peak memory |{extra}")
         print("|---|---|---|---|---|---|---|---|---|" + ("---|" if args.allocs else ""))
-        servers = [(name, binary, port, {}) for name, binary, port in spec["servers"]
+        servers = [(name, binary, port, env[0] if env else {})
+                   for name, binary, port, *env in spec["servers"]
                    if not args.servers or name in args.servers.split(",")]
         if args.no_spin_variant:
-            name, binary, port = spec["servers"][0]
+            name, binary, port = spec["servers"][0][:3]
             servers.insert(1, (f"{name}, idle_spin 0", binary, port,
                                {"TACHYON_IDLE_SPIN_US": "0"}))
         for label, path, connections, streams in spec["cases"]:
-            for name, binary, port, env in servers:
-                r = run_case(suite, binary, port, path, connections, streams,
-                             args.seconds, False, env)
+            if args.depth1 and streams != 1:
+                continue
+            # One round of every server, then the next round, so that a slow
+            # spell of the machine does not land on one server.
+            runs = [[] for _ in servers]
+            for _ in range(args.rounds):
+                for (_, binary, port, env), results in zip(servers, runs):
+                    results.append(run_case(suite, binary, port, path, connections,
+                                            streams, args.seconds, False, env))
+            for (name, binary, port, env), results in zip(servers, runs):
+                results.sort(key=lambda r: r["rps"])
+                r = results[len(results) // 2]
+                spread = ""
+                if args.rounds > 1:
+                    spread = f" ({results[0]['rps'] / 1e3:.0f}k to {results[-1]['rps'] / 1e3:.0f}k)"
                 cell = ""
                 if args.allocs:
                     a = run_case(suite, binary, port, path, connections, streams,
                                  max(2, args.seconds // 3), True, env)
                     cell = f" {a['allocs']:.2f} |"
                 print(f"| `{label}` | {connections} | {streams} | {name} "
-                      f"| {int(r['rps']):,} | {r['p50']} µs | {r['p99']} µs "
+                      f"| {int(r['rps']):,}{spread} | {r['p50']} µs | {r['p99']} µs "
                       f"| {r['cpu_us']:.2f} µs | {r['rss']:.1f} MB |{cell}",
                       flush=True)
 

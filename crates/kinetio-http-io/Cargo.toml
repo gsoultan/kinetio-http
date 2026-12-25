@@ -11,15 +11,23 @@ readme.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = []
+tls = ["dep:kinetio-http-tls"]
+http3 = ["tls", "dep:kinetio-http-quic", "dep:kinetio-http-h3"]
+
 [dependencies]
 kinetio-http-core.workspace = true
 kinetio-http-codec.workspace = true
 kinetio-http-compress.workspace = true
 kinetio-http-service.workspace = true
-kinetio-http-tls.workspace = true
-kinetio-http-quic.workspace = true
-kinetio-http-h3.workspace = true
+kinetio-http-tls = { workspace = true, optional = true }
+kinetio-http-quic = { workspace = true, optional = true }
+kinetio-http-h3 = { workspace = true, optional = true }
 kinetio.workspace = true
+
+[package.metadata.docs.rs]
+all-features = true
 
 [lints]
 workspace = true
