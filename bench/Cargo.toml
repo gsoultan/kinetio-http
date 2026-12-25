@@ -18,7 +18,7 @@ required-features = ["http3"]
 
 [dependencies]
 kinetio-http = { path = "../crates/kinetio-http" }
-kinetio = { version = "0.3.2", features = ["hyper"] }
+kinetio = { version = "0.3.3", features = ["hyper"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "json"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
@@ -39,7 +39,3 @@ codegen-units = 1
 panic = "unwind"
 
 [workspace]
-
-# As in the workspace above, until kinetio is released.
-[patch.crates-io]
-kinetio = { git = "https://github.com/gsoultan/kinetio", rev = "7c9450bf19457d481aab836d20fc6d4791ceab3f" }
