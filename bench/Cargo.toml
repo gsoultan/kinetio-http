@@ -9,7 +9,7 @@ publish = false
 
 [dependencies]
 kinetio-http = { path = "../crates/kinetio-http" }
-kinetio = { version = "0.3.0", features = ["hyper"] }
+kinetio = { version = "0.3.2", features = ["hyper"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "json"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }

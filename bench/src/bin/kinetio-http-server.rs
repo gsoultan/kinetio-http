@@ -31,9 +31,13 @@ fn main() -> std::io::Result<()> {
     {
         config.idle_spin = std::time::Duration::from_micros(us);
     }
-    Server::bind(("127.0.0.1", port))?
+    // BENCH_ADDR serves another interface, for load through a virtual one.
+    let host = std::env::var("BENCH_ADDR").unwrap_or_else(|_| "127.0.0.1".into());
+    Server::bind((host.as_str(), port))?
         .config(config)
         .workers(workers)
+        // KINETIO_STEER=1 gives each connection to the CPU it arrives on.
+        .steer_by_cpu(std::env::var_os("KINETIO_STEER").is_some())
         .serve(|_core| {
             Router::new()
                 .route("/", get(async |_: Request<'_>| "Hello, World!"))
