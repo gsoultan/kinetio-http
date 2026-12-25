@@ -235,6 +235,36 @@ taken in turn. The tables above are older and were not run again.
 * A `Json` response no longer allocates. `/hello/bench` still allocates
   once, in the handler's own `format!`; `Response::text_fmt` avoids it.
 
+### http1: connections steered by CPU
+
+`Server::steer_by_cpu(true)` against the default, which spreads connections
+by a hash. kinetio 0.3.2, `/` without pipelining, one second per run, the
+median of 7 runs taken in turn (lowest and highest in brackets), each on a
+port of its own.
+
+| Where packets arrive | Connections | Hash | Steered | Server CPU per request | steered |
+|---|---|---|---|---|---|
+| On the CPU of the client, which the server shares (4 cores, loopback) | 64 | 278,791 (257k to 290k) | 702,537 (620k to 752k) | 7.23 µs | 2.93 µs |
+| the same | 512 | 267,575 (235k to 294k) | 497,820 (356k to 625k) | 6.37 µs | 3.43 µs |
+| Spread over the server's 2 CPUs | 64 | 201,905 (185k to 239k) | 238,744 (217k to 263k) | 9.08 µs | 7.12 µs |
+| the same | 512 | 169,050 (141k to 186k) | 191,536 (175k to 207k) | 9.74 µs | 8.54 µs |
+| All on one of the server's 2 CPUs | 64 | 244,325 (199k to 269k) | 125,611 (90k to 144k) | 6.90 µs | 7.55 µs |
+| On CPUs the server does not use | 64 | 324,357 (295k to 346k) | 327,761 (255k to 348k) | 5.92 µs | 5.93 µs |
+
+* The first case is the best there is: client and server take turns on one
+  CPU and nothing crosses to another. Clients pinned to CPUs on the same
+  machine come close to it.
+* The second and third stand in for a network card with several receive
+  queues and with one, using a virtual interface (veth) and receive packet
+  steering (`rps_cpus`). No real card was measured. The load generator had
+  the other two CPUs, and may be what limits the second case.
+* So it is off by default: it gained about 15% where the queues match the
+  cores and halved the throughput where they do not.
+
+To repeat them, `KINETIO_STEER=1` turns it on in `kinetio-http-server`,
+`BENCH_ADDR` sets its address, and `LOAD_SPIN_US=0` stops the load generator
+polling, which it did in the first two rows.
+
 ## What the numbers say
 
 * kinetio-http serves more requests per second than every competitor in

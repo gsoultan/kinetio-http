@@ -106,9 +106,17 @@ fn main() {
         std::thread::sleep(Duration::from_secs(seconds));
         STOP.store(true, Ordering::Relaxed);
     });
+    // LOAD_SPIN_US=0 keeps an idle thread from polling, for when it shares
+    // its CPU with the server.
+    let spin = std::env::var("LOAD_SPIN_US")
+        .ok()
+        .and_then(|us| us.parse().ok())
+        .unwrap_or(50);
+    let spin = Duration::from_micros(spin);
     let started = Instant::now();
     kinetio::Builder::new()
         .workers(threads)
+        .spin(spin)
         .run(move |core| async move {
             // Spread the connections over the cores.
             let share = connections / threads + usize::from(core < connections % threads);

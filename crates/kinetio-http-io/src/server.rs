@@ -116,6 +116,7 @@ pub struct Server {
     config: Config,
     shutdown: Option<Shutdown>,
     tls: Option<Arc<TlsConfig>>,
+    steer: bool,
     #[cfg(feature = "http3")]
     http3: bool,
 }
@@ -136,6 +137,7 @@ impl Server {
             config: Config::default(),
             shutdown: None,
             tls: None,
+            steer: false,
             #[cfg(feature = "http3")]
             http3: false,
         })
@@ -175,6 +177,24 @@ impl Server {
         self
     }
 
+    /// Give each connection to the core whose CPU receives its packets,
+    /// instead of to one chosen by a hash of its addresses. Off by default.
+    ///
+    /// It saves handing every request from one CPU to another, but only if
+    /// the network card spreads its receive queues over the CPUs the
+    /// server runs on. **It does harm if it does not:** when all packets
+    /// arrive on one CPU, that core gets every connection. Look at
+    /// `/proc/interrupts` first, and measure.
+    ///
+    /// Connections received on a CPU that no core runs on are spread by
+    /// the hash. Leave this off while another process serves the same port,
+    /// as in a rolling restart. It does nothing for HTTP/3, on systems
+    /// other than Linux, or with more workers than CPUs.
+    pub fn steer_by_cpu(mut self, steer: bool) -> Server {
+        self.steer = steer;
+        self
+    }
+
     /// Stop the server when `shutdown` is triggered.
     pub fn with_shutdown(mut self, shutdown: Shutdown) -> Server {
         self.shutdown = Some(shutdown);
@@ -185,7 +205,8 @@ impl Server {
     /// that core's thread, so the service it returns need not be `Send`.
     ///
     /// # Errors
-    /// If a runtime cannot start or a listener cannot bind, or HTTP/3 was
+    /// If a runtime cannot start or a listener cannot bind, the kernel
+    /// refuses the program behind [`Server::steer_by_cpu`], or HTTP/3 was
     /// asked for without a certificate.
     pub fn serve<F, S>(self, make_service: F) -> io::Result<()>
     where
@@ -198,6 +219,7 @@ impl Server {
             config,
             shutdown,
             tls,
+            steer,
             #[cfg(feature = "http3")]
             http3,
         } = self;
@@ -208,39 +230,78 @@ impl Server {
                 "HTTP/3 needs the certificate given to with_tls",
             ));
         }
-        let (make_service, shutdown, tls) = (&make_service, &shutdown, &tls);
-        let results = kinetio::Builder::new()
+        let builder = kinetio::Builder::new()
             .workers(workers)
-            .spin(config.idle_spin)
-            .run(move |core| async move {
-                let listener = TcpListener::bind_reuseport(addr)?;
-                let service = Rc::new(make_service(core));
-                #[cfg(feature = "http3")]
-                let quic = match tls {
-                    Some(tls) if http3 && core == 0 => {
-                        let socket = UdpSocket::bind(addr)?;
-                        Some(kinetio::spawn(crate::h3::serve_shared(
-                            socket,
-                            service.clone(),
-                            config,
-                            tls.clone(),
-                            shutdown.clone(),
-                        )))
-                    }
-                    _ => None,
-                };
-                accept_loop(listener, service, config, tls.clone(), shutdown.clone()).await?;
-                #[cfg(feature = "http3")]
-                match quic {
-                    Some(quic) => quic
-                        .await
-                        .unwrap_or_else(|_| Err(io::Error::other("the HTTP/3 task failed"))),
-                    None => Ok(()),
+            .spin(config.idle_spin);
+        let listeners = Listeners::new(addr, &builder, steer)?;
+        let (make_service, shutdown, tls) = (&make_service, &shutdown, &tls);
+        let listeners = &listeners;
+        let results = builder.run(move |core| async move {
+            let listener = listeners.open(core)?;
+            let service = Rc::new(make_service(core));
+            #[cfg(feature = "http3")]
+            let quic = match tls {
+                Some(tls) if http3 && core == 0 => {
+                    let socket = UdpSocket::bind(addr)?;
+                    Some(kinetio::spawn(crate::h3::serve_shared(
+                        socket,
+                        service.clone(),
+                        config,
+                        tls.clone(),
+                        shutdown.clone(),
+                    )))
                 }
-                #[cfg(not(feature = "http3"))]
-                Ok(())
-            })?;
+                _ => None,
+            };
+            accept_loop(listener, service, config, tls.clone(), shutdown.clone()).await?;
+            #[cfg(feature = "http3")]
+            match quic {
+                Some(quic) => quic
+                    .await
+                    .unwrap_or_else(|_| Err(io::Error::other("the HTTP/3 task failed"))),
+                None => Ok(()),
+            }
+            #[cfg(not(feature = "http3"))]
+            Ok(())
+        })?;
         results.into_iter().collect()
+    }
+}
+
+/// Where the cores of a [`Server`] get their listeners.
+enum Listeners {
+    /// Each core binds its own; the kernel's hash picks one.
+    Hashed(SocketAddr),
+    /// Bound together, before the cores start.
+    #[cfg(target_os = "linux")]
+    Steered(kinetio::net::TcpGroup),
+}
+
+impl Listeners {
+    fn new(addr: SocketAddr, builder: &kinetio::Builder, steer: bool) -> io::Result<Listeners> {
+        #[cfg(target_os = "linux")]
+        if steer {
+            let cpus = builder.core_cpus();
+            // Of two cores on one CPU, only the first would be given any
+            // connections.
+            let mut distinct = cpus.clone();
+            distinct.sort_unstable();
+            distinct.dedup();
+            if !cpus.is_empty() && distinct.len() == cpus.len() {
+                return kinetio::net::TcpGroup::bind(addr, &cpus).map(Listeners::Steered);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (builder, steer);
+        Ok(Listeners::Hashed(addr))
+    }
+
+    fn open(&self, core: usize) -> io::Result<TcpListener> {
+        match self {
+            Listeners::Hashed(addr) => TcpListener::bind_reuseport(*addr),
+            #[cfg(target_os = "linux")]
+            Listeners::Steered(group) => group.take(core),
+        }
     }
 }
 

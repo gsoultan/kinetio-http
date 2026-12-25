@@ -395,3 +395,48 @@ fn multi_core_server_serves_and_stops() {
     shutdown.shutdown();
     thread.join().unwrap().unwrap();
 }
+
+/// Every request is answered, whichever CPU the kernel receives it on, and
+/// also with more workers than CPUs, where nothing is steered.
+#[test]
+fn a_server_that_steers_by_cpu_serves_and_stops() {
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    for workers in [cpus, cpus + 1] {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let shutdown = Shutdown::new();
+        let handle = shutdown.clone();
+        let thread = std::thread::spawn(move || {
+            Server::bind(addr)
+                .unwrap()
+                .workers(workers)
+                .steer_by_cpu(true)
+                .with_shutdown(handle)
+                .serve(|_| app())
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while std::net::TcpStream::connect(addr).is_err() {
+            assert!(Instant::now() < deadline, "the server did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let clients: Vec<_> = (0..16)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let mut client = Client::connect(addr);
+                    for _ in 0..20 {
+                        assert_eq!(client.request(&get_req("/")).text(), "home");
+                    }
+                })
+            })
+            .collect();
+        for client in clients {
+            client.join().unwrap();
+        }
+        shutdown.shutdown();
+        thread.join().unwrap().unwrap();
+    }
+}

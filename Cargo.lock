@@ -97,9 +97,9 @@ dependencies = [
 
 [[package]]
 name = "kinetio"
-version = "0.3.0"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b1294835010f0d90e1eda9251449c8e1eda1ee602244e3187d2459fe48ee9463"
+checksum = "ee25a88d44bdd9f88408f7feeb7bcf9aa2688e12db77127164af138547c8b5ac"
 dependencies = [
  "kinetio-macros",
 ]
@@ -222,9 +222,9 @@ dependencies = [
 
 [[package]]
 name = "kinetio-macros"
-version = "0.3.0"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1d821a11a1dd44872970889e054b04ca708bb913dbb1de6a7f964f460484ffd"
+checksum = "a073481a57f818084d0e750e0d88fb10247a449e64d28a29383a2ed868bccf79"
 
 [[package]]
 name = "libc"
