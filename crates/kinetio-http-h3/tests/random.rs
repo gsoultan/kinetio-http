@@ -391,6 +391,42 @@ fn serve(server: &mut Connection, random: &mut Random, now: u64) -> usize {
     requests
 }
 
+/// The datagrams of a large response are full, so all but the last can go
+/// to the kernel as one batch.
+#[test]
+fn a_large_response_fills_its_datagrams() {
+    let (mut server, mut client) = connect(&tls());
+    let mut section = Vec::new();
+    qpack::begin(&mut section);
+    for (name, value) in [
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+        (":authority", "a"),
+    ] {
+        qpack::field(&mut section, name.as_bytes(), value.as_bytes(), false);
+    }
+    let mut request = vec![1, section.len() as u8];
+    request.extend(section);
+    let mut frames = Vec::new();
+    frame::write_stream(&mut frames, 0, 0, &request, true);
+    server.receive(0, &mut client.packet(APP, &frames), &mut |_| false);
+    let Some(Event::Request(id, _)) = server.poll_event() else {
+        panic!("no request");
+    };
+    let body = vec![b'x'; 5000];
+    server.respond(id, Response::new(StatusCode::OK).body(body), false);
+    let mut sizes = Vec::new();
+    let mut out = Vec::new();
+    while server.transmit(0, &mut out) {
+        sizes.push(out.len());
+        out.clear();
+    }
+    let last = sizes.pop().unwrap();
+    assert!(last <= 1200 && sizes.len() >= 4, "{sizes:?}, {last}");
+    assert!(sizes.iter().all(|&size| size == 1200), "{sizes:?}");
+}
+
 #[test]
 fn after_the_handshake() {
     let tls = tls();

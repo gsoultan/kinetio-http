@@ -347,6 +347,11 @@ pub fn write_crypto(out: &mut Vec<u8>, offset: u64, data: &[u8]) {
 /// The most a STREAM frame's header can take: type, ID, offset, length.
 pub const STREAM_OVERHEAD: usize = 1 + 8 + 8 + 2;
 
+/// The bytes a STREAM frame adds around up to 16383 bytes of data.
+pub fn stream_overhead(id: u64, offset: u64) -> usize {
+    1 + varint::len(id) + varint::len(offset) + 2
+}
+
 /// Append a STREAM frame with explicit offset and length.
 pub fn write_stream(out: &mut Vec<u8>, id: u64, offset: u64, data: &[u8], fin: bool) {
     out.push(0x0e | u8::from(fin));

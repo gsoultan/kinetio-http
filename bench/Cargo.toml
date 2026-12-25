@@ -7,6 +7,15 @@ version = "0.0.0"
 edition = "2021"
 publish = false
 
+[features]
+# Only for kinetio-http-h3-server, so that the other servers are built as a
+# cleartext application would be.
+http3 = ["kinetio-http/http3"]
+
+[[bin]]
+name = "kinetio-http-h3-server"
+required-features = ["http3"]
+
 [dependencies]
 kinetio-http = { path = "../crates/kinetio-http" }
 kinetio = { version = "0.3.2", features = ["hyper"] }
@@ -30,3 +39,7 @@ codegen-units = 1
 panic = "unwind"
 
 [workspace]
+
+# As in the workspace above, until kinetio is released.
+[patch.crates-io]
+kinetio = { git = "https://github.com/gsoultan/kinetio", rev = "7c9450bf19457d481aab836d20fc6d4791ceab3f" }

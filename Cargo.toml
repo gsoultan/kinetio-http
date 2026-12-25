@@ -53,3 +53,9 @@ unimplemented = "deny"
 lto = "fat"
 codegen-units = 1
 panic = "unwind"
+
+# UdpSocket::send_segments and recv_segments are not in a kinetio release
+# yet. Replace this with a requirement for that release before merging:
+# published crates ignore it.
+[patch.crates-io]
+kinetio = { git = "https://github.com/gsoultan/kinetio", rev = "7c9450bf19457d481aab836d20fc6d4791ceab3f" }

@@ -3,8 +3,9 @@
 //!
 //! A single task owns the socket. It hands each datagram to the
 //! connection it belongs to, runs the timers of all of them, and sends
-//! what they produce. Requests run in their own tasks and wake this one
-//! when they have something to say.
+//! what they produce. Datagrams travel in batches, many to a system call,
+//! where the system can do that (Linux). Requests run in their own tasks
+//! and wake this one when they have something to say.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -17,7 +18,7 @@ use std::sync::Arc;
 use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
-use kinetio::net::UdpSocket;
+use kinetio::net::{Segments, UdpSocket};
 use kinetio::JoinHandle;
 use kinetio_http_codec::request::RequestBuf;
 use kinetio_http_core::{Method, Request, Version};
@@ -32,8 +33,9 @@ use crate::server::{Config, Shutdown};
 
 /// How often the endpoint checks its [`Shutdown`] handle.
 const SHUTDOWN_POLL: Duration = Duration::from_millis(100);
-/// Room for the largest datagram a client may send.
-const DATAGRAM: usize = 2048;
+/// Room for what one receive may return: the kernel merges datagrams that
+/// arrive together into at most this much.
+const RECEIVE: usize = 64 * 1024;
 /// A first datagram smaller than this is not a valid start (RFC 9000,
 /// section 14.1) and is ignored.
 const MIN_INITIAL: usize = 1200;
@@ -276,9 +278,68 @@ fn version_negotiation(dcid: &[u8], scid: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(&VERSION_1.to_be_bytes());
 }
 
+/// Datagrams for one peer on their way to a single system call, which
+/// takes them only if all are the same size, except that the last may be
+/// shorter.
+#[derive(Default)]
+struct Batch {
+    buf: Vec<u8>,
+    /// The size of the datagrams in `buf`.
+    segment: usize,
+    /// Where the part of `buf` that goes out next ends.
+    ready: Option<usize>,
+    /// Room for the datagram that did not fit the batch before it.
+    spare: Vec<u8>,
+}
+
+impl Batch {
+    /// Let `write` append a datagram, unless it returns `false`.
+    fn add(&mut self, write: impl FnOnce(&mut Vec<u8>) -> bool) -> bool {
+        let start = self.buf.len();
+        if !write(&mut self.buf) {
+            return false;
+        }
+        let len = self.buf.len() - start;
+        if start == 0 {
+            self.segment = len;
+        } else if len > self.segment {
+            // It begins the next batch.
+            self.ready = Some(start);
+        } else if len < self.segment {
+            self.ready = Some(self.buf.len());
+        }
+        true
+    }
+
+    /// Whether the batch must be sent before another datagram is added.
+    fn is_ready(&self) -> bool {
+        self.ready.is_some()
+    }
+
+    /// Send the batch, keeping a datagram that did not fit it.
+    async fn send(&mut self, socket: &UdpSocket, peer: SocketAddr) {
+        let end = self.ready.take().unwrap_or(self.buf.len());
+        if end == 0 {
+            return;
+        }
+        self.spare.clear();
+        self.spare
+            .extend_from_slice(self.buf.get(end..).unwrap_or(&[]));
+        self.buf.truncate(end);
+        let (result, back) = socket
+            .send_segments(std::mem::take(&mut self.buf), self.segment, peer)
+            .await;
+        // A full send buffer drops the datagrams, which QUIC recovers from
+        // like any other loss.
+        let _ = result;
+        self.buf = std::mem::replace(&mut self.spare, back);
+        self.segment = self.buf.len();
+    }
+}
+
 /// What woke the endpoint.
 enum Woken {
-    Datagram(io::Result<(usize, SocketAddr)>, Vec<u8>),
+    Datagrams(io::Result<Segments>, Vec<u8>),
     /// A timer, or a request task that said which connection it touched.
     Other,
     /// Something else woke the task: a streamed request's handler, which
@@ -335,15 +396,17 @@ where
     // Every connection, under each ID its packets may carry.
     let mut routes: HashMap<Vec<u8>, Rc<RefCell<Conn>>> = HashMap::new();
     let mut conns: Vec<Rc<RefCell<Conn>>> = Vec::new();
-    let mut out: Vec<u8> = Vec::with_capacity(DATAGRAM);
-    let mut buf: Vec<u8> = Vec::with_capacity(DATAGRAM);
+    let mut out = Batch::default();
+    let mut buf: Vec<u8> = Vec::with_capacity(RECEIVE);
+    // Where the system cannot merge datagrams they arrive one at a time.
+    let _ = socket.set_gro(true);
     let mut timer = pin!(kinetio::time::sleep(Duration::ZERO));
     let mut draining_until: Option<Instant> = None;
 
     loop {
         buf.clear();
         let (result, back) = {
-            let mut recv = pin!(socket.recv_from(buf));
+            let mut recv = pin!(socket.recv_segments(buf));
             loop {
                 // Everything that can be done without the socket's next
                 // datagram: timers, request tasks, sending.
@@ -365,21 +428,22 @@ where
                     dispatch(conn, &wake, &service);
                     conn.borrow_mut().pump();
                     let mut sent = 0;
-                    while sent < BURST {
-                        out.clear();
+                    let mut more = true;
+                    while more {
                         let peer = {
                             let mut c = conn.borrow_mut();
-                            if !c.h3.transmit(micros_since(epoch), &mut out) {
-                                break;
+                            let c = &mut *c;
+                            while !out.is_ready() {
+                                more = sent < BURST
+                                    && out.add(|out| c.h3.transmit(micros_since(epoch), out));
+                                if !more {
+                                    break;
+                                }
+                                sent += 1;
                             }
                             c.peer
                         };
-                        let (result, back) = socket.send_to(out, peer).await;
-                        out = back;
-                        // A full send buffer drops the datagram, which
-                        // QUIC recovers from like any other loss.
-                        let _ = result;
-                        sent += 1;
+                        out.send(&socket, peer).await;
                     }
                     if sent == BURST {
                         // There may be more: come back to it after the
@@ -441,7 +505,7 @@ where
                 let mut polled = false;
                 let woken = poll_fn(|cx| {
                     if let Poll::Ready((result, back)) = recv.as_mut().poll(cx) {
-                        return Poll::Ready(Woken::Datagram(result, back));
+                        return Poll::Ready(Woken::Datagrams(result, back));
                     }
                     *wake.waker.borrow_mut() = Some(cx.waker().clone());
                     if wake.woken.get() {
@@ -462,7 +526,7 @@ where
                 })
                 .await;
                 match woken {
-                    Woken::Datagram(result, back) => break (result, back),
+                    Woken::Datagrams(result, back) => break (result, back),
                     Woken::Other => {}
                     Woken::Streams => {
                         for conn in &conns {
@@ -477,84 +541,133 @@ where
             }
         };
         buf = back;
-        let (len, from) = match result {
+        let Segments {
+            len, segment, from, ..
+        } = match result {
             Ok(received) => received,
             // Errors on a UDP socket are reports about earlier sends.
             Err(_) => continue,
         };
         let now = micros_since(epoch);
-        let Some(datagram) = buf.get_mut(..len) else {
+        let Some(received) = buf.get_mut(..len) else {
             continue;
         };
-
-        // Find the connection, or begin one.
-        let conn = match packet::parse(datagram, CID_LEN) {
-            Ok(header) => match routes.get(header.dcid) {
-                Some(conn) => Some(conn.clone()),
-                None if header.kind == Kind::Initial
-                    && len >= MIN_INITIAL
-                    && draining_until.is_none() =>
-                {
-                    let mut local_cid = [0u8; CID_LEN];
-                    let accepted = tls
-                        .fill_random(&mut local_cid)
-                        .and_then(|()| {
-                            Quic::accept(
-                                quic_tls.clone(),
-                                quic_limits,
-                                header.dcid,
-                                header.scid,
-                                local_cid,
-                                now,
-                            )
+        for datagram in received.chunks_mut(segment) {
+            // Find the connection, or begin one.
+            let conn = match packet::parse(datagram, CID_LEN) {
+                Ok(header) => match routes.get(header.dcid) {
+                    Some(conn) => Some(conn.clone()),
+                    None if header.kind == Kind::Initial
+                        && datagram.len() >= MIN_INITIAL
+                        && draining_until.is_none() =>
+                    {
+                        let mut local_cid = [0u8; CID_LEN];
+                        let accepted = tls
+                            .fill_random(&mut local_cid)
+                            .and_then(|()| {
+                                Quic::accept(
+                                    quic_tls.clone(),
+                                    quic_limits,
+                                    header.dcid,
+                                    header.scid,
+                                    local_cid,
+                                    now,
+                                )
+                            })
+                            .ok()
+                            .filter(|_| !routes.contains_key(&local_cid[..]));
+                        accepted.map(|quic| {
+                            let cids = vec![header.dcid.to_vec(), local_cid.to_vec()];
+                            let conn = Rc::new(RefCell::new(Conn {
+                                h3: Connection::new(quic, limits),
+                                peer: from,
+                                handlers: Vec::new(),
+                                cids: cids.clone(),
+                                queued: false,
+                            }));
+                            for cid in cids {
+                                routes.insert(cid, conn.clone());
+                            }
+                            conns.push(conn.clone());
+                            conn
                         })
-                        .ok()
-                        .filter(|_| !routes.contains_key(&local_cid[..]));
-                    accepted.map(|quic| {
-                        let cids = vec![header.dcid.to_vec(), local_cid.to_vec()];
-                        let conn = Rc::new(RefCell::new(Conn {
-                            h3: Connection::new(quic, limits),
-                            peer: from,
-                            handlers: Vec::new(),
-                            cids: cids.clone(),
-                            queued: false,
-                        }));
-                        for cid in cids {
-                            routes.insert(cid, conn.clone());
-                        }
-                        conns.push(conn.clone());
-                        conn
-                    })
+                    }
+                    None => None,
+                },
+                Err(PacketError::UnsupportedVersion) if datagram.len() >= MIN_INITIAL => {
+                    if let Some((_, dcid, scid)) = packet::long_header_ids(datagram) {
+                        let mut reply = Vec::with_capacity(64);
+                        version_negotiation(dcid, scid, &mut reply);
+                        drop(socket.send_to(reply, from).await);
+                    }
+                    None
                 }
-                None => None,
-            },
-            Err(PacketError::UnsupportedVersion) if len >= MIN_INITIAL => {
-                if let Some((_, dcid, scid)) = packet::long_header_ids(datagram) {
-                    let mut reply = Vec::with_capacity(64);
-                    version_negotiation(dcid, scid, &mut reply);
-                    drop(socket.send_to(reply, from).await);
-                }
-                None
-            }
-            Err(_) => None,
-        };
-        let Some(conn) = conn else {
-            continue;
-        };
-        {
-            let mut c = conn.borrow_mut();
-            // Packets are only accepted from the address the connection
-            // began at: this server does not follow a client that moves.
-            if c.peer != from {
+                Err(_) => None,
+            };
+            let Some(conn) = conn else {
                 continue;
+            };
+            {
+                let mut c = conn.borrow_mut();
+                // Packets are only accepted from the address the connection
+                // began at: this server does not follow a client that moves.
+                if c.peer != from {
+                    continue;
+                }
+                c.h3.set_date(&crate::date::now());
+                let c = &mut *c;
+                let peer = c.peer;
+                c.h3.receive(now, datagram, &mut |req| {
+                    service.is_stream(&view(req, &[], peer))
+                });
+                wake.notify(&conn, &mut c.queued);
             }
-            c.h3.set_date(&crate::date::now());
-            let c = &mut *c;
-            let peer = c.peer;
-            c.h3.receive(now, datagram, &mut |req| {
-                service.is_stream(&view(req, &[], peer))
-            });
-            wake.notify(&conn, &mut c.queued);
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+mod tests {
+    use super::*;
+
+    /// Whatever the sizes, each datagram arrives whole and in order.
+    #[test]
+    fn batches_keep_datagrams_apart() {
+        let sizes = [
+            1200, 1200, 1200, 300, 1200, 40, 1100, 1200, 1200, 1199, 1200, 1200, 7,
+        ];
+        kinetio::Runtime::new().unwrap().block_on(async move {
+            let from = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let to = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let peer = to.local_addr().unwrap();
+            let mut batch = Batch::default();
+            let mut sends = 0;
+            for (n, &size) in sizes.iter().enumerate() {
+                assert!(batch.add(|out| {
+                    out.resize(out.len() + size, n as u8);
+                    true
+                }));
+                if batch.is_ready() {
+                    batch.send(&from, peer).await;
+                    sends += 1;
+                }
+            }
+            assert!(!batch.add(|_| false));
+            while !batch.buf.is_empty() {
+                batch.send(&from, peer).await;
+                sends += 1;
+            }
+            // 1200 x3 + 300, 1200 + 40, 1100, 1200 x2 + 1199, 1200 x2 + 7.
+            assert_eq!(sends, 5);
+            let mut buf = Vec::with_capacity(2048);
+            for (n, &size) in sizes.iter().enumerate() {
+                buf.clear();
+                let (received, back) = to.recv_from(buf).await;
+                buf = back;
+                assert_eq!(received.unwrap().0, size);
+                assert!(buf.iter().all(|&byte| byte == n as u8));
+            }
+        });
     }
 }

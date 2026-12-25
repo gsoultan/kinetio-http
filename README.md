@@ -336,6 +336,11 @@ against [quic-go](https://github.com/quic-go/quic-go) with up to 10% of
 datagrams thrown away in each direction. HTTP/3 (`kinetio-http-h3`) is tested
 against quic-go's HTTP/3 client.
 
+On Linux the server sends and receives many datagrams per system call (UDP
+segmentation and receive offload), which nearly halves the CPU time of
+large responses and uploads over loopback; see
+[bench/README.md](bench/README.md#http3).
+
 What HTTP/3 does not do yet:
 
 * It runs on one core. kinetio cannot yet share a UDP port between cores,
@@ -420,8 +425,8 @@ On a 4 vCPU machine over loopback, with two cores for the server, kinetio-http
 serves about 1.4 to 1.6 times as many small HTTP/1.1 requests per second
 as axum, using about 30% less CPU per request, and about 2.3 times as many
 on a single connection. The method, the full table and the limits of the
-measurement are in [bench/README.md](bench/README.md). Only HTTP/1.1 has
-been measured; HTTP/2 and HTTP/3 have not.
+measurement are in [bench/README.md](bench/README.md). HTTP/3 has only been
+measured against its own earlier version.
 
 ## Crates
 

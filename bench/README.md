@@ -349,3 +349,36 @@ difference, since a busy core does not poll.
 * axum and tonic run with their defaults on tokio's multi-threaded
   runtime. A tuned tokio setup (one current-thread runtime per core with
   `SO_REUSEPORT`) would narrow the gap somewhat.
+
+### HTTP/3
+
+What sending and receiving UDP datagrams in batches changed, with a
+quic-go client over loopback. There is no comparison with other servers
+yet, and `run.py` does not cover it:
+
+    cargo build --release --features http3 --bin kinetio-http-h3-server
+    ./build-go.sh
+    TACHYON_IDLE_SPIN_US=0 taskset -c 0 target/release/kinetio-http-h3-server 8443 &
+    taskset -c 1-3 target/release/h3-load 127.0.0.1:8443 /big 4 4 5
+    taskset -c 1-3 target/release/h3-load 127.0.0.1:8443 /upload 4 4 5 1000000
+
+The server has one core and idle polling off; the client has the other
+three of a 4 vCPU cloud VM (Intel Xeon at 2.1 GHz, Linux 6.18, Rust 1.100,
+Go 1.27). Medians of 5 runs of 1 second, before and after taken in turn,
+both on the same kinetio with io_uring. Sends come from
+`OutDatagrams` in `/proc/net/snmp`, which counts a batch once and includes
+the client's own.
+
+| Case | Connections | Streams | MB/s before | MB/s after | CPU per request before | after | Sends per request before | after |
+|---|---|---|---|---|---|---|---|---|
+| 1 MiB response | 1 | 1 | 351 | 446 | 2880 µs | 1568 µs | 964 | 62 |
+| 1 MiB response | 4 | 4 | 323 | 564 | 3228 µs | 1806 µs | 966 | 70 |
+| 1 MiB response | 32 | 1 | 281 | 550 | 3130 µs | 1884 µs | 963 | 67 |
+| 1 MB upload | 4 | 4 | 213 | 364 | 4512 µs | 2545 µs | 551 | 211 |
+| 13 byte response | 1 | 64 | 0.5 | 0.5 | 9.7 µs | 9.3 µs | 1.0 | 1.0 |
+| 13 byte response | 64 | 1 | 0.6 | 0.6 | 14.7 µs | 15.3 µs | 2.1 | 2.1 |
+
+Small responses do not change: they already share datagrams or go to
+different clients. Loopback never cuts a batch into packets, so a network
+card without segmentation offload will show a smaller gain. That has not
+been measured.
