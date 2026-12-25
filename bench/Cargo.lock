@@ -375,6 +375,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b1294835010f0d90e1eda9251449c8e1eda1ee602244e3187d2459fe48ee9463"
 dependencies = [
+ "hyper",
  "kinetio-macros",
 ]
 
@@ -398,10 +399,14 @@ name = "kinetio-http-bench"
 version = "0.0.0"
 dependencies = [
  "axum",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "kinetio",
  "kinetio-http",
  "prost",
  "serde",
+ "serde_json",
  "tokio",
  "tonic",
  "tonic-prost",

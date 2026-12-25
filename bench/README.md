@@ -1,8 +1,8 @@
 # Benchmarks
 
 kinetio-http against Rust's and Go's usual choices on the same workloads:
-HTTP/1.1 and cleartext HTTP/2 against axum 0.8 (hyper 1, tokio 1) and
-Go's net/http, and unary gRPC against tonic 0.14 (prost, hyper, tokio)
+HTTP/1.1 against hyper 1 and axum 0.8, each on tokio and on kinetio,
+cleartext HTTP/2 against axum on tokio, both also against Go's net/http, and unary gRPC against tonic 0.14 (prost, hyper, tokio)
 and grpc-go 1.86. This directory is outside the
 workspace, so the frameworks it pulls in are never dependencies of kinetio-http
 itself.
@@ -14,6 +14,7 @@ cargo build --release
 ./build-go.sh                           # needs Go 1.24 or later
 python3 run.py --allocs                 # every suite, 10 s per case
 python3 run.py --suite grpc --seconds 5 # one suite
+python3 run.py --rounds 5               # median of 5 runs, servers in turn
 python3 run.py --allocs --no-spin-variant   # also kinetio-http with idle_spin = 0
 ```
 
@@ -124,6 +125,92 @@ One run on a 4 vCPU cloud VM (Intel Xeon at 2.1 GHz, Linux 6.18, Rust
 | `SayHello` | 512 | 1 | kinetio-http | 245,937 | 1712 µs | 2550 µs | 9.53 µs | 24.1 MB | 2.96 |
 | `SayHello` | 512 | 1 | tonic | 114,792 | 3438 µs | 15995 µs | 20.70 µs | 23.5 MB | 53.94 |
 | `SayHello` | 512 | 1 | grpc-go | 63,282 | 6835 µs | 17548 µs | 31.89 µs | 60.2 MB | 86.75 |
+
+### http1: hyper and axum on either runtime
+
+hyper is a library, so it and axum also run on kinetio, one listener per
+core, which separates what the runtime adds from what the framework adds.
+A later run than the tables above, on the same kind of VM with Rust 1.97,
+2 seconds per run, the median of 5 runs taken in turn (lowest and highest
+in brackets), kinetio from its main branch plus the idle-polling change
+that follows 0.3.1:
+
+    P='patch.crates-io.kinetio.path="../../kinetio"'
+    cargo update --config "$P" -p kinetio && cargo build --release --config "$P"
+    python3 run.py --suite http1 --seconds 2 --rounds 5 --allocs \
+        --servers "kinetio-http,hyper on kinetio,axum on kinetio,hyper on tokio,axum on tokio"
+
+| Case | Connections | Streams | Server | Requests/s | p50 | p99 | Server CPU per request | Peak memory | Allocations per request |
+|---|---|---|---|---|---|---|---|---|---|
+| `/` | 1 | 1 | kinetio-http | 73,878 (68k to 102k) | 10 µs | 40 µs | 13.12 µs | 3.5 MB | 0.00 |
+| `/` | 1 | 1 | hyper on kinetio | 73,066 (69k to 83k) | 10 µs | 40 µs | 12.92 µs | 4.0 MB | 5.00 |
+| `/` | 1 | 1 | axum on kinetio | 67,853 (63k to 83k) | 10 µs | 70 µs | 13.25 µs | 4.5 MB | 14.00 |
+| `/` | 1 | 1 | hyper on tokio | 30,283 (27k to 39k) | 20 µs | 120 µs | 14.35 µs | 3.3 MB | 5.00 |
+| `/` | 1 | 1 | axum on tokio | 28,797 (27k to 31k) | 20 µs | 140 µs | 16.83 µs | 3.7 MB | 13.00 |
+| `/` | 64 | 1 | kinetio-http | 249,236 (232k to 313k) | 240 µs | 490 µs | 7.83 µs | 4.3 MB | 0.00 |
+| `/` | 64 | 1 | hyper on kinetio | 259,066 (234k to 287k) | 220 µs | 600 µs | 7.54 µs | 4.8 MB | 5.00 |
+| `/` | 64 | 1 | axum on kinetio | 241,302 (216k to 315k) | 240 µs | 560 µs | 8.18 µs | 5.2 MB | 14.00 |
+| `/` | 64 | 1 | hyper on tokio | 194,882 (182k to 210k) | 310 µs | 620 µs | 9.64 µs | 4.2 MB | 5.00 |
+| `/` | 64 | 1 | axum on tokio | 167,287 (149k to 184k) | 370 µs | 660 µs | 11.31 µs | 5.1 MB | 13.00 |
+| `/` | 512 | 1 | kinetio-http | 204,532 (171k to 229k) | 2270 µs | 4570 µs | 9.08 µs | 10.2 MB | 0.00 |
+| `/` | 512 | 1 | hyper on kinetio | 203,573 (183k to 221k) | 2210 µs | 4900 µs | 9.09 µs | 10.3 MB | 5.01 |
+| `/` | 512 | 1 | axum on kinetio | 175,697 (160k to 239k) | 2580 µs | 4430 µs | 10.36 µs | 10.4 MB | 14.01 |
+| `/` | 512 | 1 | hyper on tokio | 163,509 (141k to 186k) | 1980 µs | 15470 µs | 10.97 µs | 10.7 MB | 5.02 |
+| `/` | 512 | 1 | axum on tokio | 139,791 (135k to 148k) | 2310 µs | 16530 µs | 13.21 µs | 13.2 MB | 13.04 |
+| `/json` | 1 | 1 | kinetio-http | 74,244 (65k to 82k) | 10 µs | 40 µs | 12.98 µs | 3.5 MB | 1.00 |
+| `/json` | 1 | 1 | hyper on kinetio | 70,035 (60k to 76k) | 10 µs | 40 µs | 13.61 µs | 4.0 MB | 7.00 |
+| `/json` | 1 | 1 | axum on kinetio | 68,646 (54k to 92k) | 10 µs | 40 µs | 14.04 µs | 4.5 MB | 16.00 |
+| `/json` | 1 | 1 | hyper on tokio | 29,533 (24k to 35k) | 20 µs | 140 µs | 15.22 µs | 3.3 MB | 7.00 |
+| `/json` | 1 | 1 | axum on tokio | 28,100 (24k to 30k) | 20 µs | 210 µs | 16.53 µs | 3.9 MB | 15.00 |
+| `/json` | 64 | 1 | kinetio-http | 249,545 (244k to 305k) | 220 µs | 650 µs | 7.79 µs | 4.4 MB | 1.00 |
+| `/json` | 64 | 1 | hyper on kinetio | 238,709 (229k to 271k) | 230 µs | 720 µs | 8.21 µs | 4.8 MB | 7.00 |
+| `/json` | 64 | 1 | axum on kinetio | 222,279 (214k to 252k) | 250 µs | 710 µs | 8.74 µs | 5.2 MB | 16.00 |
+| `/json` | 64 | 1 | hyper on tokio | 181,521 (166k to 203k) | 330 µs | 780 µs | 10.23 µs | 4.3 MB | 7.00 |
+| `/json` | 64 | 1 | axum on tokio | 160,049 (146k to 198k) | 370 µs | 920 µs | 11.66 µs | 5.3 MB | 15.00 |
+| `/json` | 512 | 1 | kinetio-http | 199,187 (171k to 234k) | 2220 µs | 4550 µs | 9.12 µs | 10.7 MB | 1.00 |
+| `/json` | 512 | 1 | hyper on kinetio | 199,008 (187k to 208k) | 2290 µs | 4600 µs | 9.18 µs | 10.3 MB | 7.01 |
+| `/json` | 512 | 1 | axum on kinetio | 181,180 (173k to 192k) | 2560 µs | 4600 µs | 10.17 µs | 10.2 MB | 16.01 |
+| `/json` | 512 | 1 | hyper on tokio | 176,179 (174k to 181k) | 1850 µs | 14360 µs | 10.42 µs | 10.5 MB | 7.01 |
+| `/json` | 512 | 1 | axum on tokio | 145,639 (134k to 156k) | 2260 µs | 15130 µs | 12.41 µs | 13.5 MB | 15.03 |
+| `/hello/bench` | 1 | 1 | kinetio-http | 71,259 (64k to 89k) | 10 µs | 40 µs | 13.60 µs | 3.5 MB | 1.00 |
+| `/hello/bench` | 1 | 1 | hyper on kinetio | 91,386 (65k to 105k) | 10 µs | 40 µs | 10.11 µs | 4.1 MB | 7.00 |
+| `/hello/bench` | 1 | 1 | axum on kinetio | 70,588 (63k to 77k) | 10 µs | 40 µs | 13.73 µs | 4.4 MB | 20.00 |
+| `/hello/bench` | 1 | 1 | hyper on tokio | 31,756 (29k to 34k) | 20 µs | 130 µs | 14.16 µs | 3.3 MB | 7.00 |
+| `/hello/bench` | 1 | 1 | axum on tokio | 29,120 (28k to 34k) | 20 µs | 140 µs | 16.30 µs | 3.9 MB | 19.00 |
+| `/hello/bench` | 64 | 1 | kinetio-http | 273,075 (246k to 310k) | 220 µs | 500 µs | 7.24 µs | 4.3 MB | 1.00 |
+| `/hello/bench` | 64 | 1 | hyper on kinetio | 262,859 (231k to 322k) | 210 µs | 680 µs | 7.45 µs | 4.7 MB | 7.00 |
+| `/hello/bench` | 64 | 1 | axum on kinetio | 232,108 (228k to 309k) | 230 µs | 700 µs | 8.33 µs | 5.2 MB | 20.00 |
+| `/hello/bench` | 64 | 1 | hyper on tokio | 192,837 (172k to 229k) | 320 µs | 640 µs | 9.75 µs | 4.3 MB | 7.00 |
+| `/hello/bench` | 64 | 1 | axum on tokio | 164,115 (160k to 182k) | 370 µs | 780 µs | 11.53 µs | 5.2 MB | 19.00 |
+| `/hello/bench` | 512 | 1 | kinetio-http | 210,139 (196k to 224k) | 2080 µs | 4390 µs | 8.73 µs | 10.2 MB | 1.00 |
+| `/hello/bench` | 512 | 1 | hyper on kinetio | 201,342 (183k to 231k) | 2380 µs | 3580 µs | 9.23 µs | 10.1 MB | 7.01 |
+| `/hello/bench` | 512 | 1 | axum on kinetio | 182,931 (163k to 207k) | 2490 µs | 4980 µs | 10.07 µs | 10.5 MB | 20.01 |
+| `/hello/bench` | 512 | 1 | hyper on tokio | 192,761 (179k to 197k) | 1720 µs | 13140 µs | 9.46 µs | 11.8 MB | 7.01 |
+| `/hello/bench` | 512 | 1 | axum on tokio | 150,443 (135k to 165k) | 2130 µs | 16340 µs | 12.06 µs | 13.0 MB | 19.04 |
+| `/` | 64 | 16 | kinetio-http | 1,293,893 (1228k to 1346k) | 800 µs | 1220 µs | 1.53 µs | 4.7 MB | 0.00 |
+| `/` | 64 | 16 | hyper on kinetio | 404,127 (396k to 486k) | 2420 µs | 5220 µs | 4.84 µs | 4.9 MB | 3.13 |
+| `/` | 64 | 16 | axum on kinetio | 357,568 (329k to 383k) | 2760 µs | 5180 µs | 5.49 µs | 5.3 MB | 12.13 |
+| `/` | 64 | 16 | hyper on tokio | 364,519 (351k to 384k) | 2770 µs | 4870 µs | 5.39 µs | 4.3 MB | 3.13 |
+| `/` | 64 | 16 | axum on tokio | 317,470 (297k to 365k) | 3260 µs | 5490 µs | 6.21 µs | 5.0 MB | 11.13 |
+| `/` | 512 | 16 | kinetio-http | 1,348,396 (1128k to 1575k) | 5240 µs | 8350 µs | 1.38 µs | 12.7 MB | 0.00 |
+| `/` | 512 | 16 | hyper on kinetio | 413,953 (329k to 479k) | 16840 µs | 24470 µs | 4.49 µs | 10.8 MB | 3.13 |
+| `/` | 512 | 16 | axum on kinetio | 337,534 (327k to 368k) | 23290 µs | 31660 µs | 5.56 µs | 11.3 MB | 12.13 |
+| `/` | 512 | 16 | hyper on tokio | 415,956 (340k to 424k) | 18620 µs | 30770 µs | 4.47 µs | 11.4 MB | 3.13 |
+| `/` | 512 | 16 | axum on tokio | 329,532 (305k to 351k) | 22090 µs | 45010 µs | 5.63 µs | 14.0 MB | 11.14 |
+
+* kinetio-http against axum on tokio: about 2.5 times the requests per
+  second with one connection, 1.4 to 1.7 times with 64 and 512, and 4.1
+  times with 16 requests pipelined.
+* Against hyper on tokio: 2.2 to 2.5 times with one connection, 1.3 to 1.4
+  times with 64, 1.1 to 1.25 times with 512, 3.2 to 3.5 times pipelined.
+* Against hyper on kinetio it is level without pipelining: most of the gain
+  over tokio is the runtime. kinetio-http adds routing and extractors at
+  that speed, with 0 or 1 allocation per request against hyper's 5 to 7,
+  and is 3.2 to 3.3 times faster pipelined.
+* hyper and axum gain from kinetio too: 1.3 to 1.4 times with 64
+  connections, 1.04 to 1.26 times with 512 and 2.3 to 2.9 times with one.
+* Runs of one case differ by up to 40%, so differences under about 15% in
+  this table say nothing.
 
 ## What the numbers say
 
