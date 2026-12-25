@@ -381,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "kinetio-http"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "kinetio-http-codec",
  "kinetio-http-compress",
@@ -415,22 +415,22 @@ dependencies = [
 
 [[package]]
 name = "kinetio-http-codec"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "kinetio-http-core",
 ]
 
 [[package]]
 name = "kinetio-http-compress"
-version = "0.2.1"
+version = "0.2.2"
 
 [[package]]
 name = "kinetio-http-core"
-version = "0.2.1"
+version = "0.2.2"
 
 [[package]]
 name = "kinetio-http-grpc"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "kinetio-http-compress",
  "kinetio-http-core",
@@ -441,7 +441,7 @@ dependencies = [
 
 [[package]]
 name = "kinetio-http-io"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "kinetio",
  "kinetio-http-codec",
@@ -452,22 +452,22 @@ dependencies = [
 
 [[package]]
 name = "kinetio-http-json"
-version = "0.2.1"
+version = "0.2.2"
 
 [[package]]
 name = "kinetio-http-macros"
-version = "0.2.1"
+version = "0.2.2"
 
 [[package]]
 name = "kinetio-http-protobuf"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "kinetio-http-json",
 ]
 
 [[package]]
 name = "kinetio-http-service"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "kinetio-http-core",
 ]

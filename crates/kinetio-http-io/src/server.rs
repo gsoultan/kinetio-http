@@ -42,7 +42,9 @@ pub struct Config {
     /// request. Default 75 s.
     pub keep_alive_timeout: Duration,
     /// How long a client may take to send one whole request, from its first
-    /// byte. Default 30 s.
+    /// byte. A client that makes no progress reading a response for this
+    /// long is disconnected too; one that takes less than about 64 KiB in
+    /// that time may be. Default 30 s.
     pub request_timeout: Duration,
     /// How long shutdown waits for requests in flight. Default 5 s.
     pub shutdown_grace: Duration,
