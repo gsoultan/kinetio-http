@@ -16,5 +16,8 @@ kinetio-http-core.workspace = true
 kinetio-http-codec.workspace = true
 kinetio-http-quic.workspace = true
 
+[dev-dependencies]
+rustls.workspace = true
+
 [lints]
 workspace = true

@@ -16,8 +16,9 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use common::TestServer;
-use kinetio_http::routing::get;
-use kinetio_http::{Config, Request, Response, Router};
+use kinetio_http::extract::Json;
+use kinetio_http::routing::{get, post};
+use kinetio_http::{Config, Request, Response, Router, StatusCode};
 
 thread_local! {
     /// Set on the server thread only, so client allocations are not counted.
@@ -72,17 +73,50 @@ fn request_path_does_not_allocate_after_warmup() {
                     .header("cache-control", "no-store")
                 }),
             )
+            .route(
+                "/hello/{name}",
+                get(async |req: Request<'_>| {
+                    let name = req.param("name").unwrap_or("?");
+                    Response::text_fmt(format_args!("hello {name}"))
+                }),
+            )
+            .route("/sum", get(async |_: Request<'_>| Json([1u32, 2, 3])))
+            .route(
+                "/echo",
+                post(async |req: Request<'_>| {
+                    // More headers than a small list would hold.
+                    let mut response = Response::new(StatusCode::OK);
+                    for _ in 0..10 {
+                        response = response.header("x-many", "1");
+                    }
+                    response.body(if req.body() == b"hello world" {
+                        "yes"
+                    } else {
+                        "no"
+                    })
+                }),
+            )
     });
     let mut client = server.connect();
     let plain =
         b"GET /plaintext HTTP/1.1\r\nHost: bench\r\nAccept: */*\r\nUser-Agent: test\r\n\r\n";
     let json = b"GET /users/42/posts/7?verbose=1 HTTP/1.1\r\nHost: bench\r\nAccept: application/json\r\n\r\n";
 
+    let hello = b"GET /hello/bench HTTP/1.1\r\nHost: bench\r\n\r\n";
+    let sum = b"GET /sum HTTP/1.1\r\nHost: bench\r\n\r\n";
+    let sized = b"POST /echo HTTP/1.1\r\nHost: bench\r\nContent-Length: 11\r\n\r\nhello world";
+    let chunked = b"POST /echo HTTP/1.1\r\nHost: bench\r\nTransfer-Encoding: chunked\r\n\r\n\
+        5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+
     let round = |client: &mut common::Client| {
         let r = client.request(plain);
         assert_eq!((r.status, r.text()), (200, "Hello, World!"));
         let r = client.request(json);
         assert_eq!((r.status, r.text()), (200, r#"{"ok":true}"#));
+        assert_eq!(client.request(hello).text(), "hello bench");
+        assert_eq!(client.request(sum).text(), "[1,2,3]");
+        assert_eq!(client.request(sized).text(), "yes");
+        assert_eq!(client.request(chunked).text(), "yes");
         // Two pipelined requests in one packet.
         client.send(&[&plain[..], &json[..]].concat());
         assert_eq!(client.read_reply(false).status, 200);
@@ -97,6 +131,6 @@ fn request_path_does_not_allocate_after_warmup() {
         round(&mut client);
     }
     let after = ALLOCATIONS.load(Ordering::Relaxed);
-    assert_eq!(after - before, 0, "server allocated during 2000 requests");
+    assert_eq!(after - before, 0, "server allocated during 4000 requests");
     assert!(before > 0, "the counter is not wired to the server thread");
 }

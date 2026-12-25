@@ -212,6 +212,29 @@ that follows 0.3.1:
 * Runs of one case differ by up to 40%, so differences under about 15% in
   this table say nothing.
 
+### http1: before and after the read and write path was rewritten
+
+kinetio-http 0.2.1 against the version after it, both with kinetio 0.3.0
+and Rust 1.100.1, on the same VM: one second per run, the median of 5 runs
+taken in turn. The tables above are older and were not run again.
+
+| Case | Connections | Streams | Requests/s | after | Server CPU per request | after | of it outside the kernel | after |
+|---|---|---|---|---|---|---|---|---|
+| `/` | 1 | 1 | 75,733 | 76,632 | 12.71 µs | 13.16 µs | 7.06 µs | 7.31 µs |
+| `/` | 64 | 1 | 259,941 | 291,193 | 7.49 µs | 6.39 µs | 1.56 µs | 1.02 µs |
+| `/` | 512 | 1 | 206,822 | 200,625 | 8.31 µs | 8.79 µs | 2.38 µs | 1.98 µs |
+| `/` | 64 | 16 | 1,400,490 | 2,547,540 | 1.34 µs | 0.79 µs | 0.94 µs | 0.38 µs |
+| `/` | 512 | 16 | 1,051,901 | 1,628,452 | 1.59 µs | 1.03 µs | 1.09 µs | 0.51 µs |
+| `/` | 64 | 64 | 1,802,246 | 3,868,737 | 1.07 µs | 0.51 µs | 0.95 µs | 0.38 µs |
+| `/json` | 64 | 16 | 1,539,716 | 2,511,656 | 1.21 µs | 0.77 µs | 0.85 µs | 0.42 µs |
+| `/hello/bench` | 64 | 16 | 1,516,949 | 2,148,592 | 1.26 µs | 0.89 µs | 0.87 µs | 0.48 µs |
+
+* Pipelined requests are served 1.4 to 2.1 times as fast. Without
+  pipelining the difference is within the noise of this machine, because
+  about four fifths of the work there is the kernel's.
+* A `Json` response no longer allocates. `/hello/bench` still allocates
+  once, in the handler's own `format!`; `Response::text_fmt` avoids it.
+
 ## What the numbers say
 
 * kinetio-http serves more requests per second than every competitor in
@@ -253,13 +276,23 @@ that follows 0.3.1:
 
 ## Is 20 times faster possible?
 
-Not on this hardware, and not honestly. With one connection kinetio-http
-answers in about 10 µs, most of it the kernel's loopback TCP path and the
-load generator, which shares the machine; there is no 20x left to take
-from the server. The largest gaps measured here are 16 times Go's
-net/http over multiplexed HTTP/2 and 10 times it for pipelined HTTP/1.1,
-and about 4 to 5 times hyper/axum and tonic. A proper measurement of the
-ceiling needs a separate load machine and a real network.
+Not on this hardware, and not honestly.
+
+* **Without pipelining: no.** With 64 connections about 5.4 of the 6.4 µs
+  of CPU per request are spent in the kernel's TCP path. A server that
+  took no time at all would be about 1.2 times as fast. With one
+  connection an answer takes about 10 µs, most of it that same path and
+  the load generator, which shares the machine.
+* **With pipelining: no, but it had room.** The kernel's part is shared by
+  the whole batch, which is why the rewrite above shows there. At 64
+  requests per batch 0.13 of the 0.51 µs are the kernel's, so even then no
+  more than about 4 times is left.
+* More cores add throughput, which these runs, on two, do not show.
+
+The largest gaps measured against others are 16 times Go's net/http over
+multiplexed HTTP/2 and 10 times it for pipelined HTTP/1.1, and about 4 to 5
+times hyper/axum and tonic. A proper measurement of the ceiling needs a
+separate load machine and a real network.
 
 ### CPU per request with one connection
 

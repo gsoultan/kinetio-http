@@ -72,7 +72,93 @@ pub fn decode_chunked(buf: &mut [u8], max_body: usize) -> Result<Option<Decoded>
     }))
 }
 
-/// Most bytes of trailer fields accepted after a streamed chunked body.
+/// Decodes a chunked body in place as it arrives, remembering how far it
+/// got. However the body is cut into packets, each of its bytes is looked
+/// at a fixed number of times.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ChunkedBody {
+    decoder: ChunkDecoder,
+    /// Encoded bytes used so far.
+    read: usize,
+    /// Decoded bytes so far, at the front of the buffer.
+    written: usize,
+}
+
+impl ChunkedBody {
+    /// Decode what has arrived. `buf` starts at the first chunk-size line
+    /// and must hold what the previous call left in it, plus any new
+    /// bytes. Returns `Ok(None)` until the whole body has arrived.
+    ///
+    /// # Errors
+    /// If the encoding is invalid or the decoded body exceeds `max_body`.
+    pub fn decode(
+        &mut self,
+        buf: &mut [u8],
+        max_body: usize,
+    ) -> Result<Option<Decoded>, ParseError> {
+        loop {
+            match self.decoder.stage {
+                Stage::Size => {
+                    let Some((size, data)) = chunk_header(buf, self.read)? else {
+                        return Ok(None);
+                    };
+                    self.read = data;
+                    self.decoder.stage = if size == 0 {
+                        Stage::Trailers
+                    } else {
+                        if size > max_body.saturating_sub(self.written) {
+                            return Err(ParseError::BodyTooLarge);
+                        }
+                        Stage::Data(size)
+                    };
+                }
+                Stage::Data(left) => {
+                    let n = left.min(buf.len().saturating_sub(self.read));
+                    if n == 0 {
+                        return Ok(None);
+                    }
+                    // In bounds: `written` never passes `read`, and `read + n`
+                    // is at most the length.
+                    buf.copy_within(self.read..self.read + n, self.written);
+                    self.read += n;
+                    self.written += n;
+                    self.decoder.stage = if left == n {
+                        Stage::DataEnd
+                    } else {
+                        Stage::Data(left - n)
+                    };
+                }
+                Stage::DataEnd => match buf.get(self.read..).unwrap_or(&[]) {
+                    [b'\r', b'\n', ..] => {
+                        self.read += 2;
+                        self.decoder.stage = Stage::Size;
+                    }
+                    [] | [b'\r'] => return Ok(None),
+                    _ => return Err(ParseError::Malformed),
+                },
+                Stage::Trailers => match trailers_end(buf, self.read)? {
+                    Some(end) => {
+                        self.read = end;
+                        self.decoder.stage = Stage::Done;
+                    }
+                    None if buf.len().saturating_sub(self.read) > MAX_TRAILERS => {
+                        return Err(ParseError::Malformed);
+                    }
+                    None => return Ok(None),
+                },
+                Stage::Done => {
+                    return Ok(Some(Decoded {
+                        body_len: self.written,
+                        consumed: self.read,
+                    }))
+                }
+            }
+        }
+    }
+}
+
+/// Most bytes of trailer fields accepted after a chunked body that is
+/// decoded as it arrives.
 const MAX_TRAILERS: usize = 8 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -318,6 +404,39 @@ mod tests {
                 assert_eq!(&input[used..], b"NEXT", "step {step}");
             }
         }
+    }
+
+    #[test]
+    fn incremental_decoder_matches_the_one_shot_one() {
+        let good =
+            b"4\r\nWiki\r\n5;ext=1\r\npedia\r\nE\r\n in\r\n\r\nchunks.\r\n0\r\nX-T: 1\r\n\r\nNEXT";
+        for step in 1..=good.len() {
+            let mut body = ChunkedBody::default();
+            let mut buf = Vec::new();
+            let mut done = None;
+            for piece in good.chunks(step) {
+                buf.extend_from_slice(piece);
+                done = body.decode(&mut buf, 1024).unwrap();
+            }
+            let done = done.unwrap();
+            assert_eq!(&buf[..done.body_len], b"Wikipedia in\r\n\r\nchunks.");
+            assert_eq!(&buf[done.consumed..], b"NEXT");
+        }
+        let one = |input: &[u8], max| ChunkedBody::default().decode(&mut input.to_vec(), max);
+        assert_eq!(
+            one(b"5\r\nhello\r\n5\r\n", 9),
+            Err(ParseError::BodyTooLarge)
+        );
+        assert_eq!(
+            one(b"ffffffffffffffff\r\n", 9),
+            Err(ParseError::BodyTooLarge)
+        );
+        assert_eq!(one(b"2\r\nabX", 9), Err(ParseError::Malformed));
+        let mut endless = b"0\r\n".to_vec();
+        while endless.len() < 2 * MAX_TRAILERS {
+            endless.extend_from_slice(b"x-filler: yes\r\n");
+        }
+        assert_eq!(one(&endless, 9), Err(ParseError::Malformed));
     }
 
     #[test]

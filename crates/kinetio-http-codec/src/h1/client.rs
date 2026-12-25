@@ -3,7 +3,7 @@
 use kinetio_http_core::{is_token_byte, is_value_byte, HeaderList, Method, StatusCode, Version};
 
 use super::parse::parse_content_length;
-use super::{find_crlf, ParseError};
+use super::{find_crlf, find_head_end, ParseError};
 
 /// Headers the client writes itself; copies in a request's own headers
 /// are skipped so that the framing cannot be contradicted.
@@ -186,7 +186,7 @@ pub fn parse_response_head(
     mut header: impl FnMut(&str, &str),
 ) -> Result<Option<ResponseHead>, ParseError> {
     let window = buf.get(..buf.len().min(max_head)).unwrap_or(buf);
-    let Some(end) = window.windows(4).position(|w| w == b"\r\n\r\n") else {
+    let Some(end) = find_head_end(window, 0) else {
         return if window.len() >= max_head {
             Err(ParseError::HeadTooLarge)
         } else {

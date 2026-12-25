@@ -50,7 +50,8 @@ async fn connection(addr: SocketAddr, request: &'static [u8], depth: usize) -> V
         return histogram;
     };
     let _ = stream.set_nodelay(true);
-    let mut buf = Vec::with_capacity(4096);
+    // Room for a whole batch of responses, since it is only read into.
+    let mut buf = Vec::with_capacity(4096.max(512 * depth));
     // The length of one response; every response to the same path has it.
     let mut one = None;
     while !STOP.load(Ordering::Relaxed) {

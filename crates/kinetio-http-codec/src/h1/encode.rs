@@ -128,16 +128,21 @@ fn head(
     keep_alive: bool,
     date: &[u8; DATE_LEN],
 ) {
-    out.extend_from_slice(b"HTTP/1.1 ");
-    let code = status.as_u16();
-    out.extend_from_slice(&[
-        b'0' + (code / 100 % 10) as u8,
-        b'0' + (code / 10 % 10) as u8,
-        b'0' + (code % 10) as u8,
-        b' ',
-    ]);
-    out.extend_from_slice(status.reason().as_bytes());
-    out.extend_from_slice(b"\r\ndate: ");
+    out.reserve(256);
+    if status == StatusCode::OK {
+        out.extend_from_slice(b"HTTP/1.1 200 OK\r\ndate: ");
+    } else {
+        out.extend_from_slice(b"HTTP/1.1 ");
+        let code = status.as_u16();
+        out.extend_from_slice(&[
+            b'0' + (code / 100 % 10) as u8,
+            b'0' + (code / 10 % 10) as u8,
+            b'0' + (code % 10) as u8,
+            b' ',
+        ]);
+        out.extend_from_slice(status.reason().as_bytes());
+        out.extend_from_slice(b"\r\ndate: ");
+    }
     out.extend_from_slice(date);
     out.extend_from_slice(b"\r\n");
     if !status.is_bodyless() {
