@@ -3,7 +3,9 @@
 //!
 //! One server instance runs on every core. Each core accepts on its own
 //! `SO_REUSEPORT` listener and owns its connections outright, so nothing on
-//! the request path is shared between threads.
+//! the request path is shared between threads. Where the kernel gives every
+//! connection to one listener (macOS, FreeBSD), that core hands them out
+//! evenly as they open.
 
 #![forbid(unsafe_code)]
 
@@ -20,6 +22,7 @@ mod io;
 mod layer;
 mod proxy;
 mod server;
+mod spread;
 mod tls;
 #[cfg(feature = "tls")]
 mod tls_stream;
