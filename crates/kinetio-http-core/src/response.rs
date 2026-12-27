@@ -145,6 +145,15 @@ impl HeaderList {
         self.pairs.push(pair);
     }
 
+    /// Move every header of `other` to the end of this list.
+    pub fn append(&mut self, mut other: HeaderList) {
+        if self.pairs.capacity() == 0 {
+            std::mem::swap(&mut self.pairs, &mut other.pairs);
+            return;
+        }
+        self.pairs.append(&mut other.pairs);
+    }
+
     /// Number of headers.
     #[must_use]
     pub fn len(&self) -> usize {
