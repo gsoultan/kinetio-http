@@ -50,6 +50,8 @@ struct State {
 
     head: Option<Head>,
     head_set: bool,
+    /// Headers to add to the head when it is set.
+    extra: Option<HeaderList>,
     outbound: Vec<u8>,
     /// How the response ends, once the handler has said so.
     finish: Option<Option<HeaderList>>,
@@ -203,9 +205,27 @@ impl ResponseWriter {
         self.set_head(status, headers, false);
     }
 
-    fn set_head(&mut self, status: StatusCode, headers: HeaderList, end: bool) {
+    /// Add `headers` to the response's head, after the ones the handler
+    /// sends: a wrapper's way to add its own headers to a response a
+    /// service it wraps writes. Headers added once the head has gone out
+    /// are dropped.
+    pub fn add_headers(&mut self, headers: HeaderList) {
+        let mut state = self.state.borrow_mut();
+        if state.head_set {
+            return;
+        }
+        match &mut state.extra {
+            Some(extra) => extra.append(headers),
+            None => state.extra = Some(headers),
+        }
+    }
+
+    fn set_head(&mut self, status: StatusCode, mut headers: HeaderList, end: bool) {
         let mut state = self.state.borrow_mut();
         if !state.head_set {
+            if let Some(extra) = state.extra.take() {
+                headers.append(extra);
+            }
             state.head_set = true;
             state.head = Some(Head {
                 status,
@@ -515,6 +535,41 @@ mod tests {
             pin!(reader.read(&mut body)).poll(&mut cx),
             Poll::Ready(Err(Reset))
         );
+    }
+
+    #[test]
+    fn added_headers_follow_the_handlers() {
+        let (_reader, mut writer, transport) = exchange();
+        let mut ours = HeaderList::new();
+        ours.insert("x-frame-options", "DENY").unwrap();
+        writer.add_headers(ours);
+        let mut more = HeaderList::new();
+        more.insert("x-content-type-options", "nosniff").unwrap();
+        writer.add_headers(more);
+        let mut theirs = HeaderList::new();
+        theirs.insert("content-type", "application/grpc").unwrap();
+        writer.send_head(StatusCode::OK, theirs);
+        let late = HeaderList::new();
+        writer.add_headers(late);
+        let head = transport.take_head().unwrap();
+        let names: Vec<&str> = head.headers.iter().map(|(n, _)| n).collect();
+        assert_eq!(
+            names,
+            ["content-type", "x-frame-options", "x-content-type-options"]
+        );
+
+        // A plain respond gets them too, and a recycled state starts clean.
+        drop((_reader, writer, transport));
+        let (_reader, mut writer, transport) = exchange();
+        let mut ours = HeaderList::new();
+        ours.insert("x-frame-options", "DENY").unwrap();
+        writer.add_headers(ours);
+        writer.respond(StatusCode::FORBIDDEN, HeaderList::new());
+        let head = transport.take_head().unwrap();
+        assert_eq!(head.headers.get("x-frame-options"), Some("DENY"));
+        let (_reader, writer, transport) = exchange();
+        writer.respond(StatusCode::OK, HeaderList::new());
+        assert!(transport.take_head().unwrap().headers.is_empty());
     }
 
     #[test]
