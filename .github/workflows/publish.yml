@@ -10,8 +10,10 @@ name: Publish
 # Run it by hand (Actions > Publish > Run workflow) and name a crate in
 # `package` to publish only that one, e.g. kinetio-http-tls.
 #
-# Needs a crates.io API token (scopes: publish-new, publish-update) stored
-# as the CRATES_IO_TOKEN repository secret.
+# Uses crates.io trusted publishing (https://crates.io/docs/trusted-publishing),
+# so there is no token to store. Each crate's settings on crates.io must list
+# this repository with the workflow filename publish.yml. A brand-new crate has
+# to be published once by hand before it can be set up that way.
 
 on:
   push:
@@ -33,6 +35,9 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write # lets crates.io verify which workflow is asking
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install # version and components: rust-toolchain.toml
@@ -46,20 +51,26 @@ jobs:
             exit 1
           fi
       - run: cargo test --workspace --all-features --locked
+      # The token lasts 30 minutes and is revoked when the job ends, so get it
+      # as late as possible.
+      - name: Get a crates.io token
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
       - name: Publish one crate
         if: inputs.package != ''
         run: cargo publish -p "$PACKAGE" --locked
         env:
           PACKAGE: ${{ inputs.package }}
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
       - name: Publish (in dependency order, skipping versions already out)
         if: inputs.package == ''
-        # crates.io lets an account publish only a few new crates in a burst,
-        # then about one every 10 minutes, and answers 429 past that. Wait it
-        # out and carry on from where it stopped.
-        timeout-minutes: 180
+        # crates.io limits how fast an account can publish and answers 429 past
+        # that. Wait it out and carry on from where it stopped. Three attempts,
+        # 10 minutes apart, are what fits in the token's 30 minutes; if that is
+        # not enough, run the workflow again.
+        timeout-minutes: 30
         run: |
-          for attempt in $(seq 1 15); do
+          for attempt in 1 2 3; do
             excludes=()
             while read -r name version; do
               path="${name:0:2}/${name:2:2}/${name}"
@@ -75,9 +86,11 @@ jobs:
             if ! grep -q "429 Too Many Requests" publish.log; then
               exit 1
             fi
+            if [ "$attempt" -eq 3 ]; then break; fi
             echo "::notice::crates.io rate limit hit (attempt $attempt); waiting 10 minutes"
             sleep 600
           done
+          echo "::error::Still rate limited by crates.io; run this workflow again later to publish the rest"
           exit 1
         env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
