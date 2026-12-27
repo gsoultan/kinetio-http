@@ -5,7 +5,7 @@
 //! The connection's own task reads and writes the socket; the streams
 //! talk to it through the [`ClientConnection`] state machine they share.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
 use std::io;
 use std::pin::pin;
@@ -50,8 +50,22 @@ struct StreamState {
     trailers: Option<HeaderList>,
     ended: bool,
     reset: Option<u32>,
-    /// The stream's task, waiting to read or to write.
+    /// The task waiting for the response.
     waker: Option<Waker>,
+    /// The task waiting to write more of the request, which may be
+    /// another than the one reading.
+    send_waker: Option<Waker>,
+}
+
+impl StreamState {
+    fn wake(&mut self) {
+        if let Some(waker) = self.waker.take() {
+            waker.wake();
+        }
+        if let Some(waker) = self.send_waker.take() {
+            waker.wake();
+        }
+    }
 }
 
 struct Shared {
@@ -78,9 +92,7 @@ impl Shared {
 
     fn wake_streams(&mut self) {
         for stream in &mut self.streams {
-            if let Some(waker) = stream.waker.take() {
-                waker.wake();
-            }
+            stream.wake();
         }
         for waker in self.waiting.drain(..) {
             waker.wake();
@@ -109,9 +121,7 @@ impl Shared {
                     stream.reset.get_or_insert(code as u32);
                 }
             }
-            if let Some(waker) = stream.waker.take() {
-                waker.wake();
-            }
+            stream.wake();
         }
         // A stream may have ended, making room for a waiting request.
         for waker in self.waiting.drain(..) {
@@ -317,17 +327,21 @@ impl Http2Client {
         Ok(Http2Stream {
             inner: self.inner.clone(),
             id,
-            finished: end_stream,
+            finished: Cell::new(end_stream),
         })
     }
 }
 
 /// One request and its response on an [`Http2Client`]. Dropping it
 /// before the exchange is over cancels the request.
+///
+/// Its methods take `&self`, so the request body can be written while the
+/// response is read, from two futures on the same task: a proxy relaying
+/// a bidirectional stream does both at once.
 pub struct Http2Stream {
     inner: Rc<Inner>,
     id: u32,
-    finished: bool,
+    finished: Cell<bool>,
 }
 
 impl std::fmt::Debug for Http2Stream {
@@ -355,8 +369,8 @@ impl Http2Stream {
     ///
     /// # Errors
     /// If the stream was reset or the connection lost.
-    pub async fn write(&mut self, data: &[u8]) -> Result<(), ClientError> {
-        if self.finished {
+    pub async fn write(&self, data: &[u8]) -> Result<(), ClientError> {
+        if self.finished.get() {
             return Err(ClientError::InvalidRequest("the request body was finished"));
         }
         let mut data = Some(data.to_vec());
@@ -378,7 +392,7 @@ impl Http2Stream {
                 }
                 Some(_) => {
                     if let Some(state) = shared.state(id) {
-                        state.waker = Some(cx.waker().clone());
+                        state.send_waker = Some(cx.waker().clone());
                     }
                     Poll::Pending
                 }
@@ -388,8 +402,8 @@ impl Http2Stream {
     }
 
     /// End the request body.
-    pub fn finish(&mut self) {
-        if !std::mem::replace(&mut self.finished, true) {
+    pub fn finish(&self) {
+        if !self.finished.replace(true) {
             let mut shared = self.inner.shared.borrow_mut();
             shared.conn.finish(self.id);
             shared.wake();
@@ -400,7 +414,7 @@ impl Http2Stream {
     ///
     /// # Errors
     /// If the stream was reset or the connection lost before it came.
-    pub async fn response(&mut self) -> Result<(StatusCode, HeaderList), ClientError> {
+    pub async fn response(&self) -> Result<(StatusCode, HeaderList), ClientError> {
         poll_fn(|cx| {
             let mut shared = self.inner.shared.borrow_mut();
             let state = shared.state(self.id).ok_or_else(|| reset_error(LOST))?;
@@ -425,7 +439,7 @@ impl Http2Stream {
     ///
     /// # Errors
     /// If the stream was reset or the connection lost.
-    pub async fn read(&mut self, buf: &mut Vec<u8>) -> Result<usize, ClientError> {
+    pub async fn read(&self, buf: &mut Vec<u8>) -> Result<usize, ClientError> {
         poll_fn(|cx| {
             let mut shared = self.inner.shared.borrow_mut();
             let id = self.id;
@@ -452,7 +466,7 @@ impl Http2Stream {
 
     /// The trailers, once [`Http2Stream::read`] has returned zero, if the
     /// server sent any.
-    pub fn trailers(&mut self) -> Option<HeaderList> {
+    pub fn trailers(&self) -> Option<HeaderList> {
         let mut shared = self.inner.shared.borrow_mut();
         shared.state(self.id).and_then(|s| s.trailers.take())
     }
@@ -493,9 +507,7 @@ async fn drive(io: Io, shared: Rc<RefCell<Shared>>) {
                 s.conn.transmit(&mut out);
                 // Room may have opened up for a waiting write.
                 for stream in &mut s.streams {
-                    if let Some(waker) = stream.waker.take() {
-                        waker.wake();
-                    }
+                    stream.wake();
                 }
                 s.conn.error().is_some()
             };

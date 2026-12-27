@@ -382,7 +382,9 @@ HTTP/2 there is `kinetio_http::client::Http2Client`, one
 multiplexed connection whose requests are streams written and read as
 they go; the gRPC `Channel` runs on it. `Http2Client::request_to` names the
 request's `:authority` itself, as a reverse proxy passes on the host its
-own client asked for. Name lookups use the system resolver on kinetio's
+own client asked for. An `Http2Stream`'s methods take `&self`, so its
+request body can be written while its response is read, as a proxy
+relaying a bidirectional stream must. Name lookups use the system resolver on kinetio's
 blocking pool.
 
 `Client` allocates a few times per request (the URL, the headers, the
