@@ -490,3 +490,115 @@ fn https_needs_the_tls_feature() {
     let nobody = listener.accept().map(drop).unwrap_err();
     assert_eq!(nobody.kind(), std::io::ErrorKind::WouldBlock);
 }
+
+/// An HTTP/2 request can name the host it is for, as a reverse proxy
+/// passes on its own client's, and still go to the server connected to.
+#[test]
+fn http2_request_names_its_authority() {
+    let server = TestServer::start(Config::default(), || {
+        Router::new().route(
+            "/host",
+            get(async |req: Request<'_>| {
+                Response::text(req.header("host").unwrap_or("none").to_owned())
+            }),
+        )
+    });
+    let url = format!("http://{}", server.addr);
+    let addr = server.addr.to_string();
+    run(async move {
+        let client = kinetio_http::client::Http2Client::connect(&url, None)
+            .await
+            .unwrap();
+        let headers = kinetio_http::HeaderList::new();
+        for (authority, want) in [
+            (Some("mimir.example:8443"), "mimir.example:8443"),
+            (None, addr.as_str()),
+        ] {
+            let stream = match authority {
+                Some(authority) => {
+                    client
+                        .request_to("GET", authority, "/host", &headers, true)
+                        .await
+                }
+                None => client.request("GET", "/host", &headers, true).await,
+            }
+            .unwrap();
+            let (status, _) = stream.response().await.unwrap();
+            assert_eq!(status, StatusCode::OK);
+            let mut body = Vec::new();
+            while stream.read(&mut body).await.unwrap() > 0 {}
+            assert_eq!(String::from_utf8(body).unwrap(), want);
+        }
+        for bad in ["", "evil.example\r\nx-injected: 1", "a b"] {
+            let refused = client.request_to("GET", bad, "/host", &headers, true).await;
+            assert!(
+                matches!(refused, Err(ClientError::InvalidRequest(_))),
+                "{bad:?}: {refused:?}"
+            );
+        }
+    });
+    server.stop();
+}
+
+/// The request body of an HTTP/2 stream can be written while its response
+/// is read, from another task: an echo of more than the flow-control
+/// windows hold finishes only if both go at once.
+#[test]
+fn http2_stream_writes_while_it_reads() {
+    let server = TestServer::start(Config::default(), || {
+        Router::new().route(
+            "/echo",
+            stream(
+                Method::Post,
+                async |_: Request<'_>, mut body: BodyReader, mut response: ResponseWriter| {
+                    let mut piece = Vec::new();
+                    while let Ok(1..) = body.read(&mut piece).await {
+                        if response.write_vec(&mut piece).await.is_err() {
+                            return;
+                        }
+                    }
+                    response.finish(None);
+                },
+            ),
+        )
+    });
+    let url = format!("http://{}", server.addr);
+    run(async move {
+        let client = kinetio_http::client::Http2Client::connect(&url, None)
+            .await
+            .unwrap();
+        let headers = kinetio_http::HeaderList::new();
+        let stream = std::rc::Rc::new(
+            client
+                .request("POST", "/echo", &headers, false)
+                .await
+                .unwrap(),
+        );
+        const TOTAL: usize = 8 << 20;
+        let writer = {
+            let stream = stream.clone();
+            kinetio::spawn(async move {
+                let piece = vec![7u8; 64 * 1024];
+                for _ in 0..TOTAL / piece.len() {
+                    stream.write(&piece).await.unwrap();
+                }
+                stream.finish();
+            })
+        };
+        let (status, _) = stream.response().await.unwrap();
+        assert_eq!(status, StatusCode::OK);
+        let (mut total, mut piece) = (0, Vec::new());
+        loop {
+            piece.clear();
+            let n = stream.read(&mut piece).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            assert!(piece.iter().all(|&b| b == 7));
+            total += n;
+        }
+        writer.await.unwrap();
+        assert_eq!(total, TOTAL);
+    });
+    server.stop();
+}
