@@ -9,16 +9,15 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
+use kinetio::net::TcpListener;
 #[cfg(feature = "http3")]
 use kinetio::net::UdpSocket;
-use kinetio::net::{TcpListener, TcpStream};
 use kinetio_http_service::Service;
 #[cfg(feature = "tls")]
 use kinetio_http_tls::ServerConfig as TlsConfig;
 
 use crate::conn;
 use crate::io::Io;
-use crate::spread::{Port, Spread};
 
 /// Without TLS no value of this exists, and every connection is plain.
 #[cfg(not(feature = "tls"))]
@@ -148,9 +147,8 @@ impl Server {
 
     /// Number of cores to run on. Defaults to all available; at least 1.
     ///
-    /// Linux spreads connections over the cores by a hash of their
-    /// addresses. macOS and FreeBSD would give them all to one core, so
-    /// there the server spreads them itself, evenly, as they open. HTTP/3
+    /// New connections are spread over the cores: by the kernel on Linux and
+    /// FreeBSD, by a hash of their addresses, and by kinetio on macOS. HTTP/3
     /// runs on one core everywhere (see `with_http3`).
     pub fn workers(mut self, workers: usize) -> Server {
         self.workers = workers.max(1);
@@ -242,13 +240,9 @@ impl Server {
             .workers(workers)
             .spin(config.idle_spin);
         let listeners = Listeners::new(addr, &builder, steer)?;
-        let spread = Spread::new(workers);
         let (make_service, shutdown, tls) = (&make_service, &shutdown, &tls);
-        let (listeners, spread) = (&listeners, &spread);
+        let listeners = &listeners;
         let results = builder.run(move |core| async move {
-            // Taken before anything can fail: a core that gives up drops
-            // it, and the others stop handing it connections.
-            let port = spread.as_ref().and_then(|spread| spread.port(core));
             let listener = listeners.open(core)?;
             let service = Rc::new(make_service(core));
             #[cfg(feature = "http3")]
@@ -265,15 +259,7 @@ impl Server {
                 }
                 _ => None,
             };
-            accept_loop(
-                listener,
-                port,
-                service,
-                config,
-                tls.clone(),
-                shutdown.clone(),
-            )
-            .await?;
+            accept_loop(listener, service, config, tls.clone(), shutdown.clone()).await?;
             #[cfg(feature = "http3")]
             match quic {
                 Some(quic) => quic
@@ -290,8 +276,8 @@ impl Server {
 
 /// Where the cores of a [`Server`] get their listeners.
 enum Listeners {
-    /// Each core binds its own; the kernel's hash picks one, or, where it
-    /// does not, [`Spread`] does its work.
+    /// Each core binds its own; the kernel's hash picks one, or, on macOS,
+    /// kinetio does.
     Hashed(SocketAddr),
     /// Bound together, before the cores start.
     #[cfg(target_os = "linux")]
@@ -345,7 +331,7 @@ pub async fn serve_on<S>(
 where
     S: Service + 'static,
 {
-    accept_loop(listener, None, Rc::new(service), config, None, shutdown).await
+    accept_loop(listener, Rc::new(service), config, None, shutdown).await
 }
 
 /// As [`serve_on`], serving TLS 1.3 with `tls`.
@@ -363,21 +349,11 @@ pub async fn serve_tls_on<S>(
 where
     S: Service + 'static,
 {
-    accept_loop(
-        listener,
-        None,
-        Rc::new(service),
-        config,
-        Some(tls),
-        shutdown,
-    )
-    .await
+    accept_loop(listener, Rc::new(service), config, Some(tls), shutdown).await
 }
 
-/// `port` is this core's end of a [`Spread`], if the server needs one.
 async fn accept_loop<S>(
     listener: TcpListener,
-    mut port: Option<Port>,
     service: Rc<S>,
     config: Config,
     tls: Option<Arc<TlsConfig>>,
@@ -387,28 +363,6 @@ where
     S: Service + 'static,
 {
     let state = Rc::new(CoreState::default());
-    let start = |(stream, peer): (TcpStream, SocketAddr)| {
-        // Responses are written in one piece, so Nagle only adds delay.
-        let _ = stream.set_nodelay(true);
-        let (service, state) = (service.clone(), state.clone());
-        let tls = tls.clone();
-        drop(kinetio::spawn(async move {
-            let io = match tls {
-                None => Io::Plain(stream),
-                #[cfg(not(feature = "tls"))]
-                Some(tls) => match *tls {},
-                #[cfg(feature = "tls")]
-                Some(tls) => match Io::tls(stream, &tls) {
-                    Ok(io) => io,
-                    // Without random numbers there can be no
-                    // handshake; refuse the connection.
-                    Err(_) => return,
-                },
-            };
-            conn::serve(&io, peer, service, config, state).await;
-            io.close().await;
-        }));
-    };
 
     // The tick only exists to notice a shutdown request; a server without a
     // shutdown handle arms no timer and sleeps in the kernel while idle.
@@ -417,14 +371,6 @@ where
         let accepted = {
             let mut accept = pin!(listener.accept());
             poll_fn(|cx| {
-                // First, or a flood of new connections would keep this core
-                // from the ones it was given. Started from in here because
-                // giving up the accept could lose the connection it has.
-                if let Some(port) = &mut port {
-                    while let Poll::Ready(conn) = port.poll_given(cx) {
-                        start(conn);
-                    }
-                }
                 if let Poll::Ready(result) = accept.as_mut().poll(cx) {
                     return Poll::Ready(Some(result));
                 }
@@ -445,21 +391,32 @@ where
         };
         match accepted {
             None => break,
-            Some(Ok(conn)) => {
-                let mine = match &mut port {
-                    Some(port) => port.give(conn),
-                    None => Some(conn),
-                };
-                if let Some(conn) = mine {
-                    start(conn);
-                }
+            Some(Ok((stream, peer))) => {
+                // Responses are written in one piece, so Nagle only adds delay.
+                let _ = stream.set_nodelay(true);
+                let (service, state) = (service.clone(), state.clone());
+                let tls = tls.clone();
+                drop(kinetio::spawn(async move {
+                    let io = match tls {
+                        None => Io::Plain(stream),
+                        #[cfg(not(feature = "tls"))]
+                        Some(tls) => match *tls {},
+                        #[cfg(feature = "tls")]
+                        Some(tls) => match Io::tls(stream, &tls) {
+                            Ok(io) => io,
+                            // Without random numbers there can be no
+                            // handshake; refuse the connection.
+                            Err(_) => return,
+                        },
+                    };
+                    conn::serve(&io, peer, service, config, state).await;
+                    io.close().await;
+                }));
             }
             Some(Err(_)) => kinetio::time::sleep(ACCEPT_BACKOFF).await,
         }
     }
 
-    // Connections other cores accept from now on are theirs to serve.
-    drop(port);
     // Drain: connections close after the response they are working on.
     state.draining.set(true);
     let deadline = Instant::now() + config.shutdown_grace;
