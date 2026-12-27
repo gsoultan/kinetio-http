@@ -380,7 +380,9 @@ It does not follow redirects, speak HTTP/2 or HTTP/3, or stream bodies:
 requests and responses are held in memory, the latter up to a limit. For
 HTTP/2 there is `kinetio_http::client::Http2Client`, one
 multiplexed connection whose requests are streams written and read as
-they go; the gRPC `Channel` runs on it. Name lookups use the system resolver on kinetio's
+they go; the gRPC `Channel` runs on it. `Http2Client::request_to` names the
+request's `:authority` itself, as a reverse proxy passes on the host its
+own client asked for. Name lookups use the system resolver on kinetio's
 blocking pool.
 
 `Client` allocates a few times per request (the URL, the headers, the

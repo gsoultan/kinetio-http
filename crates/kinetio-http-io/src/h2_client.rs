@@ -246,10 +246,49 @@ impl Http2Client {
         headers: &HeaderList,
         end_stream: bool,
     ) -> Result<Http2Stream, ClientError> {
+        self.open(method, &self.inner.authority, path, headers, end_stream)
+            .await
+    }
+
+    /// [`Http2Client::request`] with `authority` as the request's
+    /// `:authority` in place of the connected server's: what a reverse
+    /// proxy does to pass on the host its own client asked for. The
+    /// connection still goes to the server it was made to.
+    ///
+    /// # Errors
+    /// If `authority` is empty or holds characters a host and port cannot,
+    /// or if the connection is closed or lost.
+    pub async fn request_to(
+        &self,
+        method: &str,
+        authority: &str,
+        path: &str,
+        headers: &HeaderList,
+        end_stream: bool,
+    ) -> Result<Http2Stream, ClientError> {
+        if authority.is_empty()
+            || !authority
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~:[]%!$&'()*+,;=@".contains(&b))
+        {
+            return Err(ClientError::InvalidRequest("unusable authority"));
+        }
+        self.open(method, authority, path, headers, end_stream)
+            .await
+    }
+
+    async fn open(
+        &self,
+        method: &str,
+        authority: &str,
+        path: &str,
+        headers: &HeaderList,
+        end_stream: bool,
+    ) -> Result<Http2Stream, ClientError> {
         let head = RequestHead {
             method,
             scheme: self.inner.scheme,
-            authority: &self.inner.authority,
+            authority,
             path,
         };
         let id = poll_fn(|cx| {
