@@ -32,11 +32,24 @@ jobs:
       - run: cargo test --workspace --all-features --release
 
   macos:
-    # The kernel does not spread connections over the cores here, so the
-    # server does. Without the TLS tests: the system's curl has no TLS 1.3.
+    # The kernel does not spread connections over the cores here; kinetio
+    # does. Without the TLS tests: the system's curl has no TLS 1.3.
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install # version and components: rust-toolchain.toml
       - run: cargo clippy -p kinetio-http-io -p kinetio-http --all-targets -- -D warnings
       - run: cargo test -p kinetio-http-io -p kinetio-http
+
+  freebsd:
+    # Only that every core gets connections, which takes an option of its own.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: "14.3"
+          usesh: true
+          prepare: pkg install -y rust
+          run: cargo test -p kinetio-http --test workers
