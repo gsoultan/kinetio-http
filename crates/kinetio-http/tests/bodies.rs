@@ -128,7 +128,9 @@ impl Service for Bodies {
                 let size = size("size").unwrap();
                 let send = req.query_param("send").map_or(size, |v| v.parse().unwrap());
                 let mut headers = HeaderList::new();
-                headers.insert("x-kind", "bytes").unwrap();
+                headers
+                    .insert_fmt("x-size", format_args!("{size}"))
+                    .unwrap();
                 out.send_sized_head(StatusCode::OK, headers, size as u64);
                 if req.method() == Method::Head {
                     return;
