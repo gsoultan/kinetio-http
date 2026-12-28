@@ -98,7 +98,7 @@ dependencies = [
 [[package]]
 name = "kinetio"
 version = "0.3.4"
-source = "git+https://github.com/gsoultan/kinetio?rev=de3d43fdedb8ef9d473b5aa5c36a788d5e7d475d#de3d43fdedb8ef9d473b5aa5c36a788d5e7d475d"
+source = "git+https://github.com/gsoultan/kinetio?rev=dc3e109343fdb341d9af71a86a653b1d714b03b4#dc3e109343fdb341d9af71a86a653b1d714b03b4"
 dependencies = [
  "kinetio-macros",
 ]
@@ -222,7 +222,7 @@ dependencies = [
 [[package]]
 name = "kinetio-macros"
 version = "0.3.4"
-source = "git+https://github.com/gsoultan/kinetio?rev=de3d43fdedb8ef9d473b5aa5c36a788d5e7d475d#de3d43fdedb8ef9d473b5aa5c36a788d5e7d475d"
+source = "git+https://github.com/gsoultan/kinetio?rev=dc3e109343fdb341d9af71a86a653b1d714b03b4#dc3e109343fdb341d9af71a86a653b1d714b03b4"
 
 [[package]]
 name = "libc"
