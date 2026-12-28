@@ -131,8 +131,11 @@ async fn handle_stream<S: Service>(
     transport: Transport,
 ) {
     let peer = conn.borrow().peer;
-    let outcome =
-        crate::conn::catch(service.call_stream(view(&req, &[], peer), body, response)).await;
+    let request = view(&req, &[], peer);
+    if request.method() == Method::Head {
+        transport.set_bodyless();
+    }
+    let outcome = crate::conn::catch(service.call_stream(request, body, response)).await;
     if outcome.is_err() {
         transport.abort();
     }

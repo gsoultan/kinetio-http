@@ -11,7 +11,7 @@
 //! (an SDK for one API, a proxy to one upstream) gets a request path
 //! that does not touch the allocator.
 
-use std::io;
+use std::io::{self, Write as _};
 use std::time::Duration;
 
 use kinetio_http_codec::h1::{parse_response_head, ChunkDecoder, ResponseFraming, ResponseHead};
@@ -31,6 +31,9 @@ const MIN_READ: usize = 16 * 1024;
 const KEEP: usize = 64 * 1024;
 /// Largest response head accepted.
 const MAX_HEAD: usize = 64 * 1024;
+/// A chunk up to this size is copied next to its length, to go out in one
+/// write with it.
+const INLINE_CHUNK: usize = 16 * 1024;
 
 /// A response read by [`ClientConn::round_trip`]. The body stays in the
 /// connection: see [`ClientConn::body`].
@@ -106,6 +109,23 @@ pub struct ClientConn {
     at: usize,
     /// Whether the connection can be reused after that.
     keep: bool,
+    /// What is still to be sent of a body that
+    /// [`ClientConn::send_head`] announced.
+    sending: Sending,
+    /// The line before a chunk, or a small chunk with its lines.
+    framed: Vec<u8>,
+}
+
+/// The unsent part of a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sending {
+    /// No request is being sent in pieces.
+    Idle,
+    Length(u64),
+    /// Chunks; whether one has been sent, whose line end is still due.
+    Chunked(bool),
+    /// A write failed or was dropped. The server may have answered before.
+    Broken,
 }
 
 /// The unread part of a body.
@@ -183,6 +203,8 @@ impl ClientConn {
             rest: Rest::Lost,
             at: 0,
             keep: false,
+            sending: Sending::Idle,
+            framed: Vec::new(),
         }
     }
 
@@ -334,8 +356,14 @@ impl ClientConn {
         on_header: impl FnMut(&str, &str),
     ) -> Result<ConnResponse, ConnError> {
         let parsed = self.head(request, head, on_header).await?;
+        Ok(self.started(&parsed, true))
+    }
+
+    /// The response's head has been read; its body is next. `sent` says
+    /// that all of the request was sent.
+    fn started(&mut self, parsed: &ResponseHead, sent: bool) -> ConnResponse {
         self.at = parsed.head_len;
-        self.keep = parsed.keep_alive && parsed.status != StatusCode::SWITCHING_PROTOCOLS;
+        self.keep = sent && parsed.keep_alive && parsed.status != StatusCode::SWITCHING_PROTOCOLS;
         match parsed.framing {
             ResponseFraming::None | ResponseFraming::Length(0) => self.finish(),
             ResponseFraming::Length(n) => self.rest = Rest::Length(n),
@@ -345,10 +373,10 @@ impl ClientConn {
                 self.rest = Rest::UntilClose;
             }
         }
-        Ok(ConnResponse {
+        ConnResponse {
             status: parsed.status,
             reusable: self.usable,
-        })
+        }
     }
 
     /// Read some of the body that [`ClientConn::start`] left, as much as
@@ -436,6 +464,136 @@ impl ClientConn {
         Ok(n)
     }
 
+    /// Send the head of a request whose body follows in pieces, given to
+    /// [`ClientConn::send_body`]. [`ClientConn::respond`] ends the body and
+    /// reads the response. This is the way to send a body too large to
+    /// hold in memory, or one that is still being made.
+    ///
+    /// `head` is the request line and the headers, with the empty line
+    /// that ends them. It must announce the body as `length` does:
+    /// `content-length` with that number, or `transfer-encoding: chunked`
+    /// if it is `None`. The buffer is lent and handed back like that of
+    /// [`ClientConn::round_trip`].
+    ///
+    /// # Errors
+    /// As [`ClientConn::round_trip`], for a connection that is not usable
+    /// or a write that failed.
+    pub async fn send_head(
+        &mut self,
+        head: &mut Vec<u8>,
+        length: Option<u64>,
+    ) -> Result<(), ConnError> {
+        self.begin()?;
+        self.sending = Sending::Broken;
+        self.write(head).await?;
+        self.sending = length.map_or(Sending::Chunked(false), Sending::Length);
+        Ok(())
+    }
+
+    /// Send `piece`, the next part of the body that
+    /// [`ClientConn::send_head`] announced. A piece of 16 KiB or more goes
+    /// to the socket without being copied. The buffer is lent and handed
+    /// back with its contents.
+    ///
+    /// # Errors
+    /// [`ClientError::Io`] if the write failed. The server may have
+    /// answered and closed without waiting for the whole body, to refuse
+    /// it for instance: [`ClientConn::respond`] then still reads the
+    /// answer. [`ClientError::InvalidRequest`] if no body is being sent,
+    /// or for more of it than was announced; nothing is sent then.
+    pub async fn send_body(&mut self, piece: &mut Vec<u8>) -> Result<(), ConnError> {
+        let refuse = |why| {
+            Err(ConnError {
+                error: ClientError::InvalidRequest(why),
+                stale: false,
+                status: None,
+            })
+        };
+        match self.sending {
+            Sending::Idle | Sending::Broken => refuse("no body is being sent"),
+            // An empty chunk would end the body.
+            _ if piece.is_empty() => Ok(()),
+            Sending::Length(left) => {
+                let Some(left) = left.checked_sub(piece.len() as u64) else {
+                    return refuse("the body is longer than announced");
+                };
+                // Broken until the write is done, in case it is dropped.
+                self.sending = Sending::Broken;
+                self.write(piece).await?;
+                self.sending = Sending::Length(left);
+                Ok(())
+            }
+            Sending::Chunked(started) => {
+                self.sending = Sending::Broken;
+                let mut framed = std::mem::take(&mut self.framed);
+                framed.clear();
+                if started {
+                    framed.extend_from_slice(b"\r\n");
+                }
+                // Writing to a `Vec` cannot fail.
+                let _ = write!(framed, "{:x}\r\n", piece.len());
+                let inline = piece.len() <= INLINE_CHUNK;
+                if inline {
+                    framed.extend_from_slice(piece);
+                }
+                let sent = self.write(&mut framed).await;
+                self.framed = framed;
+                sent?;
+                if !inline {
+                    self.write(piece).await?;
+                }
+                self.sending = Sending::Chunked(true);
+                Ok(())
+            }
+        }
+    }
+
+    /// End the body that [`ClientConn::send_body`] sent and read the
+    /// response as far as its body, as [`ClientConn::start`] does:
+    /// [`ClientConn::read_body`] reads that.
+    ///
+    /// After a failed [`send_body`](Self::send_body) this returns the
+    /// answer the server gave before it stopped reading, if there is one;
+    /// the connection cannot be used again then.
+    ///
+    /// # Errors
+    /// As [`ClientConn::start`], and [`ClientError::InvalidRequest`] if
+    /// less of the body was sent than announced.
+    pub async fn respond(
+        &mut self,
+        on_header: impl FnMut(&str, &str),
+    ) -> Result<ConnResponse, ConnError> {
+        let sending = std::mem::replace(&mut self.sending, Sending::Idle);
+        let why = match sending {
+            Sending::Idle => Some("no request is being sent"),
+            Sending::Length(1..) => Some("the body is shorter than announced"),
+            _ => None,
+        };
+        if let Some(why) = why {
+            return Err(ConnError {
+                error: ClientError::InvalidRequest(why),
+                stale: false,
+                status: None,
+            });
+        }
+        let mut sent = sending != Sending::Broken;
+        if let Sending::Chunked(started) = sending {
+            let mut framed = std::mem::take(&mut self.framed);
+            framed.clear();
+            framed.extend_from_slice(if started {
+                b"\r\n0\r\n\r\n"
+            } else {
+                b"0\r\n\r\n"
+            });
+            // The server may have answered without waiting for the end. If
+            // it did not, reading its answer fails too.
+            sent = self.write(&mut framed).await.is_ok();
+            self.framed = framed;
+        }
+        let parsed = self.read_head(false, on_header).await?;
+        Ok(self.started(&parsed, sent))
+    }
+
     async fn read_chunks(
         &mut self,
         mut decoder: ChunkDecoder,
@@ -480,8 +638,15 @@ impl ClientConn {
         &mut self,
         request: &mut Vec<u8>,
         head: bool,
-        mut on_header: impl FnMut(&str, &str),
+        on_header: impl FnMut(&str, &str),
     ) -> Result<ResponseHead, ConnError> {
+        self.begin()?;
+        self.write(request).await?;
+        self.read_head(head, on_header).await
+    }
+
+    /// Start an exchange, if the connection can carry one.
+    fn begin(&mut self) -> Result<(), ConnError> {
         if !self.usable {
             return Err(ConnError {
                 error: ClientError::InvalidRequest("the connection is no longer usable"),
@@ -492,6 +657,7 @@ impl ClientConn {
         // Unusable until this exchange finishes: a future dropped part way
         // leaves it so.
         self.usable = false;
+        self.sending = Sending::Idle;
         self.rest = Rest::Lost;
         self.body = None;
         self.chunked.clear();
@@ -502,19 +668,32 @@ impl ClientConn {
         if self.chunked.capacity() > KEEP {
             self.chunked.shrink_to(KEEP);
         }
-        let reused = self.used;
+        Ok(())
+    }
 
+    /// Write a part of the request.
+    async fn write(&mut self, data: &mut Vec<u8>) -> Result<(), ConnError> {
+        let (written, returned) = self.io.write_all(std::mem::take(data)).await;
+        *data = returned;
+        written.map_err(|error| ConnError {
+            error: ClientError::Io(error),
+            stale: self.used,
+            status: None,
+        })
+    }
+
+    /// Read the response's head, which is left at the front of the buffer.
+    async fn read_head(
+        &mut self,
+        head: bool,
+        mut on_header: impl FnMut(&str, &str),
+    ) -> Result<ResponseHead, ConnError> {
+        let reused = self.used;
         let fail = |error, received: bool, status: Option<StatusCode>| ConnError {
             error,
             stale: reused && !received,
             status,
         };
-
-        let (written, returned) = self.io.write_all(std::mem::take(request)).await;
-        *request = returned;
-        if let Err(error) = written {
-            return Err(fail(ClientError::Io(error), false, None));
-        }
 
         // Read heads until a final one; interim (1xx) responses are skipped.
         let parsed = loop {

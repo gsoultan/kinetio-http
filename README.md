@@ -74,7 +74,12 @@ third-party crates.
   a request body as it arrives and write the response in pieces with
   trailers, with backpressure in both directions and no body size limit.
   Register one with `routing::stream(Method::Post, handler)`. Over
-  HTTP/1.1 the response is chunked.
+  HTTP/1.1 the response is chunked, unless the handler says how long it is
+  (`send_sized_head`), and then its buffers go to the socket as they are.
+  A response that ends before its length, or that the handler gives up on
+  (`abort`), is cut off rather than passed off as complete. Implementing
+  `Service::call_stream` directly, such an exchange allocates nothing once
+  warm (`crates/kinetio-http/tests/bodies.rs`).
 * Server-sent events on top of that: `kinetio_http::sse`.
 * WebSocket (RFC 6455) over HTTP/1.1: `kinetio_http::ws`, with fragmented
   messages, automatic pongs, the closing handshake, subprotocols and a
@@ -376,7 +381,8 @@ tunnel: give the builder `Proxies`, made by hand or by
 `Proxies::from_env()` from `HTTP_PROXY`, `HTTPS_PROXY` and `NO_PROXY`. The
 environment is not looked at unasked.
 
-It does not follow redirects, speak HTTP/2 or HTTP/3, or stream bodies:
+It does not follow redirects, speak HTTP/2 or HTTP/3, or stream bodies
+(`ClientConn`, below, does):
 requests and responses are held in memory, the latter up to a limit. For
 HTTP/2 there is `kinetio_http::client::Http2Client`, one
 multiplexed connection whose requests are streams written and read as
@@ -396,7 +402,10 @@ exchange, so a warm exchange allocates nothing (`tests/client_conn.rs`
 counts). An exchange that fails or is dropped part way leaves the
 connection unusable rather than half read, and a failure on a reused
 connection before any of the response arrived is flagged as stale so the
-caller can decide whether its request is safe to repeat.
+caller can decide whether its request is safe to repeat. Bodies too large
+to hold in memory go through it in pieces: `send_head`, `send_body` and
+`respond` send one, with a length or in chunks, and `start` and `read_body`
+receive one.
 
 For a response too large to hold, or one that must end up in a place of
 the caller's, `ClientConn::start` reads the head alone and `read_body`
