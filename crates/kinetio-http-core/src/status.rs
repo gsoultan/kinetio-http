@@ -32,6 +32,8 @@ statuses! {
     ACCEPTED = 202, "Accepted";
     /// 204 No Content
     NO_CONTENT = 204, "No Content";
+    /// 206 Partial Content
+    PARTIAL_CONTENT = 206, "Partial Content";
     /// 301 Moved Permanently
     MOVED_PERMANENTLY = 301, "Moved Permanently";
     /// 302 Found
@@ -66,6 +68,8 @@ statuses! {
     URI_TOO_LONG = 414, "URI Too Long";
     /// 415 Unsupported Media Type
     UNSUPPORTED_MEDIA_TYPE = 415, "Unsupported Media Type";
+    /// 416 Range Not Satisfiable
+    RANGE_NOT_SATISFIABLE = 416, "Range Not Satisfiable";
     /// 422 Unprocessable Content
     UNPROCESSABLE_ENTITY = 422, "Unprocessable Content";
     /// 426 Upgrade Required
