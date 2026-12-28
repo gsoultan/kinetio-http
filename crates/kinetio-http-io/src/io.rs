@@ -3,6 +3,7 @@
 use std::io;
 
 use kinetio::buf::IoBuf;
+use kinetio::fs::File;
 use kinetio::net::TcpStream;
 
 #[cfg(feature = "tls")]
@@ -39,6 +40,21 @@ impl Io {
                 let result = tls.write_all(buf.as_ref()).await;
                 (result, buf)
             }
+        }
+    }
+
+    /// Send part of `file`, as [`TcpStream::send_file`] does. TLS has to
+    /// encrypt it, so it cannot.
+    pub(crate) async fn send_file(
+        &self,
+        file: File,
+        pos: u64,
+        len: u64,
+    ) -> (io::Result<u64>, File) {
+        match self {
+            Io::Plain(tcp) => tcp.send_file(file, pos, len).await,
+            #[cfg(feature = "tls")]
+            Io::Tls(_) => (Err(io::ErrorKind::Unsupported.into()), file),
         }
     }
 

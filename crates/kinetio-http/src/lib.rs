@@ -108,6 +108,7 @@ pub mod time {
 /// Streamed exchanges: request bodies read as they arrive and responses
 /// written in pieces. See [`Service::call_stream`].
 pub mod stream {
+    pub use kinetio_http_io::write_file;
     pub use kinetio_http_service::stream::{BodyReader, Reset, ResponseWriter};
 }
 

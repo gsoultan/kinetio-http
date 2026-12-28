@@ -8,7 +8,9 @@
 //! and [`ResponseWriter::write`] waits while too much is queued.
 
 use std::cell::RefCell;
+use std::fs::File;
 use std::future::poll_fn;
+use std::io;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 
@@ -29,6 +31,23 @@ impl std::fmt::Display for Reset {
 }
 
 impl std::error::Error for Reset {}
+
+impl From<Reset> for io::Error {
+    fn from(_: Reset) -> io::Error {
+        io::ErrorKind::ConnectionReset.into()
+    }
+}
+
+/// Part of a file, to be sent as part of a body.
+#[derive(Debug)]
+pub struct FilePart {
+    /// The file.
+    pub file: File,
+    /// Where the part starts.
+    pub pos: u64,
+    /// How long it is.
+    pub len: u64,
+}
 
 /// The head of a streamed response.
 #[derive(Debug)]
@@ -53,6 +72,12 @@ struct State {
     /// Headers to add to the head when it is set.
     extra: Option<HeaderList>,
     outbound: Vec<u8>,
+    /// Whether the transport sends files itself.
+    takes_files: bool,
+    /// Goes out after `outbound`. Nothing is queued behind it: the handler
+    /// waits for `file_result`.
+    file: Option<FilePart>,
+    file_result: Option<io::Result<()>>,
     /// How the response ends, once the handler has said so.
     finish: Option<Option<HeaderList>>,
     done: bool,
@@ -79,12 +104,12 @@ impl State {
     /// Whether `n` more bytes can be written. More than the length that
     /// was announced would be taken for the next response, so then the
     /// exchange fails.
-    fn admit(&mut self, n: usize) -> Result<(), Reset> {
+    fn admit(&mut self, n: u64) -> Result<(), Reset> {
         if self.closed || self.aborted {
             return Err(Reset);
         }
         if self.length.is_some() {
-            match self.left.checked_sub(n as u64) {
+            match self.left.checked_sub(n) {
                 Some(left) => self.left = left,
                 None => {
                     self.fail();
@@ -329,7 +354,7 @@ impl ResponseWriter {
         self.set_head(StatusCode::OK, HeaderList::new(), false);
         {
             let mut state = self.state.borrow_mut();
-            state.admit(data.len())?;
+            state.admit(data.len() as u64)?;
             state.outbound.extend_from_slice(data);
             state.notify_transport();
         }
@@ -347,7 +372,7 @@ impl ResponseWriter {
     /// [`Reset`] if the stream is gone; the handler should stop.
     pub async fn write_vec(&mut self, data: &mut Vec<u8>) -> Result<(), Reset> {
         self.set_head(StatusCode::OK, HeaderList::new(), false);
-        self.state.borrow_mut().admit(data.len())?;
+        self.state.borrow_mut().admit(data.len() as u64)?;
         poll_fn(|cx| {
             let mut state = self.state.borrow_mut();
             if state.closed {
@@ -366,6 +391,46 @@ impl ResponseWriter {
         })
         .await?;
         self.wait_drained().await
+    }
+
+    /// Whether [`ResponseWriter::send_file`] works: the transport can send
+    /// files, and this response has an announced length.
+    #[must_use]
+    pub fn sends_files(&self) -> bool {
+        let state = self.state.borrow();
+        state.takes_files && state.length.is_some()
+    }
+
+    /// Have the transport send `len` bytes of `file` from `pos`, then close
+    /// it. Not every transport can: `kinetio_http::stream::write_file` does
+    /// the same with any, and is the one to use.
+    ///
+    /// # Errors
+    /// As for `write_file`, and [`Unsupported`](io::ErrorKind::Unsupported)
+    /// unless [`ResponseWriter::sends_files`].
+    pub async fn send_file(&mut self, file: File, pos: u64, len: u64) -> io::Result<()> {
+        if !self.sends_files() {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        {
+            let mut state = self.state.borrow_mut();
+            state.admit(len)?;
+            state.file_result = None;
+            state.file = Some(FilePart { file, pos, len });
+            state.notify_transport();
+        }
+        poll_fn(|cx| {
+            let mut state = self.state.borrow_mut();
+            if let Some(result) = state.file_result.take() {
+                return Poll::Ready(result);
+            }
+            if state.closed {
+                return Poll::Ready(Err(Reset.into()));
+            }
+            state.writer = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await
     }
 
     /// Wait until the transport has caught up enough to take more.
@@ -480,10 +545,43 @@ impl Transport {
         let mut state = self.state.borrow_mut();
         state.closed = true;
         state.outbound.clear();
+        state.file = None;
         for waker in [state.reader.take(), state.writer.take()]
             .into_iter()
             .flatten()
         {
+            waker.wake();
+        }
+    }
+
+    /// Say that this transport sends files itself, if the response has an
+    /// announced length: it then has to look for them with
+    /// [`Transport::take_file`].
+    pub fn accept_files(&self) {
+        self.state.borrow_mut().takes_files = true;
+    }
+
+    /// The part of a file to send next, once everything written before it
+    /// has been taken. The handler waits for [`Transport::file_sent`].
+    #[must_use]
+    pub fn take_file(&self) -> Option<FilePart> {
+        let mut state = self.state.borrow_mut();
+        if state.outbound.is_empty() {
+            state.file.take()
+        } else {
+            None
+        }
+    }
+
+    /// The part from [`Transport::take_file`] has been sent, or all but
+    /// `missing` bytes of it.
+    pub fn file_sent(&self, result: io::Result<()>, missing: u64) {
+        let mut state = self.state.borrow_mut();
+        // The response is then shorter than announced, unless the handler
+        // makes up for it.
+        state.left += missing;
+        state.file_result = Some(result);
+        if let Some(waker) = state.writer.take() {
             waker.wake();
         }
     }

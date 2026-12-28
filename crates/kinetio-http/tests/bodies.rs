@@ -18,8 +18,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use common::TestServer;
+use kinetio::fs::File;
 use kinetio_http::client::{ClientConn, ClientError, ConnError};
-use kinetio_http::stream::{BodyReader, ResponseWriter};
+use kinetio_http::stream::{write_file, BodyReader, ResponseWriter};
 use kinetio_http::{Config, HeaderList, Method, Request, Response, Service, StatusCode};
 
 thread_local! {
@@ -145,6 +146,27 @@ impl Service for Bodies {
                     at += n;
                 }
                 if req.query_param("abort").is_some() {
+                    out.abort();
+                }
+            }
+            // `size` bytes of the file at `path`, from `pos`.
+            "/file" => {
+                let (size, pos) = (size("size").unwrap(), size("pos").unwrap());
+                let file = File::open(&*req.query_param("path").unwrap())
+                    .await
+                    .unwrap();
+                if req.query_param("chunked").is_none() {
+                    out.send_sized_head(StatusCode::OK, HeaderList::new(), size as u64 + 6);
+                }
+                let sent = async {
+                    out.write(b"<<<").await?;
+                    write_file(&mut out, file, pos as u64, size as u64).await?;
+                    out.write(b">>>").await?;
+                    std::io::Result::Ok(())
+                }
+                .await;
+                if let Err(error) = sent {
+                    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
                     out.abort();
                 }
             }
@@ -344,8 +366,79 @@ fn a_refusal_ends_an_upload() {
     });
 }
 
+/// A file whose bytes are the pattern.
+struct Source(std::path::PathBuf);
+
+impl Source {
+    fn new(name: &str, size: usize) -> Source {
+        let name = format!("kinetio-http-{}-{name}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let mut bytes = Vec::new();
+        fill(&mut bytes, 0, size);
+        std::fs::write(&path, bytes).unwrap();
+        Source(path)
+    }
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Fetch part of a file, and check it if all of it came.
+async fn get_file(
+    conn: &mut ClientConn,
+    (head, buf): (&mut Vec<u8>, &mut Vec<u8>),
+    file: &Source,
+    (pos, size): (usize, usize),
+    more: &str,
+) -> Result<usize, ClientError> {
+    use std::io::Write;
+    let path = file.0.to_str().unwrap();
+    head.clear();
+    write!(
+        head,
+        "GET /file?path={path}&pos={pos}&size={size}{more} HTTP/1.1\r\nhost: t\r\n\r\n"
+    )
+    .unwrap();
+    conn.start(head, false, |_, _| {})
+        .await
+        .map_err(|e| e.error)?;
+    buf.clear();
+    while conn.read_body(buf).await? > 0 {}
+    let body = buf.strip_prefix(b"<<<").unwrap();
+    let body = body.strip_suffix(b">>>").unwrap();
+    assert!(body.iter().enumerate().all(|(i, b)| *b == byte(pos + i)));
+    Ok(body.len())
+}
+
+#[test]
+fn files_are_sent() {
+    const SIZE: usize = 3_000_000;
+    let file = Source::new("files", SIZE);
+    let server = server(false);
+    kinetio::Runtime::new().unwrap().block_on(async {
+        let mut conn = connect(&server).await;
+        let mut bufs = (Vec::new(), Vec::new());
+        for more in ["", "&chunked"] {
+            for part in [(0, SIZE), (100_001, 1_000_000), (0, 0), (SIZE - 1, 1)] {
+                let bufs = (&mut bufs.0, &mut bufs.1);
+                let got = get_file(&mut conn, bufs, &file, part, more).await;
+                assert_eq!(got.unwrap(), part.1);
+            }
+            // The connection is broken off when the file is too short.
+            let mut conn = connect(&server).await;
+            let bufs = (&mut bufs.0, &mut bufs.1);
+            let got = get_file(&mut conn, bufs, &file, (1, SIZE), more).await;
+            assert!(got.is_err());
+        }
+    });
+}
+
 #[test]
 fn streaming_does_not_allocate_once_warm() {
+    let file = Source::new("warm", 1_000_000);
     let server = server(true);
     TRACKED.with(|t| t.set(true));
     let runtime = kinetio::Runtime::new().unwrap();
@@ -353,12 +446,16 @@ fn streaming_does_not_allocate_once_warm() {
         let mut conn = connect(&server).await;
         let mut head = Vec::with_capacity(256);
         let mut buf = Vec::with_capacity(PIECE);
+        let mut whole = Vec::with_capacity(2_000_000);
         let mut round = async || {
             for (size, chunked) in [(1000, false), (300_000, false), (300_000, true)] {
                 let status = put(&mut conn, &mut head, &mut buf, size, PIECE, chunked).await;
                 assert_eq!(status.unwrap(), 200);
                 let got = get(&mut conn, &mut head, &mut buf, size, "").await;
                 assert_eq!(got.unwrap(), size);
+                let bufs = (&mut head, &mut whole);
+                let got = get_file(&mut conn, bufs, &file, (5, 900_000), "").await;
+                assert_eq!(got.unwrap(), 900_000);
             }
         };
         for _ in 0..50 {
@@ -369,7 +466,7 @@ fn streaming_does_not_allocate_once_warm() {
             round().await;
         }
         let after = ALLOCATIONS.load(Ordering::Relaxed);
-        assert_eq!(after - before, 0, "allocated during 1200 streamed requests");
+        assert_eq!(after - before, 0, "allocated during 1800 streamed requests");
         assert!(before > 0, "the counter is not wired up");
     });
 }

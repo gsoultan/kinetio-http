@@ -53,3 +53,7 @@ unimplemented = "deny"
 lto = "fat"
 codegen-units = 1
 panic = "unwind"
+
+# Until the release with `TcpStream::send_file`.
+[patch.crates-io]
+kinetio = { git = "https://github.com/gsoultan/kinetio", rev = "6966c144e8e741c150e732d8b4f9a40ca98c2498" }

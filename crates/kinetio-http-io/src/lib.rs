@@ -23,6 +23,7 @@ mod server;
 mod tls;
 #[cfg(feature = "tls")]
 mod tls_stream;
+mod write_file;
 
 pub use client::{Client, ClientBuilder, ClientError, ClientResponse, RequestBuilder};
 pub use client_conn::{ClientConn, ConnError, ConnResponse};
@@ -35,6 +36,7 @@ pub use proxy::{Proxies, Proxy};
 pub use server::serve_tls_on;
 pub use server::{serve_on, Config, Server, Shutdown};
 pub use tls::ClientConfig;
+pub use write_file::write_file;
 
 /// Timers on the current core's runtime.
 pub mod time {

@@ -6,16 +6,18 @@
 
 use std::cell::Cell;
 use std::future::{poll_fn, Future};
+use std::io;
 use std::pin::pin;
 use std::task::Poll;
 use std::time::Duration;
 
+use kinetio::fs::File;
 use kinetio_http_codec::h1::{
     encode_chunk, encode_head, encode_last_chunk, encode_stream_head, encode_upgrade_head,
     BodyFraming, ChunkDecoder, CONTINUE,
 };
 use kinetio_http_core::{pool, HeaderList, Request, StatusCode};
-use kinetio_http_service::stream::{exchange, Transport};
+use kinetio_http_service::stream::{exchange, FilePart, Transport};
 use kinetio_http_service::Service;
 
 use crate::conn::catch;
@@ -103,6 +105,9 @@ pub(crate) async fn serve<S: Service>(
     let (reader, writer, transport) = exchange();
     if mode.head_only {
         transport.set_bodyless();
+    }
+    if !stream.is_tls() {
+        transport.accept_files();
     }
     let mut handler = pin!(catch(service.call_stream(request, reader, writer)));
     let raw = mode.upgrade && framing == BodyFraming::None;
@@ -410,6 +415,17 @@ async fn write_response_through(
             }
         }
         if out.is_empty() && !finished {
+            if let Some(part) = transport.take_file() {
+                if body {
+                    if !send_file(stream, transport, part, mode).await {
+                        transport.close();
+                        return Err(Lost);
+                    }
+                } else {
+                    transport.file_sent(Ok(()), 0);
+                }
+                continue;
+            }
             woken().await;
             continue;
         }
@@ -433,4 +449,34 @@ async fn write(stream: &Io, out: &mut Vec<u8>, mode: Mode) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// Send part of a file and tell the handler how that went. False if the
+/// client will not take it in time.
+async fn send_file(stream: &Io, transport: &Transport, part: FilePart, mode: Mode) -> bool {
+    let (mut file, mut pos, mut len) = (File::from(part.file), part.pos, part.len);
+    while len > 0 {
+        let sending = stream.send_file(file, pos, len);
+        let (result, back) = match kinetio::time::timeout(mode.write_timeout, sending).await {
+            Ok(done) => done,
+            Err(_) => return false,
+        };
+        file = back;
+        match result.map(|sent| sent.min(len)) {
+            Ok(0) => {
+                transport.file_sent(Err(io::ErrorKind::UnexpectedEof.into()), len);
+                return true;
+            }
+            Ok(sent) => {
+                pos += sent;
+                len -= sent;
+            }
+            Err(error) => {
+                transport.file_sent(Err(error), len);
+                return true;
+            }
+        }
+    }
+    transport.file_sent(Ok(()), 0);
+    true
 }

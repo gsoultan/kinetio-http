@@ -76,6 +76,8 @@ third-party crates.
   Register one with `routing::stream(Method::Post, handler)`. Over
   HTTP/1.1 the response is chunked, unless the handler says how long it is
   (`send_sized_head`), and then its buffers go to the socket as they are.
+  Parts of files go out with `stream::write_file`, without TLS straight from
+  the kernel's memory.
   A response that ends before its length, or that the handler gives up on
   (`abort`), is cut off rather than passed off as complete. Implementing
   `Service::call_stream` directly, such an exchange allocates nothing once
