@@ -514,6 +514,72 @@ fn client_reconnects() {
     server.stop();
 }
 
+/// A request whose lists are short to send but would take more memory than
+/// the service allows is refused, in both formats.
+#[test]
+fn a_request_with_too_many_items_is_refused() {
+    use kinetio_http::client::Client;
+
+    #[derive(Message, Default)]
+    struct Names {
+        #[proto(1)]
+        names: Vec<StringValue>,
+    }
+    struct Lists;
+    impl GrpcService for Lists {
+        const NAME: &'static str = "tachyon.test.Lists";
+
+        async fn call(&self, _: &str, call: Call<'_>) -> Result<(), Status> {
+            call.unary(async |request: Names| {
+                Ok(Int32Value {
+                    value: request.names.len() as i32,
+                })
+            })
+            .await
+        }
+    }
+
+    let server = TestServer::start(Config::default(), || {
+        Routes::new()
+            .max_message_memory(10 * size_of::<StringValue>())
+            .add_service(Lists)
+    });
+    let base = format!("http://{}", server.addr);
+    kinetio::Runtime::new().unwrap().block_on(async move {
+        const PATH: &str = "/tachyon.test.Lists/Count";
+        let channel = Channel::connect(&base).await.unwrap();
+        let count = async |n: usize| {
+            let names = (0..n).map(|_| StringValue::default()).collect();
+            channel.unary::<_, Int32Value>(PATH, &Names { names }).await
+        };
+        assert_eq!(count(10).await.unwrap().value, 10);
+        let refused = count(11).await.unwrap_err();
+        assert_eq!(refused.code(), Code::ResourceExhausted);
+        assert_eq!(
+            refused.message(),
+            "the lists in the request take too much memory; send fewer items at a time"
+        );
+
+        let client = Client::new();
+        for (n, status, answer) in [
+            (10, 200, "{\"value\":10}"),
+            (11, 429, "\"resource_exhausted\""),
+        ] {
+            let response = client
+                .post(&format!("{base}{PATH}"))
+                .header("content-type", "application/json")
+                .body(format!("{{\"names\":[{}]}}", vec!["{}"; n].join(",")).into_bytes())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), status);
+            let body = String::from_utf8_lossy(response.body());
+            assert!(body.contains(answer), "{body}");
+        }
+    });
+    server.stop();
+}
+
 // ----- gRPC-Web -------------------------------------------------------
 
 /// connect-go's gRPC-Web client calls kinetio-http over HTTP/1.1.

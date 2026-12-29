@@ -137,7 +137,11 @@ supported, as is the standard `grpc.health.v1.Health` service
 caller drops the handler. Messages compressed with gzip are accepted,
 and `Routes::send_gzip(true)` compresses responses for callers that
 accept gzip; the message size limit applies after decompression. The
-test suite runs grpc-go against a kinetio-http server.
+memory that a message's lists and maps take is bounded as well, since an
+empty element is two bytes in the message but a whole struct in memory:
+to 16 MiB plus 64 times the size of the message, or to what
+`Routes::max_message_memory` sets. The test suite runs grpc-go against a
+kinetio-http server.
 
 ### Calling services
 

@@ -643,6 +643,7 @@ pub fn read_array<T: JsonValue>(values: &mut Vec<T>, parser: &mut Parser<'_>) ->
     values.clear();
     let mut array = parser.array()?;
     while array.next(parser)? {
+        parser.claim::<T>()?;
         values.push(T::get_json(parser)?);
     }
     Ok(())
@@ -704,6 +705,7 @@ where
     map.clear_entries();
     let mut object = parser.object()?;
     while let Some(name) = object.next_key(parser)? {
+        parser.claim::<(K, V)>()?;
         let key = K::get_key(&name).ok_or_else(|| invalid(parser, "a map key of the key type"))?;
         let value = if !V::NULLABLE && parser.parse_null()? {
             V::default()

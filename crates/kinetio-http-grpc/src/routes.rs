@@ -92,6 +92,7 @@ pub struct Routes<L = Nil, F = NotFound> {
     services: L,
     fallback: F,
     max_message: usize,
+    max_memory: Option<usize>,
     send_gzip: bool,
     web_cors: Option<&'static str>,
 }
@@ -104,6 +105,7 @@ impl Routes {
             services: Nil,
             fallback: NotFound,
             max_message: MAX_MESSAGE,
+            max_memory: None,
             send_gzip: false,
             web_cors: None,
         }
@@ -127,6 +129,7 @@ impl<L, F> Routes<L, F> {
             },
             fallback: self.fallback,
             max_message: self.max_message,
+            max_memory: self.max_memory,
             send_gzip: self.send_gzip,
             web_cors: self.web_cors,
         }
@@ -140,6 +143,7 @@ impl<L, F> Routes<L, F> {
             services: self.services,
             fallback,
             max_message: self.max_message,
+            max_memory: self.max_memory,
             send_gzip: self.send_gzip,
             web_cors: self.web_cors,
         }
@@ -169,6 +173,25 @@ impl<L, F> Routes<L, F> {
     #[must_use]
     pub fn max_message_size(mut self, bytes: usize) -> Routes<L, F> {
         self.max_message = bytes;
+        self
+    }
+
+    /// Set the most memory that the lists and maps in one request message
+    /// may take. Default: 16 MiB plus 64 times the size of the message.
+    ///
+    /// An empty element is two bytes of a message but a whole struct in
+    /// memory. Where messages may be large (a file in one field, say) but
+    /// their lists are short, set this to a small part of the machine's
+    /// memory. Packed numbers, text and bytes are not counted: the size of
+    /// the message bounds those. A call that needs more ends with
+    /// `resource_exhausted`.
+    ///
+    /// Once this is set, messages are read with
+    /// [`Message::merge`](kinetio_http_protobuf::Message::merge) and its
+    /// JSON counterpart, not with a `decode` that a type defines itself.
+    #[must_use]
+    pub fn max_message_memory(mut self, bytes: usize) -> Routes<L, F> {
+        self.max_memory = Some(bytes);
         self
     }
 }
@@ -294,6 +317,7 @@ impl<L: Dispatch, F> Routes<L, F> {
             out,
             inbound: Inbound {
                 max: self.max_message,
+                memory: self.max_memory,
                 encoding,
                 format,
                 text: protocol == Protocol::WebText,

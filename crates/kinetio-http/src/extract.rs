@@ -79,7 +79,8 @@ pub trait RequestExt<'a> {
     ///
     /// # Errors
     /// `415` unless the content type is JSON, `400` for malformed JSON,
-    /// `422` for JSON that does not fit `T`.
+    /// `422` for JSON that does not fit `T`, `413` for lists and maps that
+    /// would take too much memory.
     fn json<T: FromJson>(&self) -> Result<T, Rejection>;
 
     /// The body as UTF-8 text.
@@ -126,6 +127,7 @@ impl<'a> RequestExt<'a> for Request<'a> {
                 | ErrorKind::DuplicateField(_)
                 | ErrorKind::UnknownVariant
                 | ErrorKind::NumberOutOfRange => StatusCode::UNPROCESSABLE_ENTITY,
+                ErrorKind::Memory => StatusCode::PAYLOAD_TOO_LARGE,
                 _ => StatusCode::BAD_REQUEST,
             };
             Rejection::new(status, format!("invalid JSON body: {e}"))

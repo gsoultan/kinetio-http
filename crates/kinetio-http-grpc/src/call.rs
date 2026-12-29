@@ -5,7 +5,7 @@ use std::marker::PhantomData;
 
 use kinetio_http_compress::{Deflater, InflateError};
 use kinetio_http_core::{HeaderList, Headers, Request, StatusCode};
-use kinetio_http_protobuf::Message;
+use kinetio_http_protobuf::{json, DecodeError, Message, Reader};
 use kinetio_http_service::{BodyReader, ResponseWriter};
 
 use crate::context::{Context, ResponseMetadata};
@@ -508,6 +508,9 @@ impl Out {
 pub(crate) struct Inbound {
     /// The largest message accepted, before and after decompression.
     pub(crate) max: usize,
+    /// The most memory a message's lists and maps may take, if the service
+    /// says so itself.
+    pub(crate) memory: Option<usize>,
     pub(crate) encoding: Encoding,
     pub(crate) format: Format,
     /// gRPC-Web text: the body is base64.
@@ -521,23 +524,57 @@ pub(crate) struct Inbound {
 
 /// Decode one request message as `inbound` says.
 fn decode<T: Message>(inbound: Inbound, bytes: &[u8]) -> Result<T, Status> {
-    let message = match inbound.format {
-        Format::Proto => T::decode(bytes).map_err(|e| e.to_string()),
-        Format::Json if !T::HAS_JSON => {
-            return Err(Status::unimplemented(
-                "this method's messages have no JSON mapping",
-            ))
-        }
-        Format::Json => T::decode_json(bytes).map_err(|e| e.to_string()),
+    match inbound.format {
+        Format::Proto => decode_proto(bytes, inbound.memory).map_err(|error| match error {
+            DecodeError::Memory => too_many_items(),
+            _ => malformed(inbound, &error),
+        }),
+        Format::Json if !T::HAS_JSON => Err(Status::unimplemented(
+            "this method's messages have no JSON mapping",
+        )),
+        Format::Json => decode_json(bytes, inbound.memory).map_err(|error| match error.kind() {
+            json::ErrorKind::Memory => too_many_items(),
+            _ => malformed(inbound, &error),
+        }),
+    }
+}
+
+/// Decode a message whose lists and maps may take up to `memory` bytes, or
+/// what [`Message::decode`] allows.
+fn decode_proto<T: Message>(bytes: &[u8], memory: Option<usize>) -> Result<T, DecodeError> {
+    let Some(memory) = memory else {
+        return T::decode(bytes);
     };
-    message.map_err(|e| {
-        let text = format!("malformed request message: {e}");
-        if inbound.connect {
-            Status::invalid_argument(text)
-        } else {
-            Status::internal(text)
-        }
-    })
+    let mut message = T::default();
+    message.merge(&mut Reader::new(bytes).with_memory(memory))?;
+    Ok(message)
+}
+
+/// [`decode_proto`] for a message in JSON.
+fn decode_json<T: Message>(bytes: &[u8], memory: Option<usize>) -> Result<T, json::Error> {
+    let Some(memory) = memory else {
+        return T::decode_json(bytes);
+    };
+    let mut message = T::default();
+    let mut parser = json::Parser::new(bytes).with_memory(memory);
+    message.merge_json(&mut parser)?;
+    parser.finish()?;
+    Ok(message)
+}
+
+fn malformed(inbound: Inbound, error: &dyn std::error::Error) -> Status {
+    let text = format!("malformed request message: {error}");
+    if inbound.connect {
+        Status::invalid_argument(text)
+    } else {
+        Status::internal(text)
+    }
+}
+
+fn too_many_items() -> Status {
+    Status::resource_exhausted(
+        "the lists in the request take too much memory; send fewer items at a time",
+    )
 }
 
 /// The request messages of a call, read as they arrive.

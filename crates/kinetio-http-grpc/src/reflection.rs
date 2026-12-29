@@ -236,11 +236,13 @@ impl Message for ReflectionRequest {
         Ok(())
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
-        let mut request = ReflectionRequest::default();
-        request.merge(&mut Reader::new(bytes))?;
-        request.raw = bytes.to_vec();
-        Ok(request)
+    fn merge(&mut self, reader: &mut Reader<'_>) -> Result<(), DecodeError> {
+        self.raw.extend_from_slice(reader.rest());
+        while !reader.is_empty() {
+            let (tag, wire) = reader.key()?;
+            self.merge_field(tag, wire, reader)?;
+        }
+        Ok(())
     }
 }
 
@@ -391,5 +393,27 @@ impl GrpcService for ReflectionV1Alpha {
 
     async fn call(&self, method: &str, call: Call<'_>) -> Result<(), Status> {
         self.0.serve(method, call).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The answer repeats the request as it was sent, however it was read.
+    #[test]
+    fn a_request_is_kept_as_it_came() {
+        // The host "h", list_services, and a field this version lacks.
+        let bytes = [0x0a, 1, b'h', 0x3a, 0, 0x98, 0x06, 1];
+        let whole = ReflectionRequest::decode(&bytes).unwrap();
+        let mut bounded = ReflectionRequest::default();
+        bounded
+            .merge(&mut Reader::new(&bytes).with_memory(0))
+            .unwrap();
+        for request in [whole, bounded] {
+            assert_eq!(request.raw, bytes);
+            assert_eq!(request.host, "h");
+            assert!(matches!(request.ask, Ask::ListServices));
+        }
     }
 }

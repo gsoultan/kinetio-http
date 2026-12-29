@@ -86,6 +86,7 @@ pub fn merge_repeated<M: Codec<T>, T>(
             values.push(M::get(M::WIRE, &mut packed)?);
         }
     } else {
+        reader.claim::<T>()?;
         values.push(M::get(wire, reader)?);
     }
     Ok(())
@@ -131,16 +132,18 @@ where
     if wire != WireType::Len {
         return Err(DecodeError::WireType);
     }
-    let mut entry = reader.nested()?;
-    let (mut key, mut value) = (K::default(), V::default());
-    while !entry.is_empty() {
-        match entry.key()? {
-            (1, wire) => MK::merge(&mut key, wire, &mut entry)?,
-            (2, wire) => MV::merge(&mut value, wire, &mut entry)?,
-            (_, wire) => entry.skip(wire)?,
+    reader.claim::<(K, V)>()?;
+    reader.within(|entry| {
+        let (mut key, mut value) = (K::default(), V::default());
+        while !entry.is_empty() {
+            match entry.key()? {
+                (1, wire) => MK::merge(&mut key, wire, entry)?,
+                (2, wire) => MV::merge(&mut value, wire, entry)?,
+                (_, wire) => entry.skip(wire)?,
+            }
         }
-    }
-    Ok((key, value))
+        Ok((key, value))
+    })
 }
 
 /// Write a field whatever its value: the form `oneof` members take.

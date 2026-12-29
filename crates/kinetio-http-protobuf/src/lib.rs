@@ -7,7 +7,8 @@
 //!
 //! Decoding is strict about structure (truncated input, bad wire types,
 //! invalid UTF-8 and over-deep nesting are errors) and lenient about
-//! content, as the format requires: unknown fields are skipped.
+//! content, as the format requires: unknown fields are skipped. The memory
+//! that a message's lists and maps take is bounded (see [`Reader`]).
 
 #![forbid(unsafe_code)]
 
@@ -49,7 +50,8 @@ pub trait Message: Default {
     /// Decode a message from `bytes`.
     ///
     /// # Errors
-    /// If the input is malformed.
+    /// If the input is malformed, or its lists and maps would take more
+    /// memory than a [`Reader`] allows.
     fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let mut message = Self::default();
         message.merge(&mut Reader::new(bytes))?;
@@ -96,7 +98,8 @@ pub trait Message: Default {
     /// Decode a message from a complete JSON document.
     ///
     /// # Errors
-    /// If the input is not one JSON value that fits the message.
+    /// If the input is not one JSON value that fits the message, or its
+    /// lists and maps would take more memory than a [`json::Parser`] allows.
     fn decode_json(bytes: &[u8]) -> Result<Self, json::Error> {
         let mut message = Self::default();
         let mut parser = json::Parser::new(bytes);
@@ -351,7 +354,7 @@ impl<M: Message> Codec<M> for Plain {
 
     fn merge(value: &mut M, wire: WireType, reader: &mut Reader<'_>) -> Result<(), DecodeError> {
         expect(wire, WireType::Len)?;
-        value.merge(&mut reader.nested()?)
+        reader.within(|inner| value.merge(inner))
     }
 
     /// A message field is always written: an empty message is still a
@@ -376,6 +379,11 @@ impl<M: Message> Message for Box<M> {
         (**self).merge_field(tag, wire, reader)
     }
 
+    fn merge(&mut self, reader: &mut Reader<'_>) -> Result<(), DecodeError> {
+        reader.claim::<M>()?;
+        (**self).merge(reader)
+    }
+
     const JSON_NULLABLE: bool = M::JSON_NULLABLE;
     const HAS_JSON: bool = M::HAS_JSON;
 
@@ -384,6 +392,7 @@ impl<M: Message> Message for Box<M> {
     }
 
     fn merge_json(&mut self, parser: &mut json::Parser<'_>) -> Result<(), json::Error> {
+        parser.claim::<M>()?;
         (**self).merge_json(parser)
     }
 }
