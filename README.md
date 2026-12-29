@@ -448,7 +448,8 @@ let limit = ConnectionLimit::new(1000).per_address(100);
 Server::bind("0.0.0.0:8443")?.tls(config).limit_connections(&limit).serve(|_| app())
 ```
 
-It counts what is open and what was refused, for a metric or an alert.
+It counts what is open and what was refused, for a metric, and `on_refused`
+calls you for each one, for an alert.
 
 ## Not built yet
 

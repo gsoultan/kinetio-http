@@ -36,7 +36,7 @@ pub use h2_client::{Http2Client, Http2Stream};
 #[cfg(feature = "http3")]
 pub use h3::serve_h3_on;
 pub use layer::{Timeout, TimeoutService};
-pub use limit::ConnectionLimit;
+pub use limit::{ConnectionLimit, RefusedConnection};
 pub use proxy::{Proxies, Proxy};
 #[cfg(feature = "tls")]
 pub use server::serve_tls_on;

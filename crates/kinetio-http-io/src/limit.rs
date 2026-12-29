@@ -44,6 +44,19 @@ pub struct ConnectionLimit {
     /// Whether connections from this host itself count for their address.
     local: bool,
     counts: Arc<Counts>,
+    tell: Option<Arc<dyn Fn(RefusedConnection) + Send + Sync>>,
+}
+
+/// A connection that a [`ConnectionLimit`] refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RefusedConnection {
+    /// Where it came from. `None` if it came over a Unix socket.
+    pub peer: Option<SocketAddr>,
+    /// Whether there were as many as there may be in all, so that anybody
+    /// would have been refused. If not, its address had as many as one may
+    /// have.
+    pub full: bool,
 }
 
 struct Counts {
@@ -105,6 +118,7 @@ impl ConnectionLimit {
                 #[cfg(feature = "http3")]
                 udp: Table::new(),
             }),
+            tell: None,
         }
     }
 
@@ -128,6 +142,19 @@ impl ConnectionLimit {
         self
     }
 
+    /// Call `tell` for each connection that is refused, for a log or an
+    /// alert. It runs on the core that refused it and holds up everything
+    /// there, so it should do no more than take a note: whoever is refused
+    /// may well try again thousands of times each second.
+    #[must_use]
+    pub fn on_refused(
+        mut self,
+        tell: impl Fn(RefusedConnection) + Send + Sync + 'static,
+    ) -> ConnectionLimit {
+        self.tell = Some(Arc::new(tell));
+        self
+    }
+
     /// How many connections are open now.
     #[must_use]
     pub fn open(&self) -> usize {
@@ -147,15 +174,21 @@ impl ConnectionLimit {
             .map(|peer| peer.ip().to_canonical())
             .filter(|ip| self.each < usize::MAX && (self.local || !ip.is_loopback()))
             .map(host);
-        let place = table.admit(self.most, self.each, from).then(|| Place {
-            counts: self.counts.clone(),
-            over,
-            from,
-        });
-        if place.is_none() {
-            table.refused.fetch_add(1, Ordering::Relaxed);
+        let full = match table.admit(self.most, self.each, from) {
+            Ok(()) => {
+                return Some(Place {
+                    counts: self.counts.clone(),
+                    over,
+                    from,
+                })
+            }
+            Err(full) => full,
+        };
+        table.refused.fetch_add(1, Ordering::Relaxed);
+        if let Some(tell) = &self.tell {
+            tell(RefusedConnection { peer, full });
         }
-        place
+        None
     }
 }
 
@@ -197,13 +230,14 @@ impl Table {
         part.unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn admit(&self, most: usize, each: usize, from: Option<IpAddr>) -> bool {
+    /// Counts one more. If it cannot, it says whether that is so for all.
+    fn admit(&self, most: usize, each: usize, from: Option<IpAddr>) -> Result<(), bool> {
         // Never above `most`, not even for a moment, or cores that are
         // refused at the same time could keep each other out.
         let mut open = self.open.load(Ordering::Relaxed);
         loop {
             if open >= most {
-                return false;
+                return Err(true);
             }
             let (set, get) = (Ordering::Relaxed, Ordering::Relaxed);
             match self.open.compare_exchange_weak(open, open + 1, set, get) {
@@ -211,16 +245,16 @@ impl Table {
                 Err(now) => open = now,
             }
         }
-        let Some(ip) = from else { return true };
+        let Some(ip) = from else { return Ok(()) };
         let mut all = self.addresses(ip);
         let open = all.get(&ip).copied().unwrap_or(0);
         if open >= each {
             drop(all);
             self.open.fetch_sub(1, Ordering::Relaxed);
-            return false;
+            return Err(false);
         }
         all.insert(ip, open + 1);
-        true
+        Ok(())
     }
 
     fn leave(&self, from: Option<IpAddr>) {
@@ -286,6 +320,26 @@ mod tests {
         drop(first);
         assert!(admit("192.0.2.1").is_some());
         assert_eq!((limit.open(), limit.refused()), (1, 5));
+    }
+
+    #[test]
+    fn who_is_refused_is_told_with_the_reason() {
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let tell = told.clone();
+        let limit = ConnectionLimit::new(2)
+            .per_address(1)
+            .on_refused(move |refused| tell.lock().unwrap().push((refused.peer, refused.full)));
+        let limit = limit.clone();
+        let (a, b, c) = (from("192.0.2.1"), from("2001:db8::7"), from("192.0.2.3"));
+        let one = limit.admit(a, Over::Tcp).unwrap();
+        assert!(limit.admit(a, Over::Tcp).is_none());
+        let _two = limit.admit(b, Over::Tcp).unwrap();
+        assert!(limit.admit(c, Over::Tcp).is_none());
+        assert!(limit.admit(None, Over::Tcp).is_none());
+        drop(one);
+        assert!(limit.admit(b, Over::Tcp).is_none());
+        let all = [(a, false), (c, true), (None, true), (b, false)];
+        assert_eq!(*told.lock().unwrap(), all);
     }
 
     #[test]

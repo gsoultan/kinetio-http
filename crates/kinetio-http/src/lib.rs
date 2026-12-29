@@ -62,7 +62,7 @@ pub use kinetio_http_io::serve_tls_on;
 #[cfg(unix)]
 pub use kinetio_http_io::serve_unix_on;
 pub use kinetio_http_io::{
-    serve_on, Balance, Config, ConnectionLimit, CoreServer, Server, Shutdown,
+    serve_on, Balance, Config, ConnectionLimit, CoreServer, RefusedConnection, Server, Shutdown,
 };
 pub use router::{routing, MethodRouter, RouteError, Router};
 
