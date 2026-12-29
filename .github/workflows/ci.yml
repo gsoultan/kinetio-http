@@ -41,6 +41,23 @@ jobs:
       - run: cargo clippy -p kinetio-http-io -p kinetio-http --all-targets -- -D warnings
       - run: cargo test -p kinetio-http-io -p kinetio-http
 
+  windows:
+    # That the clients trust what Windows trusts: public sites, and an
+    # authority added to its store, but no other.
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install # version and components: rust-toolchain.toml
+      - run: cargo clippy -p kinetio-http-tls -p kinetio-http-io -p kinetio-http --features kinetio-http/tls -- -D warnings
+      - run: cargo test -p kinetio-http --features tls --test system_roots -- --include-ignored
+      - name: The same with the test authority in the Windows store
+        run: |
+          Import-Certificate -FilePath crates/kinetio-http-tls/tests/fixtures/ca.pem -CertStoreLocation Cert:\LocalMachine\Root
+          cargo test -p kinetio-http-tls -p kinetio-http --features kinetio-http/tls --test system_roots
+        env:
+          KINETIO_TEST_CA_INSTALLED: "1"
+
   freebsd:
     # Only that every core gets connections, which takes an option of its own.
     runs-on: ubuntu-24.04

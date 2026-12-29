@@ -38,6 +38,10 @@ name = "tls"
 required-features = ["tls"]
 
 [[test]]
+name = "system_roots"
+required-features = ["tls"]
+
+[[test]]
 name = "http3"
 required-features = ["http3"]
 

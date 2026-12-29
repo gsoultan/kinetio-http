@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.2.5"
+version = "0.2.6"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"
@@ -20,21 +20,24 @@ categories = ["network-programming", "web-programming::http-server"]
 # third-party crates, which CI checks.
 # Everything else is written here.
 [workspace.dependencies]
-kinetio = "0.3.4"
+kinetio = "0.3.5"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
-kinetio-http-core = { path = "crates/kinetio-http-core", version = "0.2.5" }
-kinetio-http-codec = { path = "crates/kinetio-http-codec", version = "0.2.5" }
-kinetio-http-build = { path = "crates/kinetio-http-build", version = "0.2.5" }
-kinetio-http-compress = { path = "crates/kinetio-http-compress", version = "0.2.5" }
-kinetio-http-service = { path = "crates/kinetio-http-service", version = "0.2.5" }
-kinetio-http-io = { path = "crates/kinetio-http-io", version = "0.2.5" }
-kinetio-http-json = { path = "crates/kinetio-http-json", version = "0.2.5" }
-kinetio-http-quic = { path = "crates/kinetio-http-quic", version = "0.2.5" }
-kinetio-http-h3 = { path = "crates/kinetio-http-h3", version = "0.2.5" }
-kinetio-http-tls = { path = "crates/kinetio-http-tls", version = "0.2.5" }
-kinetio-http-grpc = { path = "crates/kinetio-http-grpc", version = "0.2.5" }
-kinetio-http-protobuf = { path = "crates/kinetio-http-protobuf", version = "0.2.5" }
-kinetio-http-macros = { path = "crates/kinetio-http-macros", version = "0.2.5" }
+# On Windows only: has the system check servers' certificates, for
+# `kinetio-http-tls`. By the authors of rustls.
+rustls-platform-verifier = { version = "0.7", default-features = false }
+kinetio-http-core = { path = "crates/kinetio-http-core", version = "0.2.6" }
+kinetio-http-codec = { path = "crates/kinetio-http-codec", version = "0.2.6" }
+kinetio-http-build = { path = "crates/kinetio-http-build", version = "0.2.6" }
+kinetio-http-compress = { path = "crates/kinetio-http-compress", version = "0.2.6" }
+kinetio-http-service = { path = "crates/kinetio-http-service", version = "0.2.6" }
+kinetio-http-io = { path = "crates/kinetio-http-io", version = "0.2.6" }
+kinetio-http-json = { path = "crates/kinetio-http-json", version = "0.2.6" }
+kinetio-http-quic = { path = "crates/kinetio-http-quic", version = "0.2.6" }
+kinetio-http-h3 = { path = "crates/kinetio-http-h3", version = "0.2.6" }
+kinetio-http-tls = { path = "crates/kinetio-http-tls", version = "0.2.6" }
+kinetio-http-grpc = { path = "crates/kinetio-http-grpc", version = "0.2.6" }
+kinetio-http-protobuf = { path = "crates/kinetio-http-protobuf", version = "0.2.6" }
+kinetio-http-macros = { path = "crates/kinetio-http-macros", version = "0.2.6" }
 
 [workspace.lints.rust]
 missing_docs = "deny"
@@ -53,7 +56,3 @@ unimplemented = "deny"
 lto = "fat"
 codegen-units = 1
 panic = "unwind"
-
-# Until the release with `TcpStream::send_file`.
-[patch.crates-io]
-kinetio = { git = "https://github.com/gsoultan/kinetio", rev = "dc3e109343fdb341d9af71a86a653b1d714b03b4" }
