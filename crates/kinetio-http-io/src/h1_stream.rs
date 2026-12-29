@@ -104,7 +104,7 @@ async fn woken() {
 /// the [watch](crate::reader). It does not show while the handler leaves
 /// more than [`WINDOW`] of the body unread, for then nothing is read.
 pub(crate) async fn serve<S: Service>(
-    reader: &Reader<'_>,
+    input: &Reader<'_>,
     service: &S,
     request: Request<'_>,
     framing: BodyFraming,
@@ -112,7 +112,7 @@ pub(crate) async fn serve<S: Service>(
     rest: Vec<u8>,
     mode: Mode,
 ) -> After {
-    let stream = reader.stream;
+    let stream = input.stream;
     // Written before anything else can be, so that it cannot land in the
     // middle of the response.
     if expect_continue && framing != BodyFraming::None && rest.is_empty() {
@@ -123,7 +123,10 @@ pub(crate) async fn serve<S: Service>(
         }
     }
 
-    let (body, writer, transport) = exchange();
+    let (reader, writer, transport) = exchange();
+    if mode.upgrade && framing == BodyFraming::None {
+        transport.offer_switch();
+    }
     if mode.head_only {
         transport.set_bodyless();
     }
@@ -131,13 +134,11 @@ pub(crate) async fn serve<S: Service>(
     if stream.takes_files() {
         transport.accept_files();
     }
+    let handler = pin!(service.call_stream(request, reader, writer));
+    let mut handler = pin!(catch(handler));
     let raw = mode.upgrade && framing == BodyFraming::None;
-    if raw {
-        transport.offer_switch();
-    }
-    let mut handler = pin!(catch(service.call_stream(request, body, writer)));
     let discard = Cell::new(false);
-    let mut inbound = pin!(read_body(reader, &transport, &discard, framing, raw, rest));
+    let mut inbound = pin!(read_body(input, &transport, &discard, framing, raw, rest));
     let mut outbound = pin!(write_response(stream, &transport, mode));
     let mut handler_done = false;
     let mut received = None;
@@ -178,7 +179,7 @@ pub(crate) async fn serve<S: Service>(
             // protocols, the end of what the client says is for it to hear.
             _ if (transport.is_offered() || complete && !raw)
                 && !transport.is_ended()
-                && reader.client_has_gone() =>
+                && input.client_has_gone() =>
             {
                 transport.close();
                 Poll::Ready(None)
