@@ -1,5 +1,6 @@
 //! How long a gRPC stream that is being read may bring nothing. The time
-//! counts from the last byte, not from the last message, at both ends.
+//! counts from the last byte, not from the last message, at both ends. And
+//! how long a call may take, headers and all.
 
 #![allow(
     missing_docs,
@@ -514,6 +515,22 @@ fn a_server_that_never_answers_is_given_up() {
     server.stop();
 }
 
+/// The deadline of a call holds for its headers as for everything else.
+#[test]
+fn headers_have_to_come_before_the_deadline() {
+    let server = slow();
+    run(async {
+        let url = format!("http://{}", server.addr);
+        let channel = Channel::connect(&url).await.unwrap();
+        let channel = channel.with_timeout(Duration::from_millis(50));
+        let mut call = channel.call::<Text, Text>("/slow/Never").await.unwrap();
+        let headers = timeout(PATIENCE, call.headers()).await;
+        let status = headers.expect("an end in time").unwrap_err();
+        assert_eq!(status.code(), Code::DeadlineExceeded, "{status}");
+    });
+    server.stop();
+}
+
 /// All the time spent waiting counts, also that of waits that were given up
 /// for something else, however short each of them was.
 #[test]
@@ -563,7 +580,9 @@ fn a_limit_may_be_as_long_as_one_likes() {
     run(async {
         let url = format!("http://{}", server.addr);
         let channel = Channel::connect(&url).await.unwrap();
-        let channel = channel.with_read_timeout(Duration::MAX);
+        let channel = channel
+            .with_timeout(Duration::MAX)
+            .with_read_timeout(Duration::MAX);
         let answer: Text = channel
             .unary("/test.Lengths/One", &message())
             .await

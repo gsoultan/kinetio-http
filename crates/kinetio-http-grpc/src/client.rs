@@ -11,7 +11,7 @@ use kinetio_http_io::{ClientConfig, ClientError, Http2Client, Http2Stream};
 use kinetio_http_protobuf::Message;
 
 use crate::call::{frame_message, next_message, Encoding, ACCEPT_ENCODING};
-use crate::silence::Silence;
+use crate::silence::{Silence, FOREVER};
 use crate::status::format_timeout;
 use crate::{Code, Status};
 
@@ -164,7 +164,7 @@ impl Channel {
     /// server is told (`grpc-timeout`) and gives up too.
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Channel {
-        self.timeout = Some(timeout);
+        self.timeout = Some(timeout.min(FOREVER));
         self
     }
 
@@ -390,9 +390,11 @@ impl<Req: Message, Res: Message> ClientCall<Req, Res> {
     /// them if need be.
     ///
     /// # Errors
-    /// The status the call ended with, if it ended without any.
+    /// The status the call ended with, if it ended without any; or the
+    /// deadline passed, or the server was silent for
+    /// [too long](Channel::with_read_timeout).
     pub async fn headers(&mut self) -> Result<&HeaderList, Status> {
-        self.wait_head().await?;
+        within(self.deadline, self.wait_head()).await?;
         self.head
             .as_ref()
             .ok_or_else(|| self.status.clone().unwrap_or_else(Status::ok))

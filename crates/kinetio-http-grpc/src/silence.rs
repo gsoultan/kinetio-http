@@ -9,7 +9,7 @@ use kinetio_http_io::time::timeout;
 use crate::Status;
 
 /// As good as no limit: a clock that counts much further could overflow.
-const FOREVER: Duration = Duration::from_secs(1 << 32);
+pub(crate) const FOREVER: Duration = Duration::from_secs(1 << 32);
 
 /// How long bytes may take to get from the socket to whoever reads the
 /// stream.
