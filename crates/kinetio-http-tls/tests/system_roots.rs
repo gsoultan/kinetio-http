@@ -4,6 +4,7 @@
 
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+use kinetio_http_tls::rustls::CertificateError;
 use kinetio_http_tls::{ClientConfig, Connection, Error, ServerConfig};
 
 /// Shake hands in memory with a server that has the certificate in
@@ -36,7 +37,13 @@ fn checks_the_name_too() {
     for host in ["example.com", "127.0.0.2"] {
         let refused = connect(host).unwrap_err();
         assert!(
-            refused.to_string().contains("not valid for"),
+            matches!(
+                refused,
+                Error::InvalidCertificate(
+                    CertificateError::NotValidForName
+                        | CertificateError::NotValidForNameContext { .. }
+                )
+            ),
             "{host}: {refused}"
         );
     }
