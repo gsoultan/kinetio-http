@@ -96,3 +96,68 @@ fn endless_nesting() {
         assert!(from_slice::<Value>(&open.repeat(200_000)).is_err());
     }
 }
+
+/// Strings are written the same whatever their length and wherever the bytes
+/// that need an escape fall, one at a time being the measure.
+#[test]
+fn strings_are_escaped_wherever_the_escape_is() {
+    let expected = |s: &str| {
+        let mut out = String::from("\"");
+        for c in s.chars() {
+            match c {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                '\0'..='\u{1f}' | '\u{7f}' => {
+                    out.push_str(&format!("\\u{:04x}", u32::from(c)));
+                }
+                c => out.push(c),
+            }
+        }
+        out + "\""
+    };
+    let check = |s: &str| {
+        let mut out = Vec::new();
+        kinetio_http_json::write_str(&mut out, s);
+        assert_eq!(String::from_utf8(out).unwrap(), expected(s));
+        assert_eq!(from_slice::<String>(expected(s).as_bytes()).unwrap(), s);
+    };
+    // Every ASCII character at every place around the edges of a block.
+    for len in 0..=70 {
+        check(&"x".repeat(len));
+        for at in 0..len {
+            for c in 0..=0x7f_u8 {
+                let mut s = "x".repeat(len).into_bytes();
+                s[at] = c;
+                check(std::str::from_utf8(&s).unwrap());
+            }
+        }
+    }
+    let mut random = Random(0x5eed);
+    let from = [
+        "a",
+        "Z",
+        " ",
+        "\"",
+        "\\",
+        "\n",
+        "\r",
+        "\t",
+        "\u{1}",
+        "\u{7f}",
+        "é",
+        "漢",
+        "😀",
+        "/",
+        "plain text ",
+    ];
+    for _ in 0..rounds(2_000) {
+        let mut s = String::new();
+        for _ in 0..random.below(60) {
+            s.push_str(random.pick(&from));
+        }
+        check(&s);
+    }
+}
