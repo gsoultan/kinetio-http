@@ -23,7 +23,7 @@
 //! assert!(app.error().is_none());
 //! ```
 
-use kinetio_http_core::{HeaderList, StatusCode};
+use kinetio_http_core::{pool, HeaderList, StatusCode};
 use kinetio_http_service::stream::{Reset, ResponseWriter};
 
 /// One event.
@@ -135,7 +135,7 @@ impl Sse {
     pub async fn send(&mut self, event: &Event<'_>) -> Result<(), Reset> {
         self.buf.clear();
         event.encode(&mut self.buf);
-        self.response.write(&self.buf).await
+        self.flush().await
     }
 
     /// Send a comment, which clients ignore. Sent every so often, it
@@ -150,7 +150,15 @@ impl Sse {
         self.buf
             .extend(text.bytes().filter(|b| !matches!(b, b'\r' | b'\n')));
         self.buf.extend_from_slice(b"\n\n");
-        self.response.write(&self.buf).await
+        self.flush().await
+    }
+
+    /// Write what is in `buf`.
+    async fn flush(&mut self) -> Result<(), Reset> {
+        let sent = self.response.write(&self.buf).await;
+        self.buf.clear();
+        pool::trim(&mut self.buf);
+        sent
     }
 }
 

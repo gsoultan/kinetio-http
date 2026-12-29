@@ -72,6 +72,13 @@ impl RequestBuf {
         self.body.clear();
     }
 
+    /// Whether its buffers are worth keeping for another request. After a
+    /// large body they are not.
+    #[must_use]
+    pub fn is_reusable(&self) -> bool {
+        self.body.capacity() <= 256 * 1024
+    }
+
     fn push_header(&mut self, name: &[u8], value: &[u8]) {
         let name_start = self.head.len() as u32;
         self.head.extend_from_slice(name);

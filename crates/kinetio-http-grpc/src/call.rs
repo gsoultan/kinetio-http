@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::marker::PhantomData;
 
 use kinetio_http_compress::{Deflater, InflateError};
-use kinetio_http_core::{HeaderList, Headers, Request, StatusCode};
+use kinetio_http_core::{pool, HeaderList, Headers, Queue, Request, StatusCode};
 use kinetio_http_protobuf::{json, DecodeError, Message, Reader};
 use kinetio_http_service::{BodyReader, ResponseWriter};
 
@@ -229,6 +229,8 @@ fn gzip_tail(buf: &mut Vec<u8>, start: usize, plain: &mut Vec<u8>) -> bool {
         let deflater = deflater.get_or_insert_with(Deflater::new);
         kinetio_http_compress::gzip(deflater, plain, buf);
     });
+    plain.clear();
+    pool::trim(plain);
     true
 }
 
@@ -288,7 +290,7 @@ impl Out {
             format,
             cors,
             held: false,
-            buf: kinetio_http_core::pool::take(),
+            buf: pool::take(),
             plain: Vec::new(),
             text: Vec::new(),
         }
@@ -355,6 +357,8 @@ impl Out {
         let bytes = if self.protocol == Protocol::WebText {
             self.text.clear();
             crate::base64::encode(&self.buf, &mut self.text);
+            self.buf.clear();
+            pool::trim(&mut self.buf);
             &mut self.text
         } else {
             &mut self.buf
@@ -462,7 +466,7 @@ impl Out {
                 self.response.respond(StatusCode::OK, headers);
             }
         }
-        kinetio_http_core::pool::give(std::mem::take(&mut self.buf));
+        pool::give(std::mem::take(&mut self.buf));
     }
 
     /// The whole response to a unary Connect call, head and body queued
@@ -580,8 +584,8 @@ fn too_many_items() -> Status {
 /// The request messages of a call, read as they arrive.
 pub struct Streaming<T> {
     body: BodyReader,
-    buf: Vec<u8>,
-    pos: usize,
+    /// What has arrived and not been decoded yet.
+    queue: Queue,
     ended: bool,
     inbound: Inbound,
     /// For a bare message: whether it has been read.
@@ -594,7 +598,7 @@ pub struct Streaming<T> {
 
 impl<T> Drop for Streaming<T> {
     fn drop(&mut self) {
-        kinetio_http_core::pool::give(std::mem::take(&mut self.buf));
+        pool::give(std::mem::take(&mut self.queue).into_buffer());
     }
 }
 
@@ -609,8 +613,7 @@ impl<T: Message> Streaming<T> {
         let ended = prefill.is_some();
         Streaming {
             body,
-            buf: prefill.unwrap_or_else(kinetio_http_core::pool::take),
-            pos: 0,
+            queue: prefill.unwrap_or_else(pool::take).into(),
             ended,
             inbound,
             taken: false,
@@ -630,33 +633,33 @@ impl<T: Message> Streaming<T> {
         let too_large =
             || Status::resource_exhausted(format!("the request is over the limit of {max} bytes"));
         while !self.ended {
-            if self.buf.len() > max {
+            if self.queue.len() > max {
                 return Err(too_large());
             }
-            match self.body.read(&mut self.buf).await {
+            match self.body.read(self.queue.back()).await {
                 Ok(0) => self.ended = true,
                 Ok(_) => {}
                 Err(_) => return Err(Status::cancelled("the stream was reset")),
             }
         }
-        if self.buf.len() > max {
+        let body = std::mem::take(&mut self.queue).into_buffer();
+        if body.len() > max {
             return Err(too_large());
         }
-        if self.inbound.encoding == Encoding::Gzip {
-            let mut plain = std::mem::take(&mut self.plain);
-            plain.clear();
-            let unzipped = kinetio_http_compress::gunzip(&self.buf, &mut plain, max);
-            let result = match unzipped {
+        let message = if self.inbound.encoding == Encoding::Gzip {
+            let mut plain = Vec::new();
+            match kinetio_http_compress::gunzip(&body, &mut plain, max) {
                 Ok(_) => decode(self.inbound, &plain),
                 Err(InflateError::TooLarge) => Err(Status::resource_exhausted(format!(
                     "the request is over the limit of {max} bytes once decompressed"
                 ))),
                 Err(_) => Err(Status::invalid_argument("corrupt compressed request")),
-            };
-            self.plain = plain;
-            return result.map(Some);
-        }
-        decode(self.inbound, &self.buf).map(Some)
+            }
+        } else {
+            decode(self.inbound, &body)
+        };
+        pool::give(body);
+        message.map(Some)
     }
 
     /// The next message, or `None` when the caller has sent them all.
@@ -669,13 +672,16 @@ impl<T: Message> Streaming<T> {
             return self.bare().await;
         }
         loop {
-            let pending = self.buf.get(self.pos..).unwrap_or(&[]);
+            let pending = self.queue.bytes();
             let inbound = self.inbound;
             if let Some((used, bytes)) =
                 next_message(pending, inbound.max, inbound.encoding, &mut self.plain)?
             {
                 let message = decode(inbound, bytes);
-                self.pos += used;
+                // Before the handler gets the message: it may take its time.
+                self.queue.consume(used);
+                self.plain.clear();
+                pool::trim(&mut self.plain);
                 return message.map(Some);
             }
             if self.ended {
@@ -685,19 +691,17 @@ impl<T: Message> Streaming<T> {
                     Err(Status::internal("the request ended inside a message"))
                 };
             }
-            // Drop what has been decoded before making room for more.
-            self.buf.drain(..self.pos.min(self.buf.len()));
-            self.pos = 0;
-            let into = self.text.as_mut().unwrap_or(&mut self.buf);
+            let into = self.text.as_mut().unwrap_or_else(|| self.queue.back());
             match self.body.read(into).await {
                 Ok(0) => self.ended = true,
                 Ok(_) => {}
                 Err(_) => return Err(Status::cancelled("the stream was reset")),
             }
             if let Some(text) = &mut self.text {
-                let used = crate::base64::decode(text, &mut self.buf)
+                let used = crate::base64::decode(text, self.queue.back())
                     .map_err(|()| Status::internal("malformed base64 in the request"))?;
                 text.drain(..used);
+                pool::trim(text);
             }
         }
     }
@@ -843,5 +847,78 @@ impl<'a> Call<'a> {
             _message: PhantomData,
         };
         handler(&mut requests, &mut sink).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Poll, Waker};
+
+    use kinetio_http_protobuf::{field, Plain, WireType};
+    use kinetio_http_service::stream::exchange;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Text(String);
+
+    impl Message for Text {
+        fn encode(&self, out: &mut Vec<u8>) {
+            field::encode_single::<Plain, _>(1, &self.0, out);
+        }
+
+        fn merge_field(
+            &mut self,
+            tag: u32,
+            wire: WireType,
+            reader: &mut Reader<'_>,
+        ) -> Result<(), DecodeError> {
+            match tag {
+                1 => field::merge_single::<Plain, _>(&mut self.0, wire, reader),
+                _ => reader.skip(wire),
+            }
+        }
+    }
+
+    /// A message that came while the handler was busy waits as a whole.
+    /// Once the handler has it, its bytes take no memory any more.
+    #[test]
+    fn a_large_message_leaves_no_room_behind() {
+        const LARGE: usize = 8 << 20;
+        let mut framed = Vec::new();
+        let message = Text("x".repeat(LARGE));
+        frame_message(&message, false, &mut framed, &mut Vec::new()).unwrap();
+        for text in [false, true] {
+            let inbound = Inbound {
+                max: 2 * LARGE,
+                memory: None,
+                encoding: Encoding::Identity,
+                format: Format::Proto,
+                text,
+                bare: false,
+                connect: false,
+            };
+            let (body, _response, transport) = exchange();
+            let mut requests = Streaming::<Text>::new(body, inbound, None);
+            transport.deliver(|buf| {
+                if text {
+                    crate::base64::encode(&framed, buf);
+                } else {
+                    buf.extend_from_slice(&framed);
+                }
+            });
+            let mut cx = std::task::Context::from_waker(Waker::noop());
+            let Poll::Ready(Ok(Some(got))) = pin!(requests.message()).poll(&mut cx) else {
+                panic!("the message is there");
+            };
+            assert_eq!(got.0.len(), LARGE);
+            let text = requests.text.as_ref().map_or(0, Vec::capacity);
+            let held = (requests.queue.capacity(), text);
+            assert!(held.0 <= 1 << 20 && held.1 <= 1 << 20, "{held:?}");
+        }
     }
 }

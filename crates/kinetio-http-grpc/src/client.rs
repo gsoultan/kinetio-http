@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use kinetio_http_core::{HeaderList, StatusCode};
+use kinetio_http_core::{pool, HeaderList, Queue, StatusCode};
 use kinetio_http_io::{ClientConfig, ClientError, Http2Client, Http2Stream};
 use kinetio_http_protobuf::Message;
 
@@ -238,8 +238,7 @@ impl Channel {
             plain: Vec::new(),
             head: None,
             encoding: Encoding::Identity,
-            buf: Vec::new(),
-            pos: 0,
+            queue: Queue::default(),
             body_done: false,
             status: None,
             _types: PhantomData,
@@ -310,8 +309,8 @@ pub struct ClientCall<Req, Res> {
     /// The response headers, once they have come.
     head: Option<HeaderList>,
     encoding: Encoding,
-    buf: Vec<u8>,
-    pos: usize,
+    /// What has arrived and not been decoded yet.
+    queue: Queue,
     body_done: bool,
     /// How the call ended, once it has.
     status: Option<Status>,
@@ -349,6 +348,8 @@ impl<Req: Message, Res: Message> ClientCall<Req, Res> {
                 .map_err(|error| transport_status(&error))
         })
         .await;
+        self.out.clear();
+        pool::trim(&mut self.out);
         if sent.is_err() {
             // The server may have ended the call; its status says why.
             if let Some(status) = self.peek_status().await {
@@ -469,13 +470,15 @@ impl<Req: Message, Res: Message> ClientCall<Req, Res> {
     async fn next(&mut self) -> Result<Option<Res>, Status> {
         self.wait_head().await?;
         loop {
-            let pending = self.buf.get(self.pos..).unwrap_or(&[]);
+            let pending = self.queue.bytes();
             if let Some((used, bytes)) =
                 next_message(pending, self.max_message, self.encoding, &mut self.plain)?
             {
                 let message = Res::decode(bytes)
                     .map_err(|e| Status::internal(format!("malformed response message: {e}")));
-                self.pos += used;
+                self.queue.consume(used);
+                self.plain.clear();
+                pool::trim(&mut self.plain);
                 return message.map(Some);
             }
             if self.body_done {
@@ -502,9 +505,7 @@ impl<Req: Message, Res: Message> ClientCall<Req, Res> {
                     Err(status)
                 };
             }
-            self.buf.drain(..self.pos.min(self.buf.len()));
-            self.pos = 0;
-            match self.stream.read(&mut self.buf).await {
+            match self.stream.read(self.queue.back()).await {
                 Ok(0) => self.body_done = true,
                 Ok(_) => {}
                 Err(error) => return Err(transport_status(&error)),

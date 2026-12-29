@@ -10,7 +10,7 @@
 
 use std::collections::VecDeque;
 
-use kinetio_http_core::{HeaderList, StatusCode};
+use kinetio_http_core::{pool, HeaderList, Queue, StatusCode};
 
 use super::frame::{
     self, flag, kind, setting, ErrorCode, FrameHeader, DEFAULT_MAX_FRAME, DEFAULT_WINDOW,
@@ -95,8 +95,7 @@ struct Stream {
     unreleased: i64,
     inbox: Vec<u8>,
     /// Request body bytes not yet framed.
-    sbuf: Vec<u8>,
-    ssent: usize,
+    queue: Queue,
     /// The application has given the whole request body.
     send_end: bool,
     /// END_STREAM has been sent.
@@ -249,8 +248,7 @@ impl ClientConnection {
             recv_window: i64::from(self.config.stream_window),
             unreleased: 0,
             inbox: Vec::new(),
-            sbuf: Vec::new(),
-            ssent: 0,
+            queue: Queue::default(),
             send_end: end_stream,
             send_closed: end_stream,
             got_head: false,
@@ -293,12 +291,7 @@ impl ClientConnection {
     pub fn send_data(&mut self, id: u32, data: &mut Vec<u8>) {
         if let Some(s) = self.stream(id) {
             if !s.send_end {
-                if s.sbuf.is_empty() {
-                    std::mem::swap(&mut s.sbuf, data);
-                    s.ssent = 0;
-                } else {
-                    s.sbuf.append(data);
-                }
+                s.queue.append(data);
             }
         }
         data.clear();
@@ -318,7 +311,7 @@ impl ClientConnection {
         self.streams
             .iter()
             .find(|s| s.id == id)
-            .map(|s| s.sbuf.len() - s.ssent)
+            .map(|s| s.queue.len())
     }
 
     /// Take the response body bytes that have arrived on `id`, appending
@@ -331,6 +324,7 @@ impl ClientConnection {
             } else {
                 into.append(&mut s.inbox);
             }
+            pool::trim(&mut s.inbox);
         }
     }
 
@@ -417,7 +411,7 @@ impl ClientConnection {
                 if s.send_closed {
                     continue;
                 }
-                let rest = s.sbuf.get(s.ssent..).unwrap_or(&[]);
+                let rest = s.queue.bytes();
                 let allowed = s.send_window.min(self.conn_send_window).max(0) as usize;
                 let n = rest.len().min(self.peer_max_frame).min(allowed);
                 let drained = n == rest.len();
@@ -428,12 +422,7 @@ impl ClientConnection {
                 let flags = if last { flag::END_STREAM } else { 0 };
                 frame::write_header(out, n, kind::DATA, flags, s.id);
                 out.extend_from_slice(rest.get(..n).unwrap_or(&[]));
-                if drained {
-                    s.sbuf.clear();
-                    s.ssent = 0;
-                } else {
-                    s.ssent += n;
-                }
+                s.queue.consume(n);
                 s.send_window -= n as i64;
                 self.conn_send_window -= n as i64;
                 s.send_closed = last;
@@ -459,8 +448,8 @@ impl ClientConnection {
         let window = self.conn_send_window > 0;
         self.streams.iter().any(|s| {
             !s.send_closed
-                && ((s.send_end && s.ssent == s.sbuf.len())
-                    || (window && s.send_window > 0 && s.ssent < s.sbuf.len()))
+                && ((s.send_end && s.queue.is_empty())
+                    || (window && s.send_window > 0 && !s.queue.is_empty()))
         })
     }
 
@@ -1019,6 +1008,52 @@ mod tests {
             }
         }
         assert_eq!(got.len(), 300_000);
+    }
+
+    /// What has arrived waits in the stream. Once it has been read, its
+    /// memory is gone too, whether it was handed over or copied.
+    #[test]
+    fn a_large_message_leaves_no_room_behind() {
+        const LARGE: usize = 8 << 20;
+        let mut client = ClientConnection::new(ClientConfig {
+            stream_window: 2 * LARGE as u32,
+            connection_window: 2 * LARGE as u32,
+            ..ClientConfig::default()
+        });
+        let mut server = Connection::new(
+            Config {
+                max_body: 2 * LARGE,
+                ..Config::default()
+            },
+            0,
+        );
+        let held = |client: &ClientConnection, server: &Connection| {
+            let stream = &client.streams[0];
+            let ours = stream.inbox.capacity() + stream.queue.capacity();
+            (ours, server.held(0))
+        };
+        let id = client.open(&HEAD, [], false).unwrap();
+        shuttle(&mut client, &mut server);
+        server.send_head(id, StatusCode::OK, &HeaderList::new(), false, 0);
+        for mut got in [Vec::new(), vec![0]] {
+            let before = got.len();
+            client.send_data(id, &mut vec![1; LARGE]);
+            server.send_data(id, &mut vec![2; LARGE]);
+            for _ in 0..16 {
+                shuttle(&mut client, &mut server);
+            }
+            let (ours, theirs) = held(&client, &server);
+            assert!(ours >= LARGE && theirs >= LARGE, "{ours} {theirs}");
+
+            let mut theirs = got.clone();
+            server.read(id, &mut got);
+            server.release(id, LARGE);
+            client.read(id, &mut theirs);
+            client.release(id, LARGE);
+            assert_eq!((got.len(), theirs.len()), (before + LARGE, before + LARGE));
+            let (ours, theirs) = held(&client, &server);
+            assert!(ours <= 1 << 20 && theirs <= 1 << 20, "{ours} {theirs}");
+        }
     }
 
     #[test]

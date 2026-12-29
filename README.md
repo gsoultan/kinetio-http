@@ -85,7 +85,9 @@ third-party crates.
   A response that ends before its length, or that the handler gives up on
   (`abort`), is cut off rather than passed off as complete. Implementing
   `Service::call_stream` directly, such an exchange allocates nothing once
-  warm (`crates/kinetio-http/tests/bodies.rs`).
+  warm (`crates/kinetio-http/tests/bodies.rs`). The room that a large
+  message took is given back once it has been passed on, and a stream takes
+  no more memory the longer it is (`crates/kinetio-http/tests/buffers.rs`).
 * Server-sent events on top of that: `kinetio_http::sse`.
 * WebSocket (RFC 6455) over HTTP/1.1: `kinetio_http::ws`, with fragmented
   messages, automatic pongs, the closing handshake, subprotocols and a

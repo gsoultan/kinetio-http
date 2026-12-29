@@ -18,7 +18,7 @@ use kinetio_http_codec::h1::Url;
 use kinetio_http_codec::h2::{
     ClientConfig as H2Config, ClientConnection, ClientEvent, OpenError, RequestHead,
 };
-use kinetio_http_core::{HeaderList, StatusCode};
+use kinetio_http_core::{pool, HeaderList, StatusCode};
 
 use crate::client::{dial, ClientError};
 use crate::io::Io;
@@ -502,6 +502,7 @@ async fn drive(io: Io, shared: Rc<RefCell<Shared>>) {
         let mut out = Vec::with_capacity(16 * 1024);
         loop {
             out.clear();
+            pool::trim(&mut out);
             let failed = {
                 let mut s = shared.borrow_mut();
                 s.conn.transmit(&mut out);

@@ -347,6 +347,7 @@ async fn write_response_through(
     let mut delimited = true;
     loop {
         out.clear();
+        pool::trim(out);
         let mut finished = false;
         if transport.is_aborted() {
             // The handler panicked. A response that has started cannot be

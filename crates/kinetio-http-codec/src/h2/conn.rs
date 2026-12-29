@@ -9,7 +9,7 @@
 
 use std::collections::VecDeque;
 
-use kinetio_http_core::{Body, HeaderList, Response, StatusCode};
+use kinetio_http_core::{pool, Body, HeaderList, Queue, Response, StatusCode};
 
 use super::frame::{
     self, flag, kind, setting, ErrorCode, FrameHeader, DEFAULT_MAX_FRAME, DEFAULT_WINDOW,
@@ -121,8 +121,7 @@ struct Stream {
     /// flow-control window.
     unreleased: i64,
     /// Body bytes of a streamed response not yet framed.
-    sbuf: Vec<u8>,
-    ssent: usize,
+    queue: Queue,
     finish: Finish,
     /// The application has said everything it will on this stream.
     closed_local: bool,
@@ -353,7 +352,7 @@ impl Connection {
 
     /// Return a request's buffers for reuse.
     pub fn recycle(&mut self, mut req: RequestBuf) {
-        if self.pool.len() < 32 && req.body.capacity() <= 256 * 1024 {
+        if self.pool.len() < 32 && req.is_reusable() {
             req.clear();
             self.pool.push(req);
         }
@@ -409,10 +408,7 @@ impl Connection {
                 let (rest, ends) = if let Some(o) = &s.out {
                     (o.body.as_bytes().get(o.sent..).unwrap_or(&[]), true)
                 } else {
-                    (
-                        s.sbuf.get(s.ssent..).unwrap_or(&[]),
-                        matches!(s.finish, Finish::End),
-                    )
+                    (s.queue.bytes(), matches!(s.finish, Finish::End))
                 };
                 let allowed = s.send_window.min(self.conn_send_window).max(0) as usize;
                 let n = rest.len().min(self.peer_max_frame).min(allowed);
@@ -427,11 +423,8 @@ impl Connection {
                 out.extend_from_slice(rest.get(..n).unwrap_or(&[]));
                 if let Some(o) = &mut s.out {
                     o.sent += n;
-                } else if drained {
-                    s.sbuf.clear();
-                    s.ssent = 0;
                 } else {
-                    s.ssent += n;
+                    s.queue.consume(n);
                 }
                 s.send_window -= n as i64;
                 self.conn_send_window -= n as i64;
@@ -463,7 +456,7 @@ impl Connection {
         let waiting = self
             .streams
             .iter()
-            .any(|s| s.out.is_some() || s.ssent < s.sbuf.len());
+            .any(|s| s.out.is_some() || !s.queue.is_empty());
         if waiting && !sent_data {
             self.stalled_since.get_or_insert(now);
         } else {
@@ -481,6 +474,7 @@ impl Connection {
             } else {
                 into.append(&mut s.inbox);
             }
+            pool::trim(&mut s.inbox);
         }
     }
 
@@ -536,11 +530,7 @@ impl Connection {
         if s.closed_local || !s.responded {
             return false;
         }
-        if s.sbuf.is_empty() {
-            std::mem::swap(&mut s.sbuf, data);
-        } else {
-            s.sbuf.append(data);
-        }
+        s.queue.append(data);
         true
     }
 
@@ -550,7 +540,7 @@ impl Connection {
     pub fn buffered(&self, stream: u32) -> Option<usize> {
         self.find(stream)
             .and_then(|i| self.streams.get(i))
-            .map(|s| s.sbuf.len() - s.ssent.min(s.sbuf.len()))
+            .map(|s| s.queue.len())
     }
 
     /// End a streamed response, with `trailers` if given, once the body
@@ -567,7 +557,7 @@ impl Connection {
             return;
         }
         s.closed_local = true;
-        if s.ssent < s.sbuf.len() {
+        if !s.queue.is_empty() {
             s.finish = trailers.map_or(Finish::End, Finish::Trailers);
             return;
         }
@@ -891,7 +881,7 @@ impl Connection {
                     req.body.extend_from_slice(data);
                 } else if s.streaming && !data.is_empty() {
                     if s.inbox.capacity() == 0 {
-                        s.inbox = kinetio_http_core::pool::take();
+                        s.inbox = pool::take();
                     }
                     s.inbox.extend_from_slice(data);
                     self.events.push_back(Event::Data(id));
@@ -1061,8 +1051,7 @@ impl Connection {
             streaming: false,
             inbox: Vec::new(),
             unreleased: 0,
-            sbuf: Vec::new(),
-            ssent: 0,
+            queue: Queue::default(),
             finish: Finish::Open,
             closed_local: false,
         };
@@ -1152,6 +1141,14 @@ impl Connection {
         self.streams.iter().position(|s| s.id == id)
     }
 
+    /// The memory that the buffers of the stream at `idx` take.
+    #[cfg(test)]
+    pub(super) fn held(&self, idx: usize) -> usize {
+        self.streams
+            .get(idx)
+            .map_or(0, |s| s.inbox.capacity() + s.queue.capacity())
+    }
+
     /// Whether the peer has not opened `id` yet.
     fn is_idle(&self, id: u32) -> bool {
         id > self.highest
@@ -1201,8 +1198,8 @@ impl Connection {
         if let Some(sent) = stream.out {
             sent.body.recycle();
         }
-        kinetio_http_core::pool::give(stream.sbuf);
-        kinetio_http_core::pool::give(stream.inbox);
+        pool::give(stream.queue.into_buffer());
+        pool::give(stream.inbox);
         if notify && stream.delivered && !stream.closed_local {
             self.events.push_back(Event::Reset(stream.id));
         }

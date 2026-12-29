@@ -3,6 +3,7 @@
 //! panicking and without growing.
 
 #![allow(
+    unsafe_code,
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
@@ -10,9 +11,12 @@
     missing_docs
 )]
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use kinetio_http_codec::request::RequestBuf;
 use kinetio_http_core::{HeaderList, Response, StatusCode};
 use kinetio_http_h3::{qpack, Config, Connection, Event};
 use kinetio_http_quic::conn::{default_limits, Connection as Quic, CID_LEN};
@@ -22,6 +26,40 @@ use kinetio_http_quic::{packet, params, varint};
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::quic::{ClientConnection, KeyChange, Space, Version};
+
+thread_local! {
+    /// Bytes in use on this thread, which is one test's.
+    static IN_USE: Cell<usize> = const { Cell::new(0) };
+}
+
+fn count(freed: usize, taken: usize) {
+    let _ = IN_USE.try_with(|n| n.set(n.get().wrapping_add(taken).wrapping_sub(freed)));
+}
+
+struct Counting;
+
+// SAFETY: defers to the system allocator; the counter has no effect on
+// the memory returned.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count(0, layout.size());
+        // SAFETY: same contract as the caller's.
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        count(layout.size(), 0);
+        // SAFETY: same contract as the caller's.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        count(layout.size(), new_size);
+        // SAFETY: same contract as the caller's.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
 
 /// A small xorshift generator: the same inputs every run, so that a failure
 /// can be repeated. `KINETIO_RANDOM_ROUNDS` multiplies the work.
@@ -131,6 +169,10 @@ struct Client {
     next_packet: [u64; 3],
     sent: [u64; 3],
     received: [u64; 3],
+    /// The last packet that came, in each space.
+    largest: [Option<u64>; 3],
+    /// How many bytes have come on the first request's stream.
+    answer: u64,
 }
 
 impl Client {
@@ -147,6 +189,8 @@ impl Client {
             next_packet: [0; 3],
             sent: [0; 3],
             received: [0; 3],
+            largest: [None; 3],
+            answer: 0,
         }
     }
 
@@ -222,7 +266,9 @@ impl Client {
             let Some((_, keys)) = &self.keys[space] else {
                 continue;
             };
-            let opened = packet::open(packet, at, space != APP, keys, None, None).unwrap();
+            let largest = self.largest[space];
+            let opened = packet::open(packet, at, space != APP, keys, largest, None).unwrap();
+            self.largest[space] = Some(opened.packet_number);
             let mut payload = &packet[opened.payload];
             while !payload.is_empty() {
                 // Frames only a server sends are not read; they come last.
@@ -239,11 +285,43 @@ impl Client {
                         };
                         self.tls.read_hs_in_space(data, level).unwrap();
                     }
+                } else if let Frame::Stream { id: 0, data, .. } = frame {
+                    self.answer += data.len() as u64;
                 }
             }
             self.handshake(server, 0);
         }
     }
+
+    /// A datagram that acknowledges all that came, and makes room for more
+    /// of the answer to the first request.
+    fn acknowledge(&mut self) -> Vec<u8> {
+        let mut frames = Vec::new();
+        let limit = self.answer + (1 << 20);
+        frame::write_ack(&mut frames, 0, &[(0, self.largest[APP].unwrap())]);
+        frame::write_simple(&mut frames, frame::kind::MAX_DATA, &[limit]);
+        frame::write_simple(&mut frames, frame::kind::MAX_STREAM_DATA, &[0, limit]);
+        self.packet(APP, &frames)
+    }
+}
+
+/// The QUIC frames of a request without a body, which is the first one.
+fn get() -> Vec<u8> {
+    let mut section = Vec::new();
+    qpack::begin(&mut section);
+    for (name, value) in [
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":path", "/"),
+        (":authority", "a"),
+    ] {
+        qpack::field(&mut section, name.as_bytes(), value.as_bytes(), false);
+    }
+    let mut request = vec![1, section.len() as u8];
+    request.extend(section);
+    let mut frames = Vec::new();
+    frame::write_stream(&mut frames, 0, 0, &request, true);
+    frames
 }
 
 /// A server connection and a client that has completed the handshake.
@@ -396,21 +474,7 @@ fn serve(server: &mut Connection, random: &mut Random, now: u64) -> usize {
 #[test]
 fn a_large_response_fills_its_datagrams() {
     let (mut server, mut client) = connect(&tls());
-    let mut section = Vec::new();
-    qpack::begin(&mut section);
-    for (name, value) in [
-        (":method", "GET"),
-        (":scheme", "https"),
-        (":path", "/"),
-        (":authority", "a"),
-    ] {
-        qpack::field(&mut section, name.as_bytes(), value.as_bytes(), false);
-    }
-    let mut request = vec![1, section.len() as u8];
-    request.extend(section);
-    let mut frames = Vec::new();
-    frame::write_stream(&mut frames, 0, 0, &request, true);
-    server.receive(0, &mut client.packet(APP, &frames), &mut |_| false);
+    server.receive(0, &mut client.packet(APP, &get()), &mut |_| false);
     let Some(Event::Request(id, _)) = server.poll_event() else {
         panic!("no request");
     };
@@ -427,6 +491,45 @@ fn a_large_response_fills_its_datagrams() {
     assert!(sizes.iter().all(|&size| size == 1200), "{sizes:?}");
 }
 
+/// A connection keeps nothing of a large message: not of one it has sent on
+/// a stream that goes on, and not of a request that has been answered.
+#[test]
+fn a_large_message_leaves_no_room_behind() {
+    const LARGE: usize = 6 << 20;
+    const LITTLE: usize = 2 << 20;
+    let (mut server, mut client) = connect(&tls());
+    server.receive(0, &mut client.packet(APP, &get()), &mut |_| true);
+    let Some(Event::Open(id, _)) = server.poll_event() else {
+        panic!("no request");
+    };
+    server.send_head(id, StatusCode::OK, &HeaderList::new(), false);
+    let before = IN_USE.get();
+    let mut now = 0;
+    for len in [100, LARGE, 100] {
+        server.send_data(id, &mut vec![b'x'; len]);
+        let expected = client.answer + len as u64;
+        while client.answer < expected {
+            now += 10_000;
+            assert!(now < 10_000_000, "{} of {expected}", client.answer);
+            let mut datagram = Vec::new();
+            while server.transmit(now, &mut datagram) {
+                client.read(&mut server, &mut datagram);
+                datagram.clear();
+            }
+            server.receive(now, &mut client.acknowledge(), &mut |_| true);
+        }
+        assert_eq!(server.buffered(id), Some(0));
+        let more = IN_USE.get().saturating_sub(before);
+        assert!(more < LITTLE, "{more} bytes more in use after {len}");
+    }
+
+    let mut request = RequestBuf::default();
+    request.body_mut().resize(LARGE, b'x');
+    server.recycle(request);
+    let more = IN_USE.get().saturating_sub(before);
+    assert!(more < LITTLE, "{more} bytes more in use after a request");
+}
+
 #[test]
 fn after_the_handshake() {
     let tls = tls();
@@ -436,17 +539,7 @@ fn after_the_handshake() {
         let (mut server, mut client) = connect(&tls);
         let mut now = 0;
         // One proper request, to show that the client is not at fault.
-        let mut section = Vec::new();
-        qpack::begin(&mut section);
-        for (name, value) in [(":method", "GET"), (":scheme", "https"), (":path", "/")] {
-            qpack::field(&mut section, name.as_bytes(), value.as_bytes(), false);
-        }
-        qpack::field(&mut section, b":authority", b"a", false);
-        let mut request = vec![1, section.len() as u8];
-        request.extend(section);
-        let mut frames = Vec::new();
-        frame::write_stream(&mut frames, 0, 0, &request, true);
-        server.receive(now, &mut client.packet(APP, &frames), &mut |_| false);
+        server.receive(now, &mut client.packet(APP, &get()), &mut |_| false);
         assert_eq!(serve(&mut server, &mut random, now), 1);
         for n in 0..20 {
             now += random.below(200_000) as u64;

@@ -5,7 +5,8 @@
 //! [`BodyReader`] and [`ResponseWriter`]; the connection driver keeps the
 //! [`Transport`] and moves bytes between it and the wire. Both directions
 //! apply backpressure: the peer may only send what the handler has read,
-//! and [`ResponseWriter::write`] waits while too much is queued.
+//! and [`ResponseWriter::write`] waits while too much is queued. The memory
+//! that a large message took is given back once it has been passed on.
 
 use std::cell::RefCell;
 use std::fs::File;
@@ -14,7 +15,7 @@ use std::io;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 
-use kinetio_http_core::{HeaderList, StatusCode};
+use kinetio_http_core::{pool, HeaderList, StatusCode};
 
 /// [`ResponseWriter::write`] waits while more than this is queued.
 const HIGH_WATER: usize = 64 * 1024;
@@ -135,6 +136,7 @@ impl State {
     fn fail(&mut self) {
         self.aborted = true;
         self.outbound.clear();
+        pool::trim(&mut self.outbound);
         self.notify_transport();
     }
 }
@@ -235,6 +237,7 @@ impl BodyReader {
                 } else {
                     into.append(&mut state.inbound);
                 }
+                pool::trim(&mut state.inbound);
                 state.consumed += n;
                 state.notify_transport();
                 return Poll::Ready(Ok(n));
@@ -364,7 +367,8 @@ impl ResponseWriter {
     /// Like [`write`](Self::write), but takes the bytes out of `data`,
     /// leaving it empty. When nothing is queued the buffer itself is
     /// handed over, so the bytes are not copied, and `data` becomes one
-    /// that was sent before. If they do not fit behind what is queued,
+    /// that was sent before, unless that was a large one, which is not
+    /// kept. If they do not fit behind what is queued,
     /// this waits for that to be taken first, so that the queue does not
     /// grow.
     ///
@@ -386,6 +390,7 @@ impl ResponseWriter {
                 state.writer = Some(cx.waker().clone());
                 return Poll::Pending;
             }
+            pool::trim(data);
             state.notify_transport();
             Poll::Ready(Ok(()))
         })
@@ -545,6 +550,7 @@ impl Transport {
         let mut state = self.state.borrow_mut();
         state.closed = true;
         state.outbound.clear();
+        pool::trim(&mut state.outbound);
         state.file = None;
         for waker in [state.reader.take(), state.writer.take()]
             .into_iter()
@@ -631,6 +637,7 @@ impl Transport {
     pub fn outbound(&self, drain: impl FnOnce(&mut Vec<u8>)) {
         let mut state = self.state.borrow_mut();
         drain(&mut state.outbound);
+        pool::trim(&mut state.outbound);
         if state.outbound.len() <= HIGH_WATER {
             if let Some(waker) = state.writer.take() {
                 waker.wake();
@@ -805,6 +812,69 @@ mod tests {
         let finish = transport.take_finish().unwrap().unwrap();
         assert_eq!(finish.get("grpc-status"), Some("0"));
         assert!(transport.is_drained());
+    }
+
+    /// However a large message goes through an exchange, its memory goes
+    /// with it.
+    #[test]
+    fn a_large_message_leaves_no_room_behind() {
+        const LARGE: usize = 8 << 20;
+        const LITTLE: usize = 1 << 20;
+        let (_, waker) = counter();
+        let mut cx = Context::from_waker(&waker);
+        let (mut reader, mut writer, transport) = exchange();
+        let held = || {
+            let state = transport.state.borrow();
+            state.inbound.capacity().max(state.outbound.capacity())
+        };
+
+        // Handed over, for a buffer that was large before, and copied behind
+        // what the reader has already.
+        for mut body in [Vec::with_capacity(LARGE), vec![0]] {
+            transport.deliver(|buf| buf.resize(LARGE, 1));
+            let read = pin!(reader.read(&mut body)).poll(&mut cx);
+            assert_eq!(read, Poll::Ready(Ok(LARGE)));
+            assert!(held() <= LITTLE, "{}", held());
+        }
+
+        // Taken out of the queue, or swapped for a buffer that was large
+        // before.
+        let mut data = vec![2; LARGE];
+        for taken in [vec![0], Vec::with_capacity(LARGE)] {
+            let mut write = pin!(writer.write(&data));
+            assert!(write.as_mut().poll(&mut cx).is_pending());
+            let mut taken = taken;
+            transport.outbound(|buf| {
+                if taken.is_empty() {
+                    std::mem::swap(buf, &mut taken);
+                } else {
+                    taken.append(buf);
+                }
+            });
+            assert!(taken.len() >= LARGE && held() <= LITTLE, "{}", held());
+            assert!(write.as_mut().poll(&mut cx).is_ready());
+        }
+
+        // Handed over by the writer, whose own buffer is then an old one, or
+        // copied behind what is queued.
+        assert!(pin!(writer.write_vec(&mut data)).poll(&mut cx).is_pending());
+        assert!(data.is_empty() && data.capacity() <= LITTLE);
+        let mut roomy = Vec::with_capacity(LARGE);
+        transport.outbound(|buf| buf.truncate(1));
+        roomy.push(3);
+        assert!(pin!(writer.write_vec(&mut roomy)).poll(&mut cx).is_ready());
+        assert!(roomy.is_empty() && roomy.capacity() <= LITTLE);
+        assert_eq!(transport.state.borrow().outbound, [2, 3]);
+
+        // Thrown away, when the client has gone or the handler gives up.
+        let data = vec![4; LARGE];
+        assert!(pin!(writer.write(&data)).poll(&mut cx).is_pending());
+        transport.close();
+        assert!(held() <= LITTLE, "{}", held());
+        let (_reader, mut writer, transport) = exchange();
+        assert!(pin!(writer.write(&data)).poll(&mut cx).is_pending());
+        writer.abort();
+        assert!(transport.state.borrow().outbound.capacity() <= LITTLE);
     }
 
     #[test]

@@ -13,6 +13,9 @@ const KEEP: usize = 256;
 /// Buffers larger than this are freed rather than kept.
 const MAX_CAPACITY: usize = 64 * 1024;
 
+/// What a stream's buffer may hold on to between two messages.
+const MAX_IDLE: usize = 1024 * 1024;
+
 /// The room to ask for in a buffer that a response body is written to.
 /// Bodies with less than this are not worth keeping for the next response.
 pub const MIN_CAPACITY: usize = 128;
@@ -47,11 +50,45 @@ pub fn give(mut buf: Vec<u8>) {
     });
 }
 
+/// Whether a buffer with `len` bytes in it and room for `capacity` holds on
+/// to more than it should. What is in it is then little beside what it would
+/// give back, and so worth moving.
+pub(crate) const fn is_roomy(len: usize, capacity: usize) -> bool {
+    capacity > MAX_IDLE && len <= MAX_IDLE / 2
+}
+
+/// Give back the memory that a large message left `buf` with, once little of
+/// it is in use. For buffers that are kept for as long as a stream lives:
+/// call it when one has been emptied. Up to 1 MiB is kept. Buffers double as
+/// they grow, so messages of up to half of that always find theirs ready and
+/// allocate nothing.
+pub fn trim(buf: &mut Vec<u8>) {
+    if is_roomy(buf.len(), buf.capacity()) {
+        buf.shrink_to_fit();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn trims_what_a_large_message_left() {
+        let trimmed = |capacity, len| {
+            let mut buf = Vec::with_capacity(capacity);
+            buf.resize(len, 1);
+            trim(&mut buf);
+            assert_eq!(buf, vec![1; len]);
+            buf.capacity()
+        };
+        assert_eq!(trimmed(2 * MAX_IDLE, 0), 0);
+        assert!(trimmed(8 * MAX_IDLE, 3) < 1024);
+        // Ordinary, or still in use.
+        assert!(trimmed(MAX_IDLE, 0) >= MAX_IDLE);
+        assert!(trimmed(4 * MAX_IDLE, MAX_IDLE) >= 4 * MAX_IDLE);
+    }
 
     #[test]
     fn reuses_buffers() {
