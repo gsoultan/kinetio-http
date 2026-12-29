@@ -430,8 +430,8 @@ pub(crate) async fn dial(
                 proxy.tunnel(&io, host, port).await?;
                 match io {
                     Io::Plain(tcp) => tcp,
-                    #[cfg(feature = "tls")]
-                    Io::Tls(_) => return Err(ClientError::InvalidResponse),
+                    #[cfg(any(unix, feature = "tls"))]
+                    _ => return Err(ClientError::InvalidResponse),
                 }
             }
         };
