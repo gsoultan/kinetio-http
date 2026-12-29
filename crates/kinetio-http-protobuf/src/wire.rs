@@ -169,6 +169,18 @@ impl<'a> Reader<'a> {
         self.buf
     }
 
+    /// How many numbers of a wire type are packed in what has not been
+    /// read yet.
+    pub(crate) fn packed(&self, wire: WireType) -> usize {
+        match wire {
+            // Only the last byte of a varint has its high bit off.
+            WireType::Varint => self.buf.iter().filter(|&&byte| byte < 0x80).count(),
+            WireType::Fixed64 => self.buf.len() / 8,
+            WireType::Fixed32 => self.buf.len() / 4,
+            WireType::Len | WireType::StartGroup | WireType::EndGroup => 0,
+        }
+    }
+
     fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
         let (head, rest) = self.buf.split_at_checked(n).ok_or(DecodeError::Truncated)?;
         self.buf = rest;

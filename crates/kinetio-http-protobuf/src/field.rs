@@ -82,6 +82,9 @@ pub fn merge_repeated<M: Codec<T>, T>(
 ) -> Result<(), DecodeError> {
     if M::PACKED && wire == WireType::Len {
         let mut packed = reader.nested()?;
+        // One allocation, of no more than they take, instead of a dozen as
+        // the list grows.
+        values.reserve(packed.packed(M::WIRE));
         while !packed.is_empty() {
             values.push(M::get(M::WIRE, &mut packed)?);
         }

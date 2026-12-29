@@ -534,6 +534,34 @@ mod tests {
         }
     }
 
+    /// The numbers of a packed list are read into one allocation that holds
+    /// no more than them.
+    #[test]
+    fn packed_numbers_are_made_room_for_at_once() {
+        fn read<M: Codec<T>, T>(values: &[T]) {
+            let mut out = Vec::new();
+            field::encode_repeated::<M, T>(1, values, &mut out);
+            // Another field after them, whose bytes are not theirs.
+            field::encode_repeated::<M, T>(2, values, &mut out);
+            let mut reader = Reader::new(&out);
+            let mut read = Vec::new();
+            let (tag, wire) = reader.key().unwrap();
+            assert_eq!(tag, 1);
+            field::merge_repeated::<M, T>(&mut read, wire, &mut reader).unwrap();
+            assert_eq!(read.len(), values.len());
+            assert_eq!(read.capacity(), values.len());
+        }
+        let whole: Vec<i64> = (0..1000).map(|i| i * i * i * 7_919 - 5).collect();
+        read::<Plain, i64>(&whole);
+        read::<Sint, i64>(&whole);
+        read::<Fixed, i64>(&whole);
+        let real: Vec<f32> = (0..784u16).map(|i| f32::from(i) / 783.0).collect();
+        read::<Plain, f32>(&real);
+        let real: Vec<f64> = real.into_iter().map(f64::from).collect();
+        read::<Plain, f64>(&real);
+        read::<Plain, bool>(&[true, false, true, true, false, true, false, true]);
+    }
+
     #[test]
     fn repeated_accepts_packed_and_unpacked() {
         let mut values: Vec<i32> = Vec::new();
