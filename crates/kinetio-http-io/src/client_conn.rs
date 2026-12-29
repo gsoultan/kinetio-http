@@ -76,7 +76,7 @@ impl std::error::Error for ConnError {
     }
 }
 
-/// One HTTP/1.1 connection, plain or TLS, for exchanges that allocate
+/// One HTTP/1.1 connection, over TCP, TLS or a Unix socket, for exchanges that allocate
 /// nothing once it is warm.
 ///
 /// The caller writes each request, head and body, into a `Vec<u8>` it
@@ -190,6 +190,24 @@ impl ClientConn {
     ) -> Result<ClientConn, ClientError> {
         let io = dial(host, port, tls, Some(proxy), timeout).await?;
         Ok(ClientConn::new(io))
+    }
+
+    /// Connect to the Unix socket whose file is at `path`, within
+    /// `timeout`.
+    ///
+    /// # Errors
+    /// [`ClientError::Connect`] or [`ClientError::TimedOut`].
+    #[cfg(unix)]
+    pub async fn connect_unix(
+        path: impl AsRef<std::path::Path>,
+        timeout: Duration,
+    ) -> Result<ClientConn, ClientError> {
+        let connect = kinetio::net::UnixStream::connect(path);
+        let stream = kinetio::time::timeout(timeout, connect)
+            .await
+            .map_err(|_| ClientError::TimedOut)?
+            .map_err(ClientError::Connect)?;
+        Ok(ClientConn::new(Io::Unix(stream)))
     }
 
     fn new(io: Io) -> ClientConn {

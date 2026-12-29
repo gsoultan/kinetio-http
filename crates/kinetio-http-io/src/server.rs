@@ -2,7 +2,7 @@ use std::cell::Cell;
 use std::future::{poll_fn, Future};
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
-use std::pin::pin;
+use std::pin::{pin, Pin};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -12,10 +12,15 @@ use std::time::{Duration, Instant};
 use kinetio::net::TcpListener;
 #[cfg(feature = "http3")]
 use kinetio::net::UdpSocket;
+#[cfg(unix)]
+use kinetio::net::UnixListener;
+use kinetio::sync::mpsc;
+use kinetio::time::Sleep;
 use kinetio_http_service::Service;
 #[cfg(feature = "tls")]
 use kinetio_http_tls::ServerConfig as TlsConfig;
 
+use crate::balance::{Balance, Load, Moved, Seat};
 use crate::conn;
 use crate::io::Io;
 
@@ -108,6 +113,8 @@ pub(crate) struct CoreState {
     /// Set once shutdown starts; connections then close after their
     /// current response.
     pub(crate) draining: Cell<bool>,
+    /// For handing connections to other cores.
+    pub(crate) seat: Option<Seat>,
 }
 
 /// An HTTP server that runs one copy of the application per core.
@@ -120,6 +127,7 @@ pub struct Server {
     shutdown: Option<Shutdown>,
     tls: Option<Arc<TlsConfig>>,
     steer: bool,
+    balance: bool,
     #[cfg(feature = "http3")]
     http3: bool,
 }
@@ -141,6 +149,7 @@ impl Server {
             shutdown: None,
             tls: None,
             steer: false,
+            balance: false,
             #[cfg(feature = "http3")]
             http3: false,
         })
@@ -202,6 +211,18 @@ impl Server {
         self
     }
 
+    /// Before a streamed request starts on a core that has others in
+    /// progress, hand its connection to a core with fewer of them, if there
+    /// is one. Off by default.
+    ///
+    /// Use it when requests take long, as large uploads and downloads do:
+    /// clients keep connections open, and without this the ones they use may
+    /// all be on the same core. See [`Balance`] for what moves and when.
+    pub fn balance(mut self, balance: bool) -> Server {
+        self.balance = balance;
+        self
+    }
+
     /// Stop the server when `shutdown` is triggered.
     pub fn with_shutdown(mut self, shutdown: Shutdown) -> Server {
         self.shutdown = Some(shutdown);
@@ -227,6 +248,7 @@ impl Server {
             shutdown,
             tls,
             steer,
+            balance,
             #[cfg(feature = "http3")]
             http3,
         } = self;
@@ -241,7 +263,9 @@ impl Server {
             .workers(workers)
             .spin(config.idle_spin);
         let listeners = Listeners::new(addr, &builder, steer)?;
+        let balance = balance.then(|| Balance::new(workers));
         let (make_service, shutdown, tls) = (&make_service, &shutdown, &tls);
+        let balance = &balance;
         let listeners = &listeners;
         let results = builder.run(move |core| async move {
             let listener = listeners.open(core)?;
@@ -260,7 +284,16 @@ impl Server {
                 }
                 _ => None,
             };
-            accept_loop(listener, service, config, tls.clone(), shutdown.clone()).await?;
+            let listener = Listener::Tcp(listener, tls.clone());
+            CoreServer {
+                service,
+                config,
+                shutdown: shutdown.clone(),
+                balance: balance.clone().map(|balance| (balance, core)),
+                listeners: vec![listener],
+            }
+            .serve()
+            .await?;
             #[cfg(feature = "http3")]
             match quic {
                 Some(quic) => quic
@@ -332,7 +365,32 @@ pub async fn serve_on<S>(
 where
     S: Service + 'static,
 {
-    accept_loop(listener, Rc::new(service), config, None, shutdown).await
+    serve_one(Listener::Tcp(listener, None), service, config, shutdown).await;
+    Ok(())
+}
+
+/// As [`serve_on`], for connections to a Unix socket. Requests that come
+/// this way have no [`peer`](kinetio_http_core::Request::peer).
+///
+/// Cores that share one socket each take a clone of its listener, made
+/// with [`std::os::unix::net::UnixListener::try_clone`]; whichever is free
+/// first accepts a connection. Who may connect is up to the permissions
+/// of the socket's file. Removing that file is up to the caller.
+///
+/// # Errors
+/// Currently never; accept failures are retried after a short pause.
+#[cfg(unix)]
+pub async fn serve_unix_on<S>(
+    listener: UnixListener,
+    service: S,
+    config: Config,
+    shutdown: Option<Shutdown>,
+) -> io::Result<()>
+where
+    S: Service + 'static,
+{
+    serve_one(Listener::Unix(listener), service, config, shutdown).await;
+    Ok(())
 }
 
 /// As [`serve_on`], serving TLS 1.3 with `tls`.
@@ -350,79 +408,289 @@ pub async fn serve_tls_on<S>(
 where
     S: Service + 'static,
 {
-    accept_loop(listener, Rc::new(service), config, Some(tls), shutdown).await
+    let listener = Listener::Tcp(listener, Some(tls));
+    serve_one(listener, service, config, shutdown).await;
+    Ok(())
 }
 
-async fn accept_loop<S>(
-    listener: TcpListener,
-    service: Rc<S>,
-    config: Config,
-    tls: Option<Arc<TlsConfig>>,
-    shutdown: Option<Shutdown>,
-) -> io::Result<()>
-where
-    S: Service + 'static,
-{
-    let state = Rc::new(CoreState::default());
+/// What an accept loop listens on.
+enum Listener {
+    Tcp(TcpListener, Option<Arc<TlsConfig>>),
+    #[cfg(unix)]
+    Unix(UnixListener),
+}
 
-    // The tick only exists to notice a shutdown request; a server without a
-    // shutdown handle arms no timer and sleeps in the kernel while idle.
-    let mut tick = pin!(kinetio::time::sleep(SHUTDOWN_POLL));
-    loop {
-        let accepted = {
-            let mut accept = pin!(listener.accept());
-            poll_fn(|cx| {
-                if let Poll::Ready(result) = accept.as_mut().poll(cx) {
-                    return Poll::Ready(Some(result));
-                }
-                let Some(shutdown) = &shutdown else {
-                    return Poll::Pending;
-                };
-                loop {
-                    if shutdown.is_shutdown() {
-                        return Poll::Ready(None);
-                    }
-                    if tick.as_mut().poll(cx).is_pending() {
-                        return Poll::Pending;
-                    }
-                    tick.as_mut().reset(Instant::now() + SHUTDOWN_POLL);
-                }
-            })
-            .await
-        };
-        match accepted {
-            None => break,
-            Some(Ok((stream, peer))) => {
+impl Listener {
+    /// The next connection, and where it comes from. `None` in place of
+    /// the connection if it has to be refused.
+    async fn accept(&self) -> io::Result<(Option<Io>, Option<SocketAddr>)> {
+        match self {
+            Listener::Tcp(listener, tls) => {
+                let (stream, peer) = listener.accept().await?;
                 // Responses are written in one piece, so Nagle only adds delay.
                 let _ = stream.set_nodelay(true);
-                let (service, state) = (service.clone(), state.clone());
-                let tls = tls.clone();
-                drop(kinetio::spawn(async move {
-                    let io = match tls {
-                        None => Io::Plain(stream),
-                        #[cfg(not(feature = "tls"))]
-                        Some(tls) => match *tls {},
-                        #[cfg(feature = "tls")]
-                        Some(tls) => match Io::tls(stream, &tls) {
-                            Ok(io) => io,
-                            // Without random numbers there can be no
-                            // handshake; refuse the connection.
-                            Err(_) => return,
-                        },
-                    };
-                    conn::serve(&io, peer, service, config, state).await;
-                    io.close().await;
-                }));
+                let io = match tls {
+                    None => Some(Io::Plain(stream)),
+                    #[cfg(not(feature = "tls"))]
+                    Some(tls) => match **tls {},
+                    // Without random numbers there can be no handshake.
+                    #[cfg(feature = "tls")]
+                    Some(tls) => Io::tls(stream, tls).ok(),
+                };
+                Ok((io, Some(peer)))
             }
-            Some(Err(_)) => kinetio::time::sleep(ACCEPT_BACKOFF).await,
+            #[cfg(unix)]
+            Listener::Unix(listener) => Ok((Some(Io::Unix(listener.accept().await?)), None)),
+        }
+    }
+}
+
+/// What one core serves with, for all of its listeners.
+struct Serving<S> {
+    service: Rc<S>,
+    config: Config,
+    shutdown: Option<Shutdown>,
+    state: Rc<CoreState>,
+}
+
+impl<S: Service + 'static> Serving<S> {
+    fn new(service: Rc<S>, config: Config, shutdown: Option<Shutdown>) -> Serving<S> {
+        Serving {
+            service,
+            config,
+            shutdown,
+            state: Rc::default(),
         }
     }
 
-    // Drain: connections close after the response they are working on.
-    state.draining.set(true);
-    let deadline = Instant::now() + config.shutdown_grace;
-    while state.busy.get() > 0 && Instant::now() < deadline {
-        kinetio::time::sleep(Duration::from_millis(5)).await;
+    /// Serve the connections that `listener` accepts until shutdown.
+    async fn accept(&self, listener: Listener) {
+        // The tick only exists to notice a shutdown request; a server without
+        // a shutdown handle arms no timer and sleeps in the kernel while idle.
+        let mut tick = pin!(kinetio::time::sleep(SHUTDOWN_POLL));
+        while let Some(accepted) = self.unless_shutdown(listener.accept(), tick.as_mut()).await {
+            match accepted {
+                Ok((None, _)) => {}
+                Ok((Some(io), peer)) => self.spawn(io, peer, None),
+                Err(_) => kinetio::time::sleep(ACCEPT_BACKOFF).await,
+            }
+        }
     }
-    Ok(())
+
+    /// Serve the connections that other cores hand to this one until shutdown.
+    async fn receive(&self, inbox: &mut mpsc::Receiver<Moved>) {
+        let mut tick = pin!(kinetio::time::sleep(SHUTDOWN_POLL));
+        while let Some(Some(moved)) = self.unless_shutdown(inbox.recv(), tick.as_mut()).await {
+            self.go_on(moved);
+        }
+    }
+
+    /// Go on with a connection from another core.
+    fn go_on(&self, moved: Moved) {
+        let Moved {
+            io,
+            peer,
+            unread,
+            out,
+        } = moved;
+        let load = Load::counted(&self.state);
+        let arrival = conn::Arrival { unread, out, load };
+        self.spawn(io.into(), peer, Some(arrival));
+    }
+
+    fn spawn(&self, io: Io, peer: Option<SocketAddr>, arrival: Option<conn::Arrival>) {
+        let (service, state, config) = (self.service.clone(), self.state.clone(), self.config);
+        drop(kinetio::spawn(async move {
+            match conn::serve(&io, peer, service, config, state.clone(), arrival).await {
+                Some(to) => to.go(&state, io, peer),
+                None => io.close().await,
+            }
+        }));
+    }
+
+    /// The output of `future`, or `None` once the server has to stop.
+    async fn unless_shutdown<F: Future>(
+        &self,
+        future: F,
+        mut tick: Pin<&mut Sleep>,
+    ) -> Option<F::Output> {
+        let mut future = pin!(future);
+        poll_fn(|cx| {
+            if let Poll::Ready(output) = future.as_mut().poll(cx) {
+                return Poll::Ready(Some(output));
+            }
+            let Some(shutdown) = &self.shutdown else {
+                return Poll::Pending;
+            };
+            loop {
+                if shutdown.is_shutdown() {
+                    return Poll::Ready(None);
+                }
+                if tick.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                tick.as_mut().reset(Instant::now() + SHUTDOWN_POLL);
+            }
+        })
+        .await
+    }
+
+    /// Have connections close after the response they are working on, and
+    /// wait for those.
+    async fn drain(&self, mut inbox: Option<mpsc::Receiver<Moved>>) {
+        let state = &self.state;
+        state.draining.set(true);
+        if let Some(seat) = &state.seat {
+            seat.close();
+        }
+        let deadline = Instant::now() + self.config.shutdown_grace;
+        loop {
+            // Those that were on their way have a request to answer.
+            while let Some(Ok(Some(moved))) = inbox.as_mut().map(mpsc::Receiver::try_recv) {
+                self.go_on(moved);
+            }
+            let idle = state.busy.get() == 0 && state.seat.as_ref().is_none_or(Seat::is_idle);
+            if idle || Instant::now() >= deadline {
+                return;
+            }
+            kinetio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+/// Serve one listener on the current core.
+async fn serve_one<S: Service + 'static>(
+    listener: Listener,
+    service: S,
+    config: Config,
+    shutdown: Option<Shutdown>,
+) {
+    let serving = Serving::new(Rc::new(service), config, shutdown);
+    serving.accept(listener).await;
+    serving.drain(None).await;
+}
+
+/// Serves on the current core, on any number of listeners.
+///
+/// Like [`serve_on`], this is for a kinetio runtime you manage yourself, and
+/// it can do what [`Server`] does there: share long requests out over the
+/// cores.
+///
+/// ```no_run
+/// # use kinetio_http_io::{Balance, Config, CoreServer};
+/// # use kinetio_http_service::Service;
+/// # fn run(service: impl Service + Clone + Send + Sync + 'static) -> std::io::Result<()> {
+/// let cores = 4;
+/// let balance = Balance::new(cores);
+/// let (balance, service) = (&balance, &service);
+/// let results = kinetio::Builder::new().workers(cores).run(|core| async move {
+///     let listener = kinetio::net::TcpListener::bind_reuseport("0.0.0.0:80")?;
+///     CoreServer::new(service.clone(), Config::default())
+///         .balance(balance, core)
+///         .listen(listener)
+///         .serve()
+///         .await
+/// })?;
+/// # results.into_iter().collect()
+/// # }
+/// ```
+#[must_use = "a server does nothing until `serve` is called"]
+pub struct CoreServer<S> {
+    service: Rc<S>,
+    config: Config,
+    shutdown: Option<Shutdown>,
+    balance: Option<(Balance, usize)>,
+    listeners: Vec<Listener>,
+}
+
+impl<S: Service + 'static> CoreServer<S> {
+    /// A server that listens nowhere yet.
+    pub fn new(service: S, config: Config) -> CoreServer<S> {
+        CoreServer {
+            service: Rc::new(service),
+            config,
+            shutdown: None,
+            balance: None,
+            listeners: Vec::new(),
+        }
+    }
+
+    /// Stop when `shutdown` is triggered.
+    pub fn with_shutdown(mut self, shutdown: Shutdown) -> CoreServer<S> {
+        self.shutdown = Some(shutdown);
+        self
+    }
+
+    /// Share long requests with the other cores that have this `balance`.
+    /// This one is number `core` of them, counted from zero.
+    pub fn balance(mut self, balance: &Balance, core: usize) -> CoreServer<S> {
+        self.balance = Some((balance.clone(), core));
+        self
+    }
+
+    /// Serve connections to `listener`, as [`serve_on`] does.
+    pub fn listen(mut self, listener: TcpListener) -> CoreServer<S> {
+        self.listeners.push(Listener::Tcp(listener, None));
+        self
+    }
+
+    /// Serve connections to a Unix socket, as [`serve_unix_on`] does.
+    #[cfg(unix)]
+    pub fn listen_unix(mut self, listener: UnixListener) -> CoreServer<S> {
+        self.listeners.push(Listener::Unix(listener));
+        self
+    }
+
+    /// Serve connections with TLS, as [`serve_tls_on`] does. They stay on
+    /// their core.
+    #[cfg(feature = "tls")]
+    pub fn listen_tls(mut self, listener: TcpListener, tls: Arc<TlsConfig>) -> CoreServer<S> {
+        self.listeners.push(Listener::Tcp(listener, Some(tls)));
+        self
+    }
+
+    /// Serve until shut down, or forever.
+    ///
+    /// # Errors
+    /// If the [`Balance`] has no such core, or another server is this core
+    /// there. Failures to accept are retried after a short pause.
+    pub async fn serve(self) -> io::Result<()> {
+        let mut serving = Serving::new(self.service, self.config, self.shutdown);
+        let mut inbox = None;
+        if let Some((balance, core)) = self.balance {
+            let Some((seat, receiver)) = balance.sit(core) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "the balance has no such core, or it is taken",
+                ));
+            };
+            serving.state = Rc::new(CoreState {
+                seat: Some(seat),
+                ..CoreState::default()
+            });
+            inbox = Some(receiver);
+        }
+        {
+            let serving = &serving;
+            let mut loops: Vec<Pin<Box<dyn Future<Output = ()> + '_>>> = Vec::new();
+            for listener in self.listeners {
+                loops.push(Box::pin(serving.accept(listener)));
+            }
+            if let Some(inbox) = &mut inbox {
+                loops.push(Box::pin(serving.receive(inbox)));
+            }
+            // They all end at shutdown.
+            poll_fn(|cx| {
+                loops.retain_mut(|each| each.as_mut().poll(cx).is_pending());
+                if loops.is_empty() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+        }
+        serving.drain(inbox).await;
+        Ok(())
+    }
 }

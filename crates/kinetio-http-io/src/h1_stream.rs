@@ -6,7 +6,7 @@
 
 use std::cell::Cell;
 use std::future::{poll_fn, Future};
-use std::io;
+use std::io::{self, Write as _};
 use std::pin::pin;
 use std::task::Poll;
 use std::time::Duration;
@@ -61,6 +61,16 @@ pub(crate) struct Mode {
 /// The exchange cannot go on: the connection is lost or was misused.
 struct Lost;
 
+/// What becomes of the connection after an exchange.
+pub(crate) enum After {
+    /// It can serve another request; these bytes followed this one's body.
+    Next(Vec<u8>),
+    /// It must close, but the client may still be sending its request.
+    Linger,
+    /// It must close.
+    Close,
+}
+
 /// Wait for the next time the task is woken, which is when the handler
 /// has read or written something.
 async fn woken() {
@@ -76,14 +86,14 @@ async fn woken() {
 }
 
 /// Run one streamed exchange. `rest` holds whatever followed the request
-/// head. Returns the bytes that followed the request body if the
-/// connection can serve another request, and `None` if it must close.
+/// head.
 ///
 /// A handler may answer before the client has finished sending, if only
 /// because the chunk that ends the body is still on its way. Closing then
 /// would make the kernel reset the connection when the rest arrives, and
 /// the reset can destroy the response before the client has read it. So
-/// what is left of a body is read first, within limits.
+/// what is left of a body is read first, within limits; beyond them the
+/// connection has to [linger](After::Linger).
 ///
 /// If the client leaves before the handler has ended its response, the
 /// handler is dropped. That shows while the body is read, and after it by
@@ -97,23 +107,24 @@ pub(crate) async fn serve<S: Service>(
     expect_continue: bool,
     rest: Vec<u8>,
     mode: Mode,
-) -> Option<Vec<u8>> {
+) -> After {
     let stream = reader.stream;
     // Written before anything else can be, so that it cannot land in the
     // middle of the response.
     if expect_continue && framing != BodyFraming::None && rest.is_empty() {
-        kinetio::time::timeout(mode.write_timeout, stream.write_all(CONTINUE))
-            .await
-            .ok()?
-            .0
-            .ok()?;
+        let write = stream.write_all(CONTINUE);
+        match kinetio::time::timeout(mode.write_timeout, write).await {
+            Ok((Ok(()), _)) => {}
+            _ => return After::Close,
+        }
     }
 
     let (body, writer, transport) = exchange();
     if mode.head_only {
         transport.set_bodyless();
     }
-    if !stream.is_tls() {
+    transport.accept_buffers();
+    if stream.takes_files() {
         transport.accept_files();
     }
     let raw = mode.upgrade && framing == BodyFraming::None;
@@ -171,24 +182,30 @@ pub(crate) async fn serve<S: Service>(
             _ => Poll::Pending,
         }
     })
-    .await?;
-    if !reusable {
-        // The client is waiting for the close to know where the response
-        // ends.
-        return None;
-    }
+    .await;
+    let Some(reusable) = reusable else {
+        return After::Close;
+    };
     let received = match received {
         Some(received) => received,
+        None if raw => return After::Close,
+        // The client is waiting for the close to know where the response
+        // ends.
+        None if !reusable => return After::Linger,
         None => {
             discard.set(true);
             // Nothing is left for a reader the handler may have kept.
             transport.close();
-            kinetio::time::timeout(DISCARD_TIMEOUT, inbound)
-                .await
-                .ok()?
+            match kinetio::time::timeout(DISCARD_TIMEOUT, inbound).await {
+                Ok(Ok(rest)) => Ok(rest),
+                _ => return After::Linger,
+            }
         }
     };
-    received.ok().filter(|_| mode.keep_alive)
+    match received {
+        Ok(rest) if reusable && mode.keep_alive => After::Next(rest),
+        _ => After::Close,
+    }
 }
 
 /// Move the request body from the socket to the handler, or nowhere once
@@ -460,6 +477,14 @@ async fn write_response_through(
                 }
                 continue;
             }
+            if let Some(mut lent) = transport.take_lent() {
+                if body && !write_lent(stream, out, &mut lent, chunked, mode).await {
+                    transport.close();
+                    return Err(Lost);
+                }
+                transport.give_back(lent);
+                continue;
+            }
             woken().await;
             continue;
         }
@@ -483,6 +508,35 @@ async fn write(stream: &Io, out: &mut Vec<u8>, mode: Mode) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// Write a buffer that the handler lent. It may be large, so the client gets
+/// more time for it, as much as if it were written in pieces. `out` is empty,
+/// before and after.
+async fn write_lent(
+    stream: &Io,
+    out: &mut Vec<u8>,
+    lent: &mut Vec<u8>,
+    chunked: bool,
+    mode: Mode,
+) -> bool {
+    if chunked {
+        // Writing to a `Vec` cannot fail.
+        let _ = write!(out, "{:x}\r\n", lent.len());
+        if !write(stream, out, mode).await {
+            return false;
+        }
+        out.clear();
+        out.extend_from_slice(b"\r\n");
+    }
+    let pieces = u32::try_from(lent.len().div_ceil(WINDOW)).unwrap_or(u32::MAX);
+    let mode = Mode {
+        write_timeout: mode.write_timeout.saturating_mul(pieces),
+        ..mode
+    };
+    let sent = write(stream, lent, mode).await && (!chunked || write(stream, out, mode).await);
+    out.clear();
+    sent
 }
 
 /// Send part of a file and tell the handler how that went. False if the

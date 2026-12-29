@@ -106,6 +106,12 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Whether no read waits and nothing came early, so that the connection
+    /// can be taken from here.
+    pub(crate) fn is_quiet(&self) -> bool {
+        matches!(*self.watch.borrow(), Watch::Off(_)) && self.early.borrow().is_empty()
+    }
+
     /// Whether the client has gone. To be asked whenever the task is woken
     /// while a handler works; the watch waits from the first time on.
     pub(crate) fn client_has_gone(&self) -> bool {

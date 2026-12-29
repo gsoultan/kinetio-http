@@ -22,7 +22,8 @@ use kinetio_http_core::{
 };
 use kinetio_http_service::Service;
 
-use crate::h1_stream::Mode;
+use crate::balance::{Load, Move};
+use crate::h1_stream::{After, Mode};
 use crate::io::Io;
 use crate::reader::Reader;
 use crate::server::{Config, CoreState};
@@ -42,6 +43,16 @@ const KEEP_CAPACITY: usize = 64 * 1024;
 /// Responses to pipelined requests are held back and sent together, in
 /// one write, until this many bytes are waiting.
 const MAX_PENDING: usize = 64 * 1024;
+
+/// How long a client that was answered before it had sent all of its
+/// request may go on sending. See [`linger`].
+const LINGER: Duration = Duration::from_secs(5);
+
+/// How long such a client may send nothing before it counts as done.
+const LINGER_IDLE: Duration = Duration::from_secs(1);
+
+/// Most of what such a client sends that is read and thrown away.
+const LINGER_BYTES: usize = 64 * 1024 * 1024;
 
 enum ReadError {
     /// The peer closed the connection or the read failed.
@@ -198,15 +209,10 @@ impl Wire<'_> {
             }
             return true;
         }
-        #[cfg_attr(not(feature = "tls"), allow(irrefutable_let_patterns))]
-        let Io::Plain(tcp) = stream
-        else {
-            return false;
-        };
         match body {
             Body::Static(mut bytes) => {
                 while !bytes.is_empty() {
-                    match self.timed(tcp.write(bytes)).await {
+                    match self.timed(stream.write(bytes)).await {
                         Some((Ok(n), _)) if n > 0 => bytes = bytes.get(n..).unwrap_or(&[]),
                         _ => return false,
                     }
@@ -216,7 +222,7 @@ impl Wire<'_> {
             Body::Owned(bytes) => {
                 // One write takes as much as the socket has room for. Only
                 // what is left after it is copied, a piece at a time.
-                let Some((Ok(n), bytes)) = self.timed(tcp.write(bytes)).await else {
+                let Some((Ok(n), bytes)) = self.timed(stream.write(bytes)).await else {
                     return false;
                 };
                 for piece in bytes.get(n..).unwrap_or(&[]).chunks(MAX_PENDING) {
@@ -280,7 +286,7 @@ impl Input {
         head: &Head,
         index: &'a [HeaderIndex; MAX_HEADERS],
         body: (usize, usize),
-        peer: SocketAddr,
+        peer: Option<SocketAddr>,
     ) -> Option<Request<'a>> {
         let unread = self.unread();
         let target = unread
@@ -291,7 +297,7 @@ impl Input {
             index.get(..head.header_count)?,
         );
         let body = unread.get(body.0..body.1)?;
-        Some(Request::new(head.method, target, head.version, headers, body).with_peer(Some(peer)))
+        Some(Request::new(head.method, target, head.version, headers, body).with_peer(peer))
     }
 }
 
@@ -301,6 +307,9 @@ struct Conn<'a> {
     input: Input,
     config: Config,
     limits: Limits,
+    /// The connection is over, but its client may still be sending. See
+    /// [`linger`].
+    linger: bool,
 }
 
 impl Conn<'_> {
@@ -479,21 +488,30 @@ impl Conn<'_> {
             // Its body is empty, so there is none to send separately.
             let _ = self.wire.encode(Response::new(status), false, false);
         }
-        self.wire.flush().await;
+        if self.wire.flush().await && matches!(stop, Stop::Reject(_)) {
+            linger(self.reader).await;
+        }
+    }
+
+    /// Prepare to go on on another core with the request whose head starts
+    /// the unread bytes.
+    fn part(&mut self, mut to: Move) -> Move {
+        self.input.compact();
+        to.unread = std::mem::take(&mut self.input.buf);
+        to.out = std::mem::take(&mut self.wire.out);
+        to
     }
 
     /// Serve the request whose head starts the unread bytes as a stream.
+    /// Nothing is left to send for those before it.
     /// Returns whether the connection can serve another request.
     async fn stream<S: Service>(
         &mut self,
         service: &S,
         head: &Head,
         index: &[HeaderIndex; MAX_HEADERS],
-        peer: SocketAddr,
+        peer: Option<SocketAddr>,
     ) -> bool {
-        if !self.wire.flush().await {
-            return false;
-        }
         // The head stays where the request points into it; what follows
         // it moves to a buffer of its own that the body is read through.
         self.input.compact();
@@ -513,7 +531,7 @@ impl Conn<'_> {
             upgrade: mode.chunked && request.header("upgrade").is_some(),
             ..mode
         };
-        let rest = crate::h1_stream::serve(
+        let after = crate::h1_stream::serve(
             self.reader,
             service,
             request,
@@ -524,12 +542,16 @@ impl Conn<'_> {
         )
         .await;
         self.wire.now = Instant::now();
-        match rest {
-            Some(rest) if !self.wire.state.draining.get() => {
+        match after {
+            After::Next(rest) if !self.wire.state.draining.get() => {
                 self.input.buf.clear();
                 self.input.buf.extend_from_slice(&rest);
                 pool::give(rest);
                 true
+            }
+            After::Linger => {
+                self.linger = true;
+                false
             }
             _ => false,
         }
@@ -576,34 +598,84 @@ async fn finish<F: Future>(
     done.filter(|_| sent == Some(true))
 }
 
-/// Serve one connection until it closes.
-pub(crate) async fn serve<S: Service + 'static>(
-    stream: &Io,
-    peer: SocketAddr,
-    service: Rc<S>,
-    config: Config,
-    state: Rc<CoreState>,
-) {
-    let reader = Reader::new(stream, config.read_buffer_size.max(MIN_READ));
-    let mut watch = pin!(reader.watch());
-    let mut requests = pin!(requests(&reader, peer, service, config, state));
-    poll_fn(|cx| reader.poll_beside(watch.as_mut(), requests.as_mut(), cx)).await;
+/// Let a client that was answered before it had sent all of its request
+/// read the answer. Closing now would make the kernel reset the connection
+/// when more of the request arrives, and the reset can destroy the answer
+/// before the client has read it. So only the server's half is closed, and
+/// what the client still sends is thrown away until it closes its own,
+/// within limits.
+async fn linger(reader: &Reader<'_>) {
+    if reader.stream.finish().await.is_err() {
+        return;
+    }
+    let discard = async {
+        let mut buf = Vec::with_capacity(KEEP_CAPACITY);
+        let mut thrown = 0usize;
+        while thrown < LINGER_BYTES {
+            buf.clear();
+            let read = kinetio::time::timeout(LINGER_IDLE, reader.read(buf));
+            match read.await {
+                Ok((Ok(n), back)) if n > 0 => {
+                    thrown = thrown.saturating_add(n);
+                    buf = back;
+                }
+                _ => return,
+            }
+        }
+    };
+    let _ = kinetio::time::timeout(LINGER, discard).await;
 }
 
-/// Answer the requests of one connection until it closes.
-async fn requests<S: Service + 'static>(
-    reader: &Reader<'_>,
-    peer: SocketAddr,
+/// What a connection brings from the core it was on before.
+pub(crate) struct Arrival {
+    /// Starts with the head of a request that is to be streamed.
+    pub(crate) unread: Vec<u8>,
+    /// An empty buffer.
+    pub(crate) out: Vec<u8>,
+    /// Counts that request.
+    pub(crate) load: Load,
+}
+
+/// Serve one connection until it closes. If it has to go on on another core,
+/// that is returned.
+pub(crate) async fn serve<S: Service + 'static>(
+    stream: &Io,
+    peer: Option<SocketAddr>,
     service: Rc<S>,
     config: Config,
     state: Rc<CoreState>,
-) {
+    arrival: Option<Arrival>,
+) -> Option<Move> {
+    let reader = Reader::new(stream, config.read_buffer_size.max(MIN_READ));
+    let mut watch = pin!(reader.watch());
+    let mut requests = pin!(requests(&reader, peer, service, config, state, arrival));
+    poll_fn(|cx| reader.poll_beside(watch.as_mut(), requests.as_mut(), cx)).await
+}
+
+/// Answer the requests of one connection until it closes or moves.
+async fn requests<S: Service + 'static>(
+    reader: &Reader<'_>,
+    peer: Option<SocketAddr>,
+    service: Rc<S>,
+    config: Config,
+    state: Rc<CoreState>,
+    arrival: Option<Arrival>,
+) -> Option<Move> {
     let stream = reader.stream;
     let now = Instant::now();
+    let since = arrival.as_ref().map(|_| now);
+    let (buf, out, mut counted) = match arrival {
+        Some(Arrival { unread, out, load }) => (unread, out, Some(load)),
+        None => (
+            Vec::with_capacity(config.read_buffer_size),
+            Vec::with_capacity(WRITE_BUFFER),
+            None,
+        ),
+    };
     let mut conn = Conn {
         wire: Wire {
             stream,
-            out: Vec::with_capacity(WRITE_BUFFER),
+            out,
             held: false,
             timer: kinetio::time::sleep_until(now + config.keep_alive_timeout),
             now,
@@ -611,15 +683,13 @@ async fn requests<S: Service + 'static>(
             state: state.clone(),
         },
         reader,
-        input: Input {
-            buf: Vec::with_capacity(config.read_buffer_size),
-            start: 0,
-        },
+        input: Input { buf, start: 0 },
         config,
         limits: Limits {
             max_head: config.max_head_size,
             max_body: config.max_body_size,
         },
+        linger: false,
     };
     // An HTTP/2 client that knows the server speaks HTTP/2 opens with a
     // fixed preface no HTTP/1 request can start with (RFC 9113 section
@@ -632,38 +702,67 @@ async fn requests<S: Service + 'static>(
         if n == PREFACE.len() {
             let buf = std::mem::take(&mut conn.input.buf);
             drop(conn);
-            return crate::h2::serve(stream, peer, service, config, state, buf).await;
+            crate::h2::serve(stream, peer, service, config, state, buf).await;
+            return None;
         }
         if conn.fill(None).await.is_err() {
-            return;
+            return None;
         }
     }
 
     let mut index = [HeaderIndex::default(); MAX_HEADERS];
 
     loop {
-        if state.draining.get() {
+        // A request that came from another core is served all the same.
+        if state.draining.get() && counted.is_none() {
             conn.wire.flush().await;
-            return;
+            return None;
         }
         let (head, deadline) = match conn.read_head(&mut index).await {
             Ok(head) => head,
-            Err(stop) => return conn.stop(stop).await,
+            Err(stop) => {
+                conn.stop(stop).await;
+                return None;
+            }
         };
         let wants_stream = conn
             .input
             .request(&head, &index, (0, 0), peer)
             .is_some_and(|request| service.is_stream(&request));
+        let counted = counted.take();
         if wants_stream {
-            let _busy = Busy::new(&state);
-            if !conn.stream(&*service, &head, &index, peer).await {
-                return;
+            let busy = Busy::new(&state);
+            let load = match counted {
+                Some(load) => load,
+                None => {
+                    if !conn.wire.flush().await {
+                        return None;
+                    }
+                    // A read that has started stays with this core.
+                    if reader.is_quiet() {
+                        if let Some(to) = Move::find(&state, stream, since, conn.wire.now) {
+                            return Some(conn.part(to));
+                        }
+                    }
+                    Load::new(&state)
+                }
+            };
+            if conn.stream(&*service, &head, &index, peer).await {
+                continue;
             }
-            continue;
+            // Throwing away what the client still sends is no load.
+            drop((busy, load));
+            if conn.linger {
+                linger(reader).await;
+            }
+            return None;
         }
         let (body, consumed) = match conn.read_body(&head, deadline).await {
             Ok(body) => body,
-            Err(stop) => return conn.stop(stop).await,
+            Err(stop) => {
+                conn.stop(stop).await;
+                return None;
+            }
         };
 
         let busy = Busy::new(&state);
@@ -672,12 +771,7 @@ async fn requests<S: Service + 'static>(
                 let mut handler = pin!(call(&*service, request));
                 match poll_fn(|cx| Poll::Ready(handler.as_mut().poll(cx))).await {
                     Poll::Ready(done) => done,
-                    Poll::Pending => {
-                        let Some(done) = finish(handler, &mut conn.wire, reader).await else {
-                            return;
-                        };
-                        done
-                    }
+                    Poll::Pending => finish(handler, &mut conn.wire, reader).await?,
                 }
             }
             // Unreachable: the parser only accepts ASCII targets.
@@ -696,15 +790,15 @@ async fn requests<S: Service + 'static>(
         if !keep_alive || large.is_some() || conn.wire.out.len() >= MAX_PENDING {
             let _busy = Busy::new(&state);
             if !conn.wire.flush().await {
-                return;
+                return None;
             }
             if let Some(body) = large {
                 if !conn.wire.send_body(body).await {
-                    return;
+                    return None;
                 }
             }
             if !keep_alive {
-                return;
+                return None;
             }
         }
         conn.input.start = conn.input.start.saturating_add(consumed);

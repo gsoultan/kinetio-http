@@ -501,6 +501,29 @@ fn a_response_that_overtakes_the_request_body() {
     server.stop();
 }
 
+/// A client that sends all of a large body before it reads anything still
+/// gets the answer that refused it, not a reset connection.
+#[test]
+fn a_refusal_reaches_a_client_still_sending() {
+    let server = server();
+    let body = vec![b'x'; 8 << 20];
+    // One refused by its handler, and one the server won't hold in memory.
+    for (path, status) in [("/stream/refuse", 403), ("/plain", 413)] {
+        for framing in ["Content-Length: 8388608", "Transfer-Encoding: chunked"] {
+            let mut client = Client::connect(&server);
+            client.send(format!("POST {path} HTTP/1.1\r\nHost: x\r\n{framing}\r\n\r\n").as_bytes());
+            if framing.starts_with('T') {
+                client.send(b"800000\r\n");
+            }
+            client.send(&body);
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(client.reply().status, status, "{path} {framing}");
+            assert!(client.is_closed());
+        }
+    }
+    server.stop();
+}
+
 /// A body too large to throw away, or one that never ends, closes the
 /// connection instead of holding it.
 #[test]

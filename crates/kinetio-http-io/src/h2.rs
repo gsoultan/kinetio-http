@@ -157,7 +157,7 @@ fn millis_since(epoch: Instant) -> u64 {
 
 /// The view of a request head (and body, once there is one) that services
 /// are given.
-fn view<'a>(req: &'a RequestBuf, body: &'a [u8], peer: SocketAddr) -> Request<'a> {
+fn view<'a>(req: &'a RequestBuf, body: &'a [u8], peer: Option<SocketAddr>) -> Request<'a> {
     Request::new(
         req.method(),
         req.target(),
@@ -165,7 +165,7 @@ fn view<'a>(req: &'a RequestBuf, body: &'a [u8], peer: SocketAddr) -> Request<'a
         req.headers(),
         body,
     )
-    .with_peer(Some(peer))
+    .with_peer(peer)
 }
 
 /// Run one request and hand its response to the connection.
@@ -173,7 +173,7 @@ async fn handle<S: Service>(
     shared: Rc<RefCell<Shared>>,
     service: Rc<S>,
     req: RequestBuf,
-    peer: SocketAddr,
+    peer: Option<SocketAddr>,
     epoch: Instant,
 ) {
     let stream = req.stream();
@@ -199,7 +199,7 @@ async fn handle_stream<S: Service>(
     body: BodyReader,
     response: ResponseWriter,
     transport: Transport,
-    peer: SocketAddr,
+    peer: Option<SocketAddr>,
 ) {
     let request = view(&req, &[], peer);
     if request.method() == Method::Head {
@@ -220,7 +220,7 @@ async fn handle_stream<S: Service>(
 /// preface, are already in `buf`.
 pub(crate) async fn serve<S: Service + 'static>(
     stream: &Io,
-    peer: SocketAddr,
+    peer: Option<SocketAddr>,
     service: Rc<S>,
     config: Config,
     state: Rc<CoreState>,

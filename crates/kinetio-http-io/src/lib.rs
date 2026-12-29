@@ -3,10 +3,13 @@
 //!
 //! One server instance runs on every core. Each core accepts on its own
 //! `SO_REUSEPORT` listener and owns its connections outright, so nothing on
-//! the request path is shared between threads.
+//! the request path is shared between threads. Cores that share a
+//! [`Balance`] count their streamed requests where the others see it, and
+//! hand whole connections to each other.
 
 #![forbid(unsafe_code)]
 
+mod balance;
 mod client;
 mod client_conn;
 mod conn;
@@ -26,6 +29,7 @@ mod tls;
 mod tls_stream;
 mod write_file;
 
+pub use balance::Balance;
 pub use client::{Client, ClientBuilder, ClientError, ClientResponse, RequestBuilder};
 pub use client_conn::{ClientConn, ConnError, ConnResponse};
 pub use h2_client::{Http2Client, Http2Stream};
@@ -35,7 +39,9 @@ pub use layer::{Timeout, TimeoutService};
 pub use proxy::{Proxies, Proxy};
 #[cfg(feature = "tls")]
 pub use server::serve_tls_on;
-pub use server::{serve_on, Config, Server, Shutdown};
+#[cfg(unix)]
+pub use server::serve_unix_on;
+pub use server::{serve_on, Config, CoreServer, Server, Shutdown};
 pub use tls::ClientConfig;
 pub use write_file::write_file;
 

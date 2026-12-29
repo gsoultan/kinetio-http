@@ -190,6 +190,11 @@ impl TlsStream {
         Ok(())
     }
 
+    /// Close one or both halves of the connection underneath.
+    pub(crate) fn shutdown(&self, how: std::net::Shutdown) -> io::Result<()> {
+        self.tcp.shutdown(how)
+    }
+
     /// Send `close_notify` and wait briefly for it to go out.
     pub(crate) async fn close(&self) {
         self.tls.borrow_mut().send_close_notify();
