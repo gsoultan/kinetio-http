@@ -65,6 +65,9 @@ pub struct Head {
 struct State {
     inbound: Vec<u8>,
     in_end: bool,
+    /// There is no body, but an offer to go on with another protocol, which
+    /// the handler has not taken up.
+    offered: bool,
     consumed: usize,
     reader: Option<Waker>,
 
@@ -224,6 +227,11 @@ impl BodyReader {
     /// `into`. Returns how many bytes were added; zero means the body is
     /// complete.
     ///
+    /// A request without a body may offer to switch protocols (HTTP/1.1's
+    /// `Upgrade`). Once the handler has taken that up, by sending
+    /// `101 Switching Protocols`, this reads what the client says in the new
+    /// protocol, until it closes; until then it returns zero.
+    ///
     /// # Errors
     /// [`Reset`] if the stream ended before the body did.
     pub async fn read(&mut self, into: &mut Vec<u8>) -> Result<usize, Reset> {
@@ -242,7 +250,7 @@ impl BodyReader {
                 state.notify_transport();
                 return Poll::Ready(Ok(n));
             }
-            if state.in_end {
+            if state.in_end || state.offered {
                 return Poll::Ready(Ok(0));
             }
             if state.closed {
@@ -333,6 +341,7 @@ impl ResponseWriter {
                 headers.append(extra);
             }
             state.head_set = true;
+            state.offered &= status != StatusCode::SWITCHING_PROTOCOLS;
             state.head = Some(Head {
                 status,
                 headers,
@@ -545,6 +554,22 @@ impl Transport {
         }
     }
 
+    /// The request has no body, but its client offers to go on in another
+    /// protocol. Until the handler takes that up, with `101 Switching
+    /// Protocols`, the reader finds the end of the body, and what the client
+    /// sends must not be [delivered](Self::deliver): it may be its next
+    /// request. To be called before the handler can answer.
+    pub fn offer_switch(&self) {
+        self.state.borrow_mut().offered = true;
+    }
+
+    /// Whether there is an [offer](Self::offer_switch) that the handler has
+    /// not taken up.
+    #[must_use]
+    pub fn is_offered(&self) -> bool {
+        self.state.borrow().offered
+    }
+
     /// The stream is gone: pending and future reads and writes fail.
     pub fn close(&self) {
         let mut state = self.state.borrow_mut();
@@ -743,6 +768,36 @@ mod tests {
             pin!(reader.read(&mut body)).poll(&mut cx),
             Poll::Ready(Err(Reset))
         );
+    }
+
+    /// A request without a body does not wait for one because its client
+    /// would rather speak another protocol.
+    #[test]
+    fn an_offer_is_no_body_until_it_is_taken_up() {
+        let (_wakes, waker) = counter();
+        let mut cx = Context::from_waker(&waker);
+        for status in [StatusCode::SWITCHING_PROTOCOLS, StatusCode::OK] {
+            let (mut reader, mut writer, transport) = exchange();
+            transport.offer_switch();
+            let mut body = Vec::new();
+            assert_eq!(
+                pin!(reader.read(&mut body)).poll(&mut cx),
+                Poll::Ready(Ok(0))
+            );
+            writer.send_head(status, HeaderList::new());
+            let taken = status == StatusCode::SWITCHING_PROTOCOLS;
+            assert_eq!(transport.is_offered(), !taken);
+            assert_eq!(
+                pin!(reader.read(&mut body)).poll(&mut cx),
+                if taken {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(Ok(0))
+                }
+            );
+        }
+        // The next exchange gets the state of the last one, but no offer.
+        assert!(!exchange().2.is_offered());
     }
 
     #[test]

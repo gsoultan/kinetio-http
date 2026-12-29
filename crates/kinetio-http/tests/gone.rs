@@ -116,6 +116,26 @@ impl App {
         work.done();
         format!("{} {body}", req.query().unwrap_or_default())
     }
+
+    /// Goes on in a protocol that is no longer HTTP, with a gate in the path
+    /// only once that is open. When the client has said all it will, it
+    /// hears it again.
+    async fn switch(&self, req: &Request<'_>, mut body: BodyReader, mut out: ResponseWriter) {
+        let work = Work::start(&self.0);
+        let mut got = Vec::new();
+        // Whatever has come by now is not the request's.
+        assert_eq!(body.read(&mut got).await, Ok(0));
+        if req.path().contains("/gate/") {
+            work.gate().await;
+        }
+        assert_eq!(body.read(&mut got).await, Ok(0));
+        out.send_head(StatusCode::SWITCHING_PROTOCOLS, HeaderList::new());
+        while body.read(&mut got).await.unwrap() > 0 {}
+        kinetio::time::sleep(Duration::from_millis(5)).await;
+        out.write(&got).await.unwrap();
+        out.finish(None);
+        work.done();
+    }
 }
 
 impl Service for App {
@@ -129,7 +149,7 @@ impl Service for App {
 
     async fn call_stream(&self, req: Request<'_>, mut body: BodyReader, mut out: ResponseWriter) {
         if req.path().ends_with("/switch") {
-            return count(body, out).await;
+            return self.switch(&req, body, out).await;
         }
         let mut got = Vec::new();
         if !req.path().contains("/unread/") {
@@ -145,17 +165,6 @@ impl Service for App {
             work.done();
         }
     }
-}
-
-/// Switches to a protocol that is no longer HTTP: once the client has said
-/// all it will, it is told how much that was.
-async fn count(mut body: BodyReader, mut out: ResponseWriter) {
-    out.send_head(StatusCode::SWITCHING_PROTOCOLS, HeaderList::new());
-    let mut got = Vec::new();
-    while body.read(&mut got).await.unwrap() > 0 {}
-    let answer = format!("{} bytes", got.len());
-    out.write(answer.as_bytes()).await.unwrap();
-    out.finish(None);
 }
 
 fn start(secure: bool) -> (TestServer, Arc<Seen>) {
@@ -298,10 +307,15 @@ impl Client {
     }
 }
 
-/// A request that is number `n`, with a body unless `body` is zero.
+/// A request that is number `n`, with a body unless `body` is zero. Below
+/// `/offer` the client says that it would rather speak HTTP/2, as some do
+/// by default.
 fn request(path: &str, n: usize, body: usize) -> Vec<u8> {
     let method = if body == 0 { "GET" } else { "POST" };
     let mut out = format!("{method} {path}?n={n} HTTP/1.1\r\nHost: localhost\r\n").into_bytes();
+    if path.contains("/offer/") {
+        out.extend_from_slice(b"Connection: Upgrade\r\nUpgrade: h2c\r\n");
+    }
     if body > 0 {
         write!(out, "Content-Length: {body}\r\n").unwrap();
     }
@@ -321,7 +335,13 @@ fn until(what: &str, done: impl Fn() -> bool) {
 /// Requests whose handlers never end.
 fn endless() -> Vec<Vec<u8>> {
     let mut requests = Vec::new();
-    for path in ["/never", "/stream/never", "/stream/unread/never"] {
+    for path in [
+        "/never",
+        "/stream/never",
+        "/stream/unread/never",
+        "/offer/never",
+        "/stream/offer/never",
+    ] {
         requests.push(request(path, 0, 0));
         requests.push(request(path, 0, 5));
         for (version, more, body) in [
@@ -332,13 +352,7 @@ fn endless() -> Vec<Vec<u8>> {
             ),
             ("1.1", "Connection: close", ""),
             ("1.0", "Accept: */*", ""),
-            // As clients ask that would rather speak HTTP/2. What follows
-            // such a request may be anything, so its body has no end.
-            ("1.1", "Connection: Upgrade\r\nUpgrade: h2c", ""),
         ] {
-            if more.contains("Upgrade") && path == "/stream/never" {
-                continue;
-            }
             requests.push(
                 format!("GET {path} HTTP/{version}\r\nHost: localhost\r\n{more}\r\n\r\n{body}")
                     .into_bytes(),
@@ -373,15 +387,22 @@ fn a_client_that_leaves_later_is_noticed_too() {
             // The connection has been in use, by handlers that had to wait
             // and by ones that did not.
             let mut client = Client::connect(&server, secure);
-            for (n, path) in ["/turn", "/stream/turn", "/now", "/stream/now", "/turn"]
-                .iter()
-                .enumerate()
+            for (n, (path, body)) in [
+                ("/turn", 0),
+                ("/stream/turn", 1),
+                ("/now", 2),
+                ("/stream/offer/turn", 0),
+                ("/stream/now", 4),
+                ("/turn", 5),
+            ]
+            .iter()
+            .enumerate()
             {
-                client.send(&request(path, n, n));
-                assert_eq!(client.answer(), format!("n={n} {n}"));
+                client.send(&request(path, n, *body));
+                assert_eq!(client.answer(), format!("n={n} {body}"));
             }
             client.send(&request(path, 0, 0));
-            until("the start", || seen.started() == 6 * (i + 1));
+            until("the start", || seen.started() == 7 * (i + 1));
             drop(client);
             until("the end", || seen.dropped() == i + 1);
         }
@@ -397,7 +418,7 @@ fn a_client_that_sends_more_and_leaves_is_noticed() {
         let (server, seen) = start(secure);
         let next = request("/now", 1, 100);
         let mut ends = 0;
-        for path in ["/never", "/stream/never"] {
+        for path in ["/never", "/stream/never", "/stream/offer/never"] {
             for early in [&next[..], &next[..20], &next[..next.len() - 1]] {
                 let mut client = Client::connect(&server, secure);
                 client.send(&request(path, 0, 0));
@@ -508,25 +529,38 @@ fn a_client_may_change_keys_while_it_waits() {
     server.stop();
 }
 
-/// Once protocols are switched, what the end of the client's bytes means
-/// is up to the new one.
+/// Once protocols are switched the new one gets every byte that followed
+/// the request, however early it came, and what their end means is up to it.
 #[test]
-fn a_switched_protocol_hears_the_end() {
+fn a_switched_protocol_hears_all_and_the_end() {
     for &secure in SECURE {
-        let (server, _) = start(secure);
-        let mut client = Client::connect(&server, secure);
-        client.send(&request("/turn", 1, 0));
-        assert_eq!(client.answer(), "n=1 0");
-        client.send(
-            b"GET /stream/switch HTTP/1.1\r\nHost: localhost\r\n\
-              Connection: Upgrade\r\nUpgrade: count\r\n\r\n",
-        );
-        client.expect_head("HTTP/1.1 101 ");
-        client.send(b"hello");
-        client.finish_sending();
-        while client.fill() {}
-        assert_eq!(String::from_utf8_lossy(&client.got), "5 bytes");
-        server.stop();
+        for path in ["/stream/offer/switch", "/stream/offer/gate/switch"] {
+            let (server, seen) = start(secure);
+            let mut client = Client::connect(&server, secure);
+            client.send(&request("/turn", 1, 0));
+            assert_eq!(client.answer(), "n=1 0");
+            let mut start = request(path, 2, 0);
+            start.extend_from_slice(b"with the request, ");
+            client.send(&start);
+            until("the start", || seen.started() == 2);
+            for early in ["before ", "the answer, "] {
+                std::thread::sleep(Duration::from_millis(5));
+                client.send(early.as_bytes());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            seen.open.store(true, Ordering::SeqCst);
+            client.expect_head("HTTP/1.1 101 ");
+            client.send(b"and after it");
+            client.finish_sending();
+            while client.fill() {}
+            assert_eq!(
+                String::from_utf8_lossy(&client.got),
+                "with the request, before the answer, and after it",
+                "{path}"
+            );
+            until("the end", || seen.done() == 2);
+            server.stop();
+        }
     }
 }
 
@@ -552,7 +586,12 @@ fn work_after_the_answer_goes_on() {
 #[test]
 fn requests_sent_early_are_answered_in_turn() {
     for &secure in SECURE {
-        for first in ["/gate", "/stream/gate", "/stream/unread/gate"] {
+        for first in [
+            "/gate",
+            "/stream/gate",
+            "/stream/unread/gate",
+            "/stream/offer/gate",
+        ] {
             let (server, seen) = start(secure);
             let mut client = Client::connect(&server, secure);
             client.send(&request(first, 0, 0));
@@ -567,12 +606,13 @@ fn requests_sent_early_are_answered_in_turn() {
                 ("/stream/turn", 0),
                 ("/turn", 50_000),
                 ("/stream/turn", 50_000),
+                ("/stream/offer/turn", 0),
                 ("/now", 1),
             ];
             for (i, (path, body)) in early.iter().enumerate() {
                 client.send(&request(path, i + 1, *body));
             }
-            let last = request("/stream/turn", 8, 10);
+            let last = request("/stream/turn", 9, 10);
             let (some, rest) = last.split_at(last.len() - 15);
             client.send(some);
             std::thread::sleep(Duration::from_millis(5));
@@ -584,7 +624,7 @@ fn requests_sent_early_are_answered_in_turn() {
                 assert_eq!(client.answer(), format!("n={} {body}", i + 1));
             }
             client.send(rest);
-            assert_eq!(client.answer(), "n=8 10");
+            assert_eq!(client.answer(), "n=9 10");
             assert_eq!(seen.dropped(), 0);
             server.stop();
         }
@@ -605,9 +645,11 @@ fn many_requests_in_a_row_on_one_connection() {
             ("/now", 0),
             ("/stream/turn", 20_000),
             ("/stream/now", 10),
+            ("/stream/offer/turn", 0),
+            ("/stream/offer/now", 0),
             ("/stream/turn", 10),
         ];
-        let rounds = 100;
+        let rounds = 80;
         for n in 0..kinds.len() * rounds {
             let (path, body) = kinds[n % kinds.len()];
             client.send(&request(path, n, body));
@@ -615,7 +657,10 @@ fn many_requests_in_a_row_on_one_connection() {
         }
         // And two at a time.
         for n in 0..kinds.len() * rounds {
-            let (first, second) = (kinds[n % kinds.len()], kinds[(n / 8) % kinds.len()]);
+            let (first, second) = (
+                kinds[n % kinds.len()],
+                kinds[(n / kinds.len()) % kinds.len()],
+            );
             let mut both = request(first.0, n, first.1);
             both.append(&mut request(second.0, n, second.1));
             client.send(&both);

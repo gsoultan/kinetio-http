@@ -50,9 +50,9 @@ pub(crate) struct Mode {
     pub(crate) head_only: bool,
     /// The connection may serve another request afterwards.
     pub(crate) keep_alive: bool,
-    /// The client asked to switch protocols. Whatever it sends after its
-    /// request is then not HTTP, and goes to the handler as it comes
-    /// until the client closes.
+    /// The client offers to switch protocols. If the handler does, what the
+    /// client sends after its request is not HTTP, and goes to the handler
+    /// as it comes until the client closes.
     pub(crate) upgrade: bool,
     /// How long one write may take.
     pub(crate) write_timeout: Duration,
@@ -116,14 +116,14 @@ pub(crate) async fn serve<S: Service>(
     if !stream.is_tls() {
         transport.accept_files();
     }
-    let mut handler = pin!(catch(service.call_stream(request, body, writer)));
     let raw = mode.upgrade && framing == BodyFraming::None;
+    if raw {
+        transport.offer_switch();
+    }
+    let mut handler = pin!(catch(service.call_stream(request, body, writer)));
     let discard = Cell::new(false);
-    let switched = Cell::new(false);
-    let mut inbound = pin!(read_body(
-        reader, &transport, &discard, &switched, framing, raw, rest
-    ));
-    let mut outbound = pin!(write_response(stream, &transport, &switched, mode));
+    let mut inbound = pin!(read_body(reader, &transport, &discard, framing, raw, rest));
+    let mut outbound = pin!(write_response(stream, &transport, mode));
     let mut handler_done = false;
     let mut received = None;
     let mut sent = None;
@@ -159,7 +159,12 @@ pub(crate) async fn serve<S: Service>(
             // its client has gone.
             (Some(Err(Lost)), _) | (_, Some(Err(Lost))) => Poll::Ready(None),
             (Some(Ok(reusable)), _) if handler_done => Poll::Ready(Some(*reusable)),
-            _ if complete && !raw && !transport.is_ended() && reader.client_has_gone() => {
+            // Nothing more is read for the handler. Once it has switched
+            // protocols, the end of what the client says is for it to hear.
+            _ if (transport.is_offered() || complete && !raw)
+                && !transport.is_ended()
+                && reader.client_has_gone() =>
+            {
                 transport.close();
                 Poll::Ready(None)
             }
@@ -174,7 +179,6 @@ pub(crate) async fn serve<S: Service>(
     }
     let received = match received {
         Some(received) => received,
-        None if raw => return None,
         None => {
             discard.set(true);
             // Nothing is left for a reader the handler may have kept.
@@ -188,12 +192,12 @@ pub(crate) async fn serve<S: Service>(
 }
 
 /// Move the request body from the socket to the handler, or nowhere once
-/// `discard` is set. Returns the bytes that followed it.
+/// `discard` is set. Returns the bytes that followed it. A `raw` request has
+/// no body, but if its handler switches protocols it gets all that follows.
 async fn read_body(
     reader: &Reader<'_>,
     transport: &Transport,
     discard: &Cell<bool>,
-    switched: &Cell<bool>,
     framing: BodyFraming,
     raw: bool,
     mut buf: Vec<u8>,
@@ -203,6 +207,14 @@ async fn read_body(
         Chunks(ChunkDecoder),
         /// Everything, until the client closes.
         Raw,
+    }
+    // Until the handler switches protocols this is a request like any other,
+    // without a body, and what follows it is the next one.
+    while transport.is_offered() {
+        if transport.is_ended() {
+            return Ok(buf);
+        }
+        woken().await;
     }
     let mut left = match framing {
         BodyFraming::None if raw => Left::Raw,
@@ -304,8 +316,7 @@ async fn read_body(
         if buf.len() == buf.capacity() {
             room = WINDOW;
         }
-        let answered = switched.get() || transport.is_ended();
-        if answered && matches!((&left, &result), (Left::Raw, Ok(0))) {
+        if matches!((&left, &result), (Left::Raw, Ok(0))) {
             // The client has said all it will; the handler may still
             // have things to send.
             transport.end();
@@ -319,16 +330,10 @@ async fn read_body(
 }
 
 /// Move the response from the handler to the socket. Returns whether the
-/// response ended in a way that leaves the connection usable. `switched`
-/// is set if it switches protocols.
-async fn write_response(
-    stream: &Io,
-    transport: &Transport,
-    switched: &Cell<bool>,
-    mode: Mode,
-) -> Result<bool, Lost> {
+/// response ended in a way that leaves the connection usable.
+async fn write_response(stream: &Io, transport: &Transport, mode: Mode) -> Result<bool, Lost> {
     let mut out = pool::take();
-    let result = write_response_through(&mut out, stream, transport, switched, mode).await;
+    let result = write_response_through(&mut out, stream, transport, mode).await;
     pool::give(out);
     result
 }
@@ -337,7 +342,6 @@ async fn write_response_through(
     out: &mut Vec<u8>,
     stream: &Io,
     transport: &Transport,
-    switched: &Cell<bool>,
     mode: Mode,
 ) -> Result<bool, Lost> {
     let mut head_sent = false;
@@ -373,7 +377,6 @@ async fn write_response_through(
                 if head.status == StatusCode::SWITCHING_PROTOCOLS {
                     // From here on the bytes are the new protocol's,
                     // until one side closes.
-                    switched.set(true);
                     encode_upgrade_head(out, &head.headers, &date);
                     (body, chunked, delimited) = (true, false, false);
                     finished = head.end;

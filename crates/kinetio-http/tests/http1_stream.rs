@@ -540,6 +540,31 @@ fn expect_continue_and_half_close() {
     server.stop();
 }
 
+/// Some clients, Java's among them, offer by default to go on in HTTP/2. A
+/// handler that does not take that up has an ordinary request before it,
+/// whose body ends.
+#[test]
+fn an_offer_of_another_protocol_is_no_body() {
+    let server = server();
+    for (method, length) in [("GET", ""), ("POST", "Content-Length: 0\r\n")] {
+        let mut client = Client::connect(&server);
+        for _ in 0..2 {
+            client.send(
+                format!(
+                    "{method} /stream/echo HTTP/1.1\r\nHost: x\r\n{length}\
+                     Connection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\n\
+                     HTTP2-Settings: AAMAAABkAAQAAP__\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            let reply = client.reply();
+            assert_eq!((reply.status, &reply.body[..]), (200, &b""[..]));
+            assert_eq!(reply.trailers, "x-total: 0\r\n");
+        }
+    }
+    server.stop();
+}
+
 #[test]
 fn a_client_that_leaves_cancels_its_handler() {
     let server = server();
