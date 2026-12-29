@@ -60,6 +60,16 @@ pub(crate) struct Mode {
 /// The exchange cannot go on: the connection is lost or was misused.
 struct Lost;
 
+/// What becomes of the connection after an exchange.
+pub(crate) enum After {
+    /// It can serve another request; these bytes followed this one's body.
+    Next(Vec<u8>),
+    /// It must close, but the client may still be sending its request.
+    Linger,
+    /// It must close.
+    Close,
+}
+
 /// Wait for the next time the task is woken, which is when the handler
 /// has read or written something.
 async fn woken() {
@@ -75,14 +85,14 @@ async fn woken() {
 }
 
 /// Run one streamed exchange. `rest` holds whatever followed the request
-/// head. Returns the bytes that followed the request body if the
-/// connection can serve another request, and `None` if it must close.
+/// head.
 ///
 /// A handler may answer before the client has finished sending, if only
 /// because the chunk that ends the body is still on its way. Closing then
 /// would make the kernel reset the connection when the rest arrives, and
 /// the reset can destroy the response before the client has read it. So
-/// what is left of a body is read first, within limits.
+/// what is left of a body is read first, within limits; beyond them the
+/// connection has to [linger](After::Linger).
 pub(crate) async fn serve<S: Service>(
     stream: &Io,
     service: &S,
@@ -91,15 +101,15 @@ pub(crate) async fn serve<S: Service>(
     expect_continue: bool,
     rest: Vec<u8>,
     mode: Mode,
-) -> Option<Vec<u8>> {
+) -> After {
     // Written before anything else can be, so that it cannot land in the
     // middle of the response.
     if expect_continue && framing != BodyFraming::None && rest.is_empty() {
-        kinetio::time::timeout(mode.write_timeout, stream.write_all(CONTINUE))
-            .await
-            .ok()?
-            .0
-            .ok()?;
+        let write = stream.write_all(CONTINUE);
+        match kinetio::time::timeout(mode.write_timeout, write).await {
+            Ok((Ok(()), _)) => {}
+            _ => return After::Close,
+        }
     }
 
     let (reader, writer, transport) = exchange();
@@ -146,25 +156,30 @@ pub(crate) async fn serve<S: Service>(
             _ => Poll::Pending,
         }
     })
-    .await?;
-    if !reusable {
-        // The client is waiting for the close to know where the response
-        // ends.
-        return None;
-    }
+    .await;
+    let Some(reusable) = reusable else {
+        return After::Close;
+    };
     let received = match received {
         Some(received) => received,
-        None if raw => return None,
+        None if raw => return After::Close,
+        // The client is waiting for the close to know where the response
+        // ends.
+        None if !reusable => return After::Linger,
         None => {
             discard.set(true);
             // Nothing is left for a reader the handler may have kept.
             transport.close();
-            kinetio::time::timeout(DISCARD_TIMEOUT, inbound)
-                .await
-                .ok()?
+            match kinetio::time::timeout(DISCARD_TIMEOUT, inbound).await {
+                Ok(Ok(rest)) => Ok(rest),
+                _ => return After::Linger,
+            }
         }
     };
-    received.ok().filter(|_| mode.keep_alive)
+    match received {
+        Ok(rest) if reusable && mode.keep_alive => After::Next(rest),
+        _ => After::Close,
+    }
 }
 
 /// Move the request body from the socket to the handler, or nowhere once

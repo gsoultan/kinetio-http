@@ -1,6 +1,7 @@
 //! The byte stream under a connection: TCP, or TLS over TCP.
 
 use std::io;
+use std::net::Shutdown;
 
 use kinetio::buf::IoBuf;
 use kinetio::fs::File;
@@ -66,6 +67,17 @@ impl Io {
             Io::Plain(_) => {}
             #[cfg(feature = "tls")]
             Io::Tls(tls) => tls.close().await,
+        }
+    }
+
+    /// Close the sending half: the peer reads the end of the stream after
+    /// what was written, and can still send.
+    pub(crate) async fn finish(&self) -> io::Result<()> {
+        self.close().await;
+        match self {
+            Io::Plain(tcp) => tcp.shutdown(Shutdown::Write),
+            #[cfg(feature = "tls")]
+            Io::Tls(tls) => tls.shutdown(Shutdown::Write),
         }
     }
 

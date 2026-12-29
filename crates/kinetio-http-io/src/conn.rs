@@ -22,7 +22,7 @@ use kinetio_http_core::{
 };
 use kinetio_http_service::Service;
 
-use crate::h1_stream::Mode;
+use crate::h1_stream::{After, Mode};
 use crate::io::Io;
 use crate::server::{Config, CoreState};
 
@@ -41,6 +41,16 @@ const KEEP_CAPACITY: usize = 64 * 1024;
 /// Responses to pipelined requests are held back and sent together, in
 /// one write, until this many bytes are waiting.
 const MAX_PENDING: usize = 64 * 1024;
+
+/// How long a client that was answered before it had sent all of its
+/// request may go on sending. See [`linger`].
+const LINGER: Duration = Duration::from_secs(5);
+
+/// How long such a client may send nothing before it counts as done.
+const LINGER_IDLE: Duration = Duration::from_secs(1);
+
+/// Most of what such a client sends that is read and thrown away.
+const LINGER_BYTES: usize = 64 * 1024 * 1024;
 
 enum ReadError {
     /// The peer closed the connection or the read failed.
@@ -299,6 +309,9 @@ struct Conn<'a> {
     input: Input,
     config: Config,
     limits: Limits,
+    /// The connection is over, but its client may still be sending. See
+    /// [`linger`].
+    linger: bool,
 }
 
 impl Conn<'_> {
@@ -477,7 +490,9 @@ impl Conn<'_> {
             // Its body is empty, so there is none to send separately.
             let _ = self.wire.encode(Response::new(status), false, false);
         }
-        self.wire.flush().await;
+        if self.wire.flush().await && matches!(stop, Stop::Reject(_)) {
+            linger(self.wire.stream).await;
+        }
     }
 
     /// Serve the request whose head starts the unread bytes as a stream.
@@ -511,7 +526,7 @@ impl Conn<'_> {
             upgrade: mode.chunked && request.header("upgrade").is_some(),
             ..mode
         };
-        let rest = crate::h1_stream::serve(
+        let after = crate::h1_stream::serve(
             self.wire.stream,
             service,
             request,
@@ -522,12 +537,16 @@ impl Conn<'_> {
         )
         .await;
         self.wire.now = Instant::now();
-        match rest {
-            Some(rest) if !self.wire.state.draining.get() => {
+        match after {
+            After::Next(rest) if !self.wire.state.draining.get() => {
                 self.input.buf.clear();
                 self.input.buf.extend_from_slice(&rest);
                 pool::give(rest);
                 true
+            }
+            After::Linger => {
+                self.linger = true;
+                false
             }
             _ => false,
         }
@@ -564,6 +583,34 @@ async fn finish<F: Future>(mut handler: Pin<&mut F>, wire: &mut Wire<'_>) -> Opt
     done.filter(|_| sent == Some(true))
 }
 
+/// Let a client that was answered before it had sent all of its request
+/// read the answer. Closing now would make the kernel reset the connection
+/// when more of the request arrives, and the reset can destroy the answer
+/// before the client has read it. So only the server's half is closed, and
+/// what the client still sends is thrown away until it closes its own,
+/// within limits.
+async fn linger(stream: &Io) {
+    if stream.finish().await.is_err() {
+        return;
+    }
+    let discard = async {
+        let mut buf = Vec::with_capacity(KEEP_CAPACITY);
+        let mut thrown = 0usize;
+        while thrown < LINGER_BYTES {
+            buf.clear();
+            let read = kinetio::time::timeout(LINGER_IDLE, stream.read(buf));
+            match read.await {
+                Ok((Ok(n), back)) if n > 0 => {
+                    thrown = thrown.saturating_add(n);
+                    buf = back;
+                }
+                _ => return,
+            }
+        }
+    };
+    let _ = kinetio::time::timeout(LINGER, discard).await;
+}
+
 /// Serve one connection until it closes.
 pub(crate) async fn serve<S: Service + 'static>(
     stream: &Io,
@@ -592,6 +639,7 @@ pub(crate) async fn serve<S: Service + 'static>(
             max_head: config.max_head_size,
             max_body: config.max_body_size,
         },
+        linger: false,
     };
     // An HTTP/2 client that knows the server speaks HTTP/2 opens with a
     // fixed preface no HTTP/1 request can start with (RFC 9113 section
@@ -627,11 +675,15 @@ pub(crate) async fn serve<S: Service + 'static>(
             .request(&head, &index, (0, 0), peer)
             .is_some_and(|request| service.is_stream(&request));
         if wants_stream {
-            let _busy = Busy::new(&state);
-            if !conn.stream(&*service, &head, &index, peer).await {
-                return;
+            let busy = Busy::new(&state);
+            if conn.stream(&*service, &head, &index, peer).await {
+                continue;
             }
-            continue;
+            drop(busy);
+            if conn.linger {
+                linger(stream).await;
+            }
+            return;
         }
         let (body, consumed) = match conn.read_body(&head, deadline).await {
             Ok(body) => body,
