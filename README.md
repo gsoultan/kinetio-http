@@ -439,6 +439,17 @@ one before it starts the next streamed request. In a runtime of your own,
 `CoreServer` does the same for cores that share a `Balance`, and serves any
 number of listeners.
 
+Every connection takes a file and some memory, whoever opened it. A
+`ConnectionLimit` refuses those past a number in all, and past a number from
+one address, before a TLS handshake:
+
+```rust
+let limit = ConnectionLimit::new(1000).per_address(100);
+Server::bind("0.0.0.0:8443")?.tls(config).limit_connections(&limit).serve(|_| app())
+```
+
+It counts what is open and what was refused, for a metric or an alert.
+
 ## Not built yet
 
 Compression is gzip only (no Brotli or zstd) and covers buffered

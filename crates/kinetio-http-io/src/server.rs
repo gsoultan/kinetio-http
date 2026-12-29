@@ -23,6 +23,7 @@ use kinetio_http_tls::ServerConfig as TlsConfig;
 use crate::balance::{Balance, Load, Moved, Seat};
 use crate::conn;
 use crate::io::Io;
+use crate::limit::{ConnectionLimit, Over, Place};
 
 /// Without TLS no value of this exists, and every connection is plain.
 #[cfg(not(feature = "tls"))]
@@ -127,6 +128,7 @@ pub struct Server {
     tls: Option<Arc<TlsConfig>>,
     steer: bool,
     balance: bool,
+    limit: Option<ConnectionLimit>,
     #[cfg(feature = "http3")]
     http3: bool,
 }
@@ -149,6 +151,7 @@ impl Server {
             tls: None,
             steer: false,
             balance: false,
+            limit: None,
             #[cfg(feature = "http3")]
             http3: false,
         })
@@ -222,6 +225,14 @@ impl Server {
         self
     }
 
+    /// Refuse connections past `limit`. Without one there is no limit but
+    /// the number of files the process may have open, and a client that
+    /// uses that up keeps everybody else out.
+    pub fn limit_connections(mut self, limit: &ConnectionLimit) -> Server {
+        self.limit = Some(limit.clone());
+        self
+    }
+
     /// Stop the server when `shutdown` is triggered.
     pub fn with_shutdown(mut self, shutdown: Shutdown) -> Server {
         self.shutdown = Some(shutdown);
@@ -248,6 +259,7 @@ impl Server {
             tls,
             steer,
             balance,
+            limit,
             #[cfg(feature = "http3")]
             http3,
         } = self;
@@ -264,7 +276,7 @@ impl Server {
         let listeners = Listeners::new(addr, &builder, steer)?;
         let balance = balance.then(|| Balance::new(workers));
         let (make_service, shutdown, tls) = (&make_service, &shutdown, &tls);
-        let balance = &balance;
+        let (balance, limit) = (&balance, &limit);
         let listeners = &listeners;
         let results = builder.run(move |core| async move {
             let listener = listeners.open(core)?;
@@ -279,6 +291,7 @@ impl Server {
                         config,
                         tls.clone(),
                         shutdown.clone(),
+                        limit.clone(),
                     )))
                 }
                 _ => None,
@@ -289,6 +302,7 @@ impl Server {
                 config,
                 shutdown: shutdown.clone(),
                 balance: balance.clone().map(|balance| (balance, core)),
+                limit: limit.clone(),
                 listeners: vec![listener],
             }
             .serve()
@@ -420,12 +434,19 @@ enum Listener {
 }
 
 impl Listener {
-    /// The next connection, and where it comes from. `None` in place of
-    /// the connection if it has to be refused.
-    async fn accept(&self) -> io::Result<(Option<Io>, Option<SocketAddr>)> {
-        match self {
+    /// The next connection. `None` if it had to be refused.
+    async fn accept(&self, limit: Option<&ConnectionLimit>) -> io::Result<Option<Accepted>> {
+        let mut place = None;
+        let mut admitted = |peer| {
+            place = limit.and_then(|limit| limit.admit(peer, Over::Tcp));
+            limit.is_none() || place.is_some()
+        };
+        let (io, peer) = match self {
             Listener::Tcp(listener, tls) => {
                 let (stream, peer) = listener.accept().await?;
+                if !admitted(Some(peer)) {
+                    return Ok(None);
+                }
                 // Responses are written in one piece, so Nagle only adds delay.
                 let _ = stream.set_nodelay(true);
                 let io = match tls {
@@ -436,12 +457,24 @@ impl Listener {
                     #[cfg(feature = "tls")]
                     Some(tls) => Io::tls(stream, tls).ok(),
                 };
-                Ok((io, Some(peer)))
+                (io, Some(peer))
             }
             #[cfg(unix)]
-            Listener::Unix(listener) => Ok((Some(Io::Unix(listener.accept().await?)), None)),
-        }
+            Listener::Unix(listener) => {
+                let stream = listener.accept().await?;
+                (admitted(None).then_some(Io::Unix(stream)), None)
+            }
+        };
+        Ok(io.map(|io| Accepted { io, peer, place }))
     }
+}
+
+/// A connection to serve.
+struct Accepted {
+    io: Io,
+    peer: Option<SocketAddr>,
+    /// Counts it, if there is a limit.
+    place: Option<Place>,
 }
 
 /// What one core serves with, for all of its listeners.
@@ -449,6 +482,7 @@ struct Serving<S> {
     service: Rc<S>,
     config: Config,
     shutdown: Option<Shutdown>,
+    limit: Option<ConnectionLimit>,
     state: Rc<CoreState>,
 }
 
@@ -458,6 +492,7 @@ impl<S: Service + 'static> Serving<S> {
             service,
             config,
             shutdown,
+            limit: None,
             state: Rc::default(),
         }
     }
@@ -467,10 +502,11 @@ impl<S: Service + 'static> Serving<S> {
         // The tick only exists to notice a shutdown request; a server without
         // a shutdown handle arms no timer and sleeps in the kernel while idle.
         let mut tick = pin!(kinetio::time::sleep(SHUTDOWN_POLL));
-        while let Some(accepted) = self.unless_shutdown(listener.accept(), tick.as_mut()).await {
+        let accept = || listener.accept(self.limit.as_ref());
+        while let Some(accepted) = self.unless_shutdown(accept(), tick.as_mut()).await {
             match accepted {
-                Ok((None, _)) => {}
-                Ok((Some(io), peer)) => self.spawn(io, peer, None),
+                Ok(None) => {}
+                Ok(Some(accepted)) => self.spawn(accepted, None),
                 Err(_) => kinetio::time::sleep(ACCEPT_BACKOFF).await,
             }
         }
@@ -489,19 +525,23 @@ impl<S: Service + 'static> Serving<S> {
         let Moved {
             io,
             peer,
+            place,
             unread,
             out,
         } = moved;
         let load = Load::counted(&self.state);
         let arrival = conn::Arrival { unread, out, load };
-        self.spawn(io.into(), peer, Some(arrival));
+        let io = io.into();
+        self.spawn(Accepted { io, peer, place }, Some(arrival));
     }
 
-    fn spawn(&self, io: Io, peer: Option<SocketAddr>, arrival: Option<conn::Arrival>) {
+    fn spawn(&self, accepted: Accepted, arrival: Option<conn::Arrival>) {
         let (service, state, config) = (self.service.clone(), self.state.clone(), self.config);
         drop(kinetio::spawn(async move {
+            // Dropped after the connection.
+            let Accepted { place, io, peer } = accepted;
             match conn::serve(&io, peer, service, config, state.clone(), arrival).await {
-                Some(to) => to.go(&state, io, peer),
+                Some(to) => to.go(&state, io, peer, place),
                 None => io.close().await,
             }
         }));
@@ -599,6 +639,7 @@ pub struct CoreServer<S> {
     config: Config,
     shutdown: Option<Shutdown>,
     balance: Option<(Balance, usize)>,
+    limit: Option<ConnectionLimit>,
     listeners: Vec<Listener>,
 }
 
@@ -610,6 +651,7 @@ impl<S: Service + 'static> CoreServer<S> {
             config,
             shutdown: None,
             balance: None,
+            limit: None,
             listeners: Vec::new(),
         }
     }
@@ -624,6 +666,13 @@ impl<S: Service + 'static> CoreServer<S> {
     /// This one is number `core` of them, counted from zero.
     pub fn balance(mut self, balance: &Balance, core: usize) -> CoreServer<S> {
         self.balance = Some((balance.clone(), core));
+        self
+    }
+
+    /// Refuse connections past `limit`, which the servers of the other cores
+    /// share.
+    pub fn limit_connections(mut self, limit: &ConnectionLimit) -> CoreServer<S> {
+        self.limit = Some(limit.clone());
         self
     }
 
@@ -655,6 +704,7 @@ impl<S: Service + 'static> CoreServer<S> {
     /// there. Failures to accept are retried after a short pause.
     pub async fn serve(self) -> io::Result<()> {
         let mut serving = Serving::new(self.service, self.config, self.shutdown);
+        serving.limit = self.limit;
         let mut inbox = None;
         if let Some((balance, core)) = self.balance {
             let Some((seat, receiver)) = balance.sit(core) else {

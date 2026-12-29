@@ -737,6 +737,17 @@ impl<'a> Call<'a> {
         Context::new(self.request, self.meta)
     }
 
+    /// Accept request messages of at most `bytes`, if that is less than
+    /// [`Routes::max_message_size`](crate::Routes::max_message_size) says.
+    /// Nothing of the body is read before the call is finished with one of
+    /// the methods below, so a service can decide from the headers how much
+    /// memory a caller may use.
+    #[must_use]
+    pub fn max_message_size(mut self, bytes: usize) -> Call<'a> {
+        self.inbound.max = self.inbound.max.min(bytes);
+        self
+    }
+
     /// One request, one response.
     ///
     /// # Errors

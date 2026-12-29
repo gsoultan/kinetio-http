@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 use kinetio::sync::mpsc;
 
 use crate::io::{Io, Parted};
+use crate::limit::Place;
 use crate::server::CoreState;
 
 /// How long a connection stays where it was moved to. Moving takes about as
@@ -62,6 +63,7 @@ struct Core {
 pub(crate) struct Moved {
     pub(crate) io: Parted,
     pub(crate) peer: Option<SocketAddr>,
+    pub(crate) place: Option<Place>,
     pub(crate) unread: Vec<u8>,
     pub(crate) out: Vec<u8>,
 }
@@ -238,7 +240,13 @@ impl Move {
     }
 
     /// Hand the connection on. No operation is in progress on it.
-    pub(crate) fn go(self, state: &CoreState, io: Io, peer: Option<SocketAddr>) {
+    pub(crate) fn go(
+        self,
+        state: &CoreState,
+        io: Io,
+        peer: Option<SocketAddr>,
+        place: Option<Place>,
+    ) {
         let (Some(seat), Some(io)) = (&state.seat, io.part()) else {
             return;
         };
@@ -248,6 +256,7 @@ impl Move {
             Moved {
                 io,
                 peer,
+                place,
                 unread,
                 out,
             },

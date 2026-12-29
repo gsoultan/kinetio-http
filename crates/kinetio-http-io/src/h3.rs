@@ -29,6 +29,7 @@ use kinetio_http_service::stream::{exchange, BodyReader, ResponseWriter, Transpo
 use kinetio_http_service::Service;
 use kinetio_http_tls::ServerConfig as TlsConfig;
 
+use crate::limit::{ConnectionLimit, Over, Place};
 use crate::server::{Config, Shutdown};
 
 /// How often the endpoint checks its [`Shutdown`] handle.
@@ -63,6 +64,8 @@ struct Conn {
     /// Whether the connection is in the endpoint's list of those with
     /// work to do.
     queued: bool,
+    /// Counts the connection, if there is a limit.
+    _place: Option<Place>,
 }
 
 /// What request tasks share with the endpoint's task.
@@ -366,7 +369,7 @@ pub async fn serve_h3_on<S>(
 where
     S: Service + 'static,
 {
-    serve_shared(socket, Rc::new(service), config, tls, shutdown).await
+    serve_shared(socket, Rc::new(service), config, tls, shutdown, None).await
 }
 
 /// [`serve_h3_on`] for a service that the TCP side of the core also uses.
@@ -376,6 +379,7 @@ pub(crate) async fn serve_shared<S>(
     config: Config,
     tls: Arc<TlsConfig>,
     shutdown: Option<Shutdown>,
+    limit: Option<ConnectionLimit>,
 ) -> io::Result<()>
 where
     S: Service + 'static,
@@ -564,6 +568,10 @@ where
                         && datagram.len() >= MIN_INITIAL
                         && draining_until.is_none() =>
                     {
+                        let place = limit.as_ref().map(|l| l.admit(Some(from), Over::Udp));
+                        if matches!(place, Some(None)) {
+                            continue;
+                        }
                         let mut local_cid = [0u8; CID_LEN];
                         let accepted = tls
                             .fill_random(&mut local_cid)
@@ -587,6 +595,7 @@ where
                                 handlers: Vec::new(),
                                 cids: cids.clone(),
                                 queued: false,
+                                _place: place.flatten(),
                             }));
                             for cid in cids {
                                 routes.insert(cid, conn.clone());
