@@ -138,7 +138,7 @@ async fn handle_stream<S: Service>(
     if request.method() == Method::Head {
         transport.set_bodyless();
     }
-    let outcome = crate::conn::catch(service.call_stream(request, body, response)).await;
+    let outcome = crate::conn::catch(pin!(service.call_stream(request, body, response))).await;
     if outcome.is_err() {
         transport.abort();
     }
@@ -146,6 +146,11 @@ async fn handle_stream<S: Service>(
     c.h3.recycle(req);
     let c = &mut *c;
     wake.notify(&conn, &mut c.queued);
+}
+
+#[cfg(test)]
+pub(crate) fn size_of_a_stream<S: Service>() -> usize {
+    crate::conn::size_of_seven(handle_stream::<S>)
 }
 
 impl Conn {

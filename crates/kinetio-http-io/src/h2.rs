@@ -205,7 +205,7 @@ async fn handle_stream<S: Service>(
     if request.method() == Method::Head {
         transport.set_bodyless();
     }
-    let outcome = crate::conn::catch(service.call_stream(request, body, response)).await;
+    let outcome = crate::conn::catch(pin!(service.call_stream(request, body, response))).await;
     if outcome.is_err() {
         // The response may be half sent; a clean end would pass it off as
         // complete.
@@ -214,6 +214,11 @@ async fn handle_stream<S: Service>(
     let mut shared = shared.borrow_mut();
     shared.conn.recycle(req);
     shared.wake();
+}
+
+#[cfg(test)]
+pub(crate) fn size_of_a_stream<S: Service>() -> usize {
+    crate::conn::size_of_seven(handle_stream::<S>)
 }
 
 /// Serve an HTTP/2 connection whose first bytes, starting with the client
