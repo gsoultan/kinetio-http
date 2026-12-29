@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
 use common::TestServer;
+use kinetio_http::grpc::{Health, Routes};
 use kinetio_http::routing::{get, post};
 use kinetio_http::{Config, Request, Router};
 
@@ -64,7 +65,7 @@ static GLOBAL: Counting = Counting;
 const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: t\r\n\r\n";
 
 /// What a client sends before it goes away.
-const WAYS: [&[u8]; 9] = [
+const WAYS: [&[u8]; 11] = [
     b"",
     b"GET / HT",
     b"GET /missing HTTP/1.1\r\nHost: t\r\n\r\n",
@@ -75,13 +76,20 @@ const WAYS: [&[u8]; 9] = [
     b"GET /panic HTTP/1.1\r\nHost: t\r\n\r\n",
     // An HTTP/2 preface, SETTINGS, and a request left unfinished.
     b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0\0\0\x03\x01\x04\0\0\0\x01\x82\x86\x84",
+    // Calls that wait for a change that never comes, over gRPC-Web and
+    // over HTTP/2.
+    b"POST /grpc.health.v1.Health/Watch HTTP/1.1\r\nHost: t\r\n\
+      Content-Type: application/grpc-web+proto\r\nContent-Length: 5\r\n\r\n\0\0\0\0\0",
+    b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0\
+      \0\0\x33\x01\x04\0\0\0\x01\x83\x86\x04\x1c/grpc.health.v1.Health/Watch\
+      \x0f\x10\x10application/grpc\0\0\x05\0\x01\0\0\0\x01\0\0\0\0\0",
 ];
 
 #[test]
 fn connections_leave_no_memory_behind() {
     let server = TestServer::start(Config::default(), || {
         TRACKED.with(|t| t.set(true));
-        Router::new()
+        let router = Router::new()
             .route("/", get(async |_: Request<'_>| "home"))
             .route("/big", get(async |_: Request<'_>| vec![b'x'; 300_000]))
             .route("/echo", post(async |req: Request<'_>| req.body().to_vec()))
@@ -98,7 +106,8 @@ fn connections_leave_no_memory_behind() {
                     assert!(req.path().is_empty(), "expected by the test");
                     ""
                 }),
-            )
+            );
+        Routes::new().add_service(Health::new()).fallback(router)
     });
 
     let round = || {
@@ -129,7 +138,7 @@ fn connections_leave_no_memory_behind() {
     }
     let after = settled();
     assert!(before > 0, "the counter is not wired to the server thread");
-    // Pools and queues may still settle a little; 3480 more connections
+    // Pools and queues may still settle a little; 4080 more connections
     // that each left something behind would show.
     let grown = after - before;
     assert!(grown < 128 * 1024, "{grown} bytes more in use");
