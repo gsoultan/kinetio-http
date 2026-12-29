@@ -30,7 +30,7 @@ Run the example with `cargo run --release --example hello`.
 | Feature | Adds | Third-party crates |
 |---|---|---|
 | none (default) | HTTP/1.1, HTTP/2, WebSocket, gRPC and the clients, in cleartext | none |
-| `tls` | TLS for the server and the clients | rustls, aws-lc-rs and what they need |
+| `tls` | TLS for the server and the clients | rustls, aws-lc-rs and what they need; on Windows, rustls-platform-verifier |
 | `http3` | HTTP/3 over QUIC; turns on `tls` | the same |
 
 ```toml
@@ -364,7 +364,8 @@ println!("{} {:?}", response.status(), response.text());
 
 An HTTP/1.1 client on the same runtime, over TCP or, with the `tls`
 feature, TLS (rustls, with the
-system's root certificates unless given others). Connections are kept
+system's root certificates unless given others; on Windows, Windows checks
+the certificates). Connections are kept
 and reused, a request that met a connection the server had closed is
 retried when that is safe, and every request has a deadline. It reads
 `Content-Length`, chunked and close-delimited bodies, skips interim
@@ -448,7 +449,7 @@ measured against its own earlier version.
 | `kinetio-http-protobuf` | Protobuf wire format, field codecs and the canonical JSON mapping | json |
 | `kinetio-http-grpc` | gRPC, gRPC-Web and Connect: framing, status, call shapes, routing, health, reflection, gzip | core, compress, service, io, protobuf |
 | `kinetio-http-build` | `.proto` parser and code generator, for `build.rs` | none |
-| `kinetio-http-tls` | Sans-I/O wrapper around rustls, for servers and clients | rustls |
+| `kinetio-http-tls` | Sans-I/O wrapper around rustls, for servers and clients | rustls; on Windows, rustls-platform-verifier |
 | `kinetio-http` | Router, extractors and the public facade | all of the above; tls, quic and h3 only with their features |
 
 Every crate forbids `unsafe` except one module, `kinetio-http/src/router/slot.rs`,

@@ -14,5 +14,8 @@ categories.workspace = true
 [dependencies]
 rustls.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+rustls-platform-verifier.workspace = true
+
 [lints]
 workspace = true

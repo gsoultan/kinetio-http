@@ -120,8 +120,9 @@ impl ServerConfig {
     }
 }
 
-/// Where Linux distributions keep the bundle of trusted root
-/// certificates.
+/// Where Linux distributions, macOS and the BSDs keep the bundle of
+/// trusted root certificates.
+#[cfg(not(windows))]
 const SYSTEM_BUNDLES: [&str; 5] = [
     "/etc/ssl/certs/ca-certificates.crt",
     "/etc/pki/tls/certs/ca-bundle.crt",
@@ -156,16 +157,31 @@ impl ClientConfig {
         ClientConfig::with_roots(roots)
     }
 
-    /// Trust the operating system's root certificates: the bundle named
-    /// by the `SSL_CERT_FILE` environment variable, or else the first of
-    /// the usual Linux locations that exists.
+    /// Trust what the operating system trusts. The bundle named by the
+    /// `SSL_CERT_FILE` environment variable comes first, if it can be
+    /// read; without one, it is the first of the usual locations that
+    /// exists.
+    ///
+    /// Windows has no bundle, and fetches many of its roots only when a
+    /// certificate needs them. There, without `SSL_CERT_FILE`, Windows
+    /// itself checks each server's certificate. It may use the network for
+    /// that, to fetch a root or see whether a certificate was revoked, and
+    /// the thread waits meanwhile; it remembers the answers.
     ///
     /// # Errors
     /// If no bundle is found or none of its certificates can be used.
     pub fn system() -> Result<ClientConfig, ConfigError> {
-        let named = std::env::var("SSL_CERT_FILE").ok();
-        let paths = named.iter().map(String::as_str).chain(SYSTEM_BUNDLES);
-        for path in paths {
+        if let Some(pem) =
+            std::env::var_os("SSL_CERT_FILE").and_then(|path| std::fs::read_to_string(path).ok())
+        {
+            return ClientConfig::with_roots_pem(&pem);
+        }
+        ClientConfig::without_named_bundle()
+    }
+
+    #[cfg(not(windows))]
+    fn without_named_bundle() -> Result<ClientConfig, ConfigError> {
+        for path in SYSTEM_BUNDLES {
             if let Ok(pem) = std::fs::read_to_string(path) {
                 return ClientConfig::with_roots_pem(&pem);
             }
@@ -173,15 +189,36 @@ impl ClientConfig {
         Err(ConfigError::NoCertificate)
     }
 
-    fn with_roots(roots: rustls::RootCertStore) -> Result<ClientConfig, ConfigError> {
-        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-        let mut config = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+    #[cfg(windows)]
+    fn without_named_bundle() -> Result<ClientConfig, ConfigError> {
+        use rustls_platform_verifier::BuilderVerifierExt;
+
+        let config = ClientConfig::builder()?
+            .with_platform_verifier()
             .map_err(ConfigError::Rejected)?
+            .with_no_client_auth();
+        Ok(ClientConfig::with_default_alpn(config))
+    }
+
+    fn with_roots(roots: rustls::RootCertStore) -> Result<ClientConfig, ConfigError> {
+        let config = ClientConfig::builder()?
             .with_root_certificates(roots)
             .with_no_client_auth();
+        Ok(ClientConfig::with_default_alpn(config))
+    }
+
+    fn builder(
+    ) -> Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>, ConfigError>
+    {
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(ConfigError::Rejected)
+    }
+
+    fn with_default_alpn(mut config: rustls::ClientConfig) -> ClientConfig {
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        Ok(ClientConfig::from_rustls(config))
+        ClientConfig::from_rustls(config)
     }
 
     /// Set the application protocols to offer with ALPN, most preferred
