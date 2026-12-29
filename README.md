@@ -95,7 +95,10 @@ third-party crates.
   extension, and not over HTTP/2 or HTTP/3.
 * HTTP/2 abuse limits: concurrent streams, header list and header block
   size, rapid reset (CVE-2023-44487), CONTINUATION and control-frame
-  floods, stalled flow-control windows.
+  floods, stalled flow-control windows. A client that keeps resetting its
+  requests, or stops reading a response, is slowed down or loses that
+  response, never the connection: a proxy may send the requests of all its
+  visitors over one.
 * HTTP/3 server (RFC 9114) over kinetio-http's own QUIC transport (RFC 9000 to
   9002), with buffered and streamed exchanges, trailers and `GOAWAY` on
   shutdown. See [HTTP/3](#http3) below.

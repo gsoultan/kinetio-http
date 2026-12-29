@@ -16,6 +16,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::Command;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use common::TestServer;
@@ -431,6 +432,31 @@ fn reset_cancels_the_handler() {
 }
 
 #[test]
+fn a_client_that_resets_a_lot_keeps_its_connection() {
+    // A proxy sends the requests of all its visitors over one connection,
+    // so what one of them does must not end it.
+    let server = TestServer::start(Config::default(), app);
+    let mut h2 = H2Client::connect(server.addr);
+    h2.get(1, "/slow");
+    let mut id = 3;
+    for _ in 0..500 {
+        h2.get(id, "/slow");
+        h2.send(kind::RST_STREAM, 0, id, &[0, 0, 0, 8]);
+        id += 2;
+    }
+    // These have to wait for their start, which no further byte brings.
+    h2.get(id, "/hello/a");
+    h2.get(id + 2, "/hello/b");
+    let mut replies = [h2.reply(), h2.reply(), h2.reply()];
+    replies.sort_unstable_by_key(|(stream, _)| *stream);
+    let bodies = replies.map(|(_, reply)| String::from_utf8(reply.body).unwrap());
+    assert_eq!(
+        bodies,
+        ["slow done", "hello a from test", "hello b from test"]
+    );
+}
+
+#[test]
 fn many_requests_on_one_connection() {
     let server = TestServer::start(Config::default(), app);
     let mut h2 = H2Client::connect(server.addr);
@@ -527,6 +553,24 @@ struct Streams {
     routes: Router,
 }
 
+/// How many handlers of `/stream/endless` are at work.
+static ENDLESS: AtomicUsize = AtomicUsize::new(0);
+
+struct Running;
+
+impl Running {
+    fn new() -> Running {
+        ENDLESS.fetch_add(1, Ordering::Relaxed);
+        Running
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        ENDLESS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 fn streams() -> Streams {
     Streams { routes: app() }
 }
@@ -595,6 +639,10 @@ impl Service for Streams {
                 let _ = response.write(b"so far so good").await;
                 kinetio::time::sleep(Duration::from_millis(20)).await;
                 panic!("stream handler panic (expected in tests)");
+            }
+            "/stream/endless" => {
+                let _running = Running::new();
+                while response.write(&[b'e'; 10_000]).await.is_ok() {}
             }
             "/stream/refuse" => response.respond(StatusCode::FORBIDDEN, HeaderList::new()),
             // Returning without a word is a server error.
@@ -718,6 +766,35 @@ fn streamed_response_waits_for_a_slow_reader() {
         }
     }
     assert_eq!(received, 5_000_000);
+}
+
+#[test]
+fn a_reader_that_stops_loses_its_stream_not_the_connection() {
+    let mut config = Config::default();
+    config.request_timeout = Duration::from_millis(300);
+    let server = TestServer::start(config, streams);
+    let mut h2 = H2Client::connect(server.addr);
+    h2.get(1, "/stream/endless");
+    // Its 65,535 bytes of room are used up, and no more is given.
+    let started = Instant::now();
+    let code = loop {
+        let (h, payload) = h2.frame().expect("the connection stays open");
+        assert_ne!(h.kind, kind::GOAWAY, "{payload:?}");
+        if h.kind == kind::HEADERS {
+            h2.decoder.decode(&payload, |_, _| true).unwrap();
+        }
+        if h.kind == kind::RST_STREAM {
+            assert_eq!(h.stream, 1);
+            break payload[3];
+        }
+    };
+    assert_eq!(code, 8);
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
+    // The handler was stopped, and the connection serves the next request.
+    h2.get(3, "/");
+    assert_eq!(h2.reply().1.status, 200);
+    assert_eq!(ENDLESS.load(Ordering::Relaxed), 0);
 }
 
 #[test]

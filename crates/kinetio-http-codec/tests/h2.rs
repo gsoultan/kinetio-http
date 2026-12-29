@@ -104,6 +104,17 @@ impl Peer {
         self.send(&raw(kind::DATA, flags, stream, data));
     }
 
+    fn reset(&mut self, stream: u32) {
+        self.send(&raw(kind::RST_STREAM, 0, stream, &[0, 0, 0, 8]));
+    }
+
+    /// Leave the server room for `more` bytes.
+    fn window(&mut self, stream: u32, more: u32) {
+        let mut update = Vec::new();
+        frame::write_window_update(&mut update, stream, more);
+        self.send(&update);
+    }
+
     fn frames(&mut self) -> Vec<Frame> {
         let mut out = Vec::new();
         self.conn.transmit(&mut out, self.now);
@@ -555,7 +566,8 @@ fn response_bodies_obey_flow_control() {
     assert_eq!(got, body);
     assert_eq!(peer.conn.active(), 0);
 
-    // A stall that outlasts the request timeout closes the connection.
+    // When the peer leaves no room for anybody's response for longer than
+    // the request timeout, the connection closes.
     peer.headers(3, &GET, true);
     let _req = peer.request();
     peer.conn.respond(
@@ -564,14 +576,99 @@ fn response_bodies_obey_flow_control() {
         false,
         peer.now,
     );
-    peer.frames();
+    peer.window(3, 4 << 20);
+    while !peer.frames().is_empty() {}
     peer.now = 5000;
     assert!(peer.frames().is_empty());
-    assert_eq!(peer.conn.deadline(), Some(35_000));
-    peer.conn.handle_timeout(34_999);
+    assert_eq!(peer.conn.deadline(), Some(31_000));
+    peer.conn.handle_timeout(30_999);
     assert!(!peer.conn.is_finished());
-    peer.conn.handle_timeout(35_000);
+    peer.conn.handle_timeout(31_000);
     peer.expect_goaway(ErrorCode::NoError);
+}
+
+#[test]
+fn a_reader_that_stops_loses_its_own_response_only() {
+    let mut peer = Peer::new(Config::default());
+    peer.window(0, 1 << 30);
+    // Two responses, larger than the 65,535 bytes a stream has room for.
+    peer.headers(1, &GET, true);
+    let _req = peer.request();
+    let body = Response::new(StatusCode::OK).body(vec![1u8; 100_000]);
+    peer.conn.respond(1, body, false, 0);
+    let _req = peer.open_stream(3, true);
+    assert!(matches!(peer.conn.poll_event(), Some(Event::End(3))));
+    let headers = kinetio_http_core::HeaderList::new();
+    peer.conn.send_head(3, StatusCode::OK, &headers, false, 0);
+    assert!(peer.conn.send_data(3, &mut vec![3u8; 100_000]));
+    while !peer.frames().is_empty() {}
+    assert_eq!(peer.conn.deadline(), Some(30_000));
+
+    // One of them goes on being read,
+    peer.now = 20_000;
+    peer.window(3, 10_000);
+    assert_eq!(peer.frames().len(), 1);
+    assert!(peer.frames().is_empty());
+    // so only the other is given up. All of it had been handed over, so
+    // there is nobody to tell.
+    peer.now = 30_000;
+    peer.conn.handle_timeout(30_000);
+    peer.expect_rst(1, ErrorCode::Cancel);
+    assert!(peer.conn.poll_event().is_none());
+    assert_eq!(peer.conn.active(), 1);
+    assert_eq!(peer.conn.deadline(), Some(50_000));
+
+    // Room that came in time counts, even if nothing was sent since.
+    peer.window(3, 1);
+    peer.conn.handle_timeout(50_000);
+    peer.now = 50_000;
+    assert_eq!(peer.frames().len(), 1);
+    assert!(peer.frames().is_empty());
+    assert_eq!(peer.conn.deadline(), Some(80_000));
+
+    // The application is still at work on the second, so it is told.
+    peer.conn.handle_timeout(80_000);
+    peer.expect_rst(3, ErrorCode::Cancel);
+    assert!(matches!(peer.conn.poll_event(), Some(Event::Reset(3))));
+    peer.headers(5, &GET, true);
+    assert_eq!(peer.request().stream(), 5);
+}
+
+#[test]
+fn responses_take_turns() {
+    let mut peer = Peer::new(Config::default());
+    let mut settings = Vec::new();
+    frame::write_settings(&mut settings, &[(4, 1 << 30)]);
+    peer.send(&settings);
+    peer.window(0, 1 << 30);
+    peer.frames();
+    // Four large responses fill a whole `transmit` between them,
+    let large = [1, 3, 5, 7];
+    for stream in large {
+        peer.headers(stream, &GET, true);
+        let _req = peer.request();
+        let body = Response::new(StatusCode::OK).body(vec![0u8; 4 << 20]);
+        peer.conn.respond(stream, body, false, 0);
+    }
+    peer.frames();
+    // and still a small one that comes later gets its turn.
+    peer.headers(9, &GET, true);
+    let _req = peer.request();
+    peer.conn.respond(9, Response::text("small"), false, 0);
+    let mut frames = peer.frames();
+    frames.extend(peer.frames());
+    assert!(frames
+        .iter()
+        .any(|f| (f.stream, f.kind, &f.payload[..]) == (9, kind::DATA, b"small")));
+    // The large ones advance together.
+    let mut sent = [0usize; 4];
+    for _ in 0..30 {
+        for f in peer.frames() {
+            sent[large.iter().position(|&s| s == f.stream).unwrap()] += f.payload.len();
+        }
+    }
+    let (least, most) = (sent.iter().min().unwrap(), sent.iter().max().unwrap());
+    assert!(*least > 0 && most - least <= DEFAULT_MAX_FRAME, "{sent:?}");
 }
 
 #[test]
@@ -813,19 +910,135 @@ fn peer_reset_cancels_the_request() {
     assert!(peer.frames().is_empty());
 }
 
-#[test]
-fn rapid_reset_is_cut_off() {
-    let mut peer = Peer::new(Config::default());
-    let mut id = 1;
-    for _ in 0..100 {
+/// Start 100 requests and reset each, which uses up what may start at once.
+/// Returns the next stream to open.
+fn rapid_resets(peer: &mut Peer) -> u32 {
+    for id in (1..200).step_by(2) {
         peer.headers(id, &GET, true);
-        peer.send(&raw(kind::RST_STREAM, 0, id, &[0, 0, 0, 8]));
+        assert_eq!(peer.request().stream(), id);
+        peer.reset(id);
+        assert!(matches!(peer.conn.poll_event(), Some(Event::Reset(n)) if n == id));
+    }
+    201
+}
+
+#[test]
+fn rapid_resets_only_make_requests_wait() {
+    let mut peer = Peer::new(Config::default());
+    let mut id = rapid_resets(&mut peer);
+    // From here on requests wait, and one that is reset before its turn
+    // never starts.
+    for _ in 0..1000 {
+        peer.headers(id, &GET, true);
+        peer.reset(id);
         id += 2;
     }
+    assert!(!peer.conn.has_events());
+    assert_eq!(peer.conn.active(), 0);
+    // The connection may belong to a proxy with other visitors, so it goes
+    // on, with as many starts a second as it may have streams open.
+    let (a, b, c) = (id, id + 2, id + 4);
+    for stream in [a, b, c] {
+        peer.headers(stream, &GET, true);
+    }
+    assert_eq!(peer.conn.deadline(), Some(10));
+    peer.conn.handle_timeout(9);
+    assert!(!peer.conn.has_events());
+    peer.conn.handle_timeout(10);
+    assert_eq!(peer.request().stream(), a);
+    assert!(!peer.conn.has_events());
+    // An answer lets two more start.
+    peer.conn.respond(a, Response::text("a"), false, 10);
+    assert!(peer.conn.has_events());
+    assert_eq!(peer.request().stream(), b);
+    assert_eq!(peer.request().stream(), c);
+    // Nobody waits any more, so there is nothing to wake up for.
+    assert_eq!(peer.conn.deadline(), None);
+    assert!(peer.frames().iter().all(|f| f.stream == a));
     assert!(!peer.conn.is_finished());
-    peer.headers(id, &GET, true);
-    peer.send(&raw(kind::RST_STREAM, 0, id, &[0, 0, 0, 8]));
-    peer.expect_goaway(ErrorCode::EnhanceYourCalm);
+}
+
+#[test]
+fn whoever_waits_for_answers_never_waits_for_a_start() {
+    let mut peer = Peer::new(Config::default());
+    let mut id = 1;
+    // Over and over as many as may be open, in no time at all.
+    for _ in 0..50 {
+        let round: Vec<u32> = (0..100).map(|i| id + 2 * i).collect();
+        id += 200;
+        for &stream in &round {
+            peer.headers(stream, &GET, true);
+            assert_eq!(peer.request().stream(), stream);
+        }
+        for stream in round {
+            peer.conn.respond(stream, Response::text("ok"), false, 0);
+        }
+        while !peer.frames().is_empty() {}
+        peer.window(0, 200);
+    }
+}
+
+#[test]
+fn a_streamed_request_that_waited_is_whole() {
+    let mut peer = Peer::new(Config::default());
+    let id = rapid_resets(&mut peer);
+    let path = [
+        (":method", "POST"),
+        (":scheme", "http"),
+        (":path", "/stream"),
+    ];
+    for stream in [id, id + 2] {
+        let flags = flag::END_HEADERS;
+        peer.send_streamed(&raw(kind::HEADERS, flags, stream, &block(&path)));
+        peer.data(stream, b"one", false);
+        peer.data(stream, b"two", false);
+    }
+    peer.data(id + 2, b"three", true);
+    assert!(!peer.conn.has_events());
+
+    peer.conn.handle_timeout(20);
+    let mut body = Vec::new();
+    assert!(matches!(peer.conn.poll_event(), Some(Event::Open(req)) if req.stream() == id));
+    assert!(matches!(peer.conn.poll_event(), Some(Event::Data(n)) if n == id));
+    peer.conn.read(id, &mut body);
+    assert_eq!(body, b"onetwo");
+    let id = id + 2;
+    assert!(matches!(peer.conn.poll_event(), Some(Event::Open(req)) if req.stream() == id));
+    assert!(matches!(peer.conn.poll_event(), Some(Event::Data(n)) if n == id));
+    assert!(matches!(peer.conn.poll_event(), Some(Event::End(n)) if n == id));
+    body.clear();
+    peer.conn.read(id, &mut body);
+    assert_eq!(body, b"onetwothree");
+    // More of the first arrives as usual.
+    peer.data(id - 2, b"!", true);
+    assert!(matches!(peer.conn.poll_event(), Some(Event::Data(n)) if n == id - 2));
+    assert!(matches!(peer.conn.poll_event(), Some(Event::End(n)) if n == id - 2));
+}
+
+#[test]
+fn frames_that_crossed_an_early_answer_are_ignored() {
+    let config = Config {
+        max_body: 8,
+        ..Config::default()
+    };
+    let mut peer = Peer::new(config);
+    let streams = (1..200).step_by(2);
+    // As many as may be open are refused before their requests have ended,
+    for stream in streams.clone() {
+        peer.headers(stream, &post(&[("content-length", "9")]), false);
+    }
+    let resets = peer.frames();
+    let resets = resets.iter().filter(|f| f.kind == kind::RST_STREAM);
+    assert_eq!(resets.count(), 100);
+    // while the rest of them is under way.
+    for stream in streams {
+        peer.data(stream, b"123456789", false);
+        peer.headers(stream, &[("x-checksum", "abc")], true);
+    }
+    assert!(peer.frames().is_empty());
+    assert!(!peer.conn.is_finished());
+    peer.headers(201, &GET, true);
+    assert_eq!(peer.request().stream(), 201);
 }
 
 #[test]
