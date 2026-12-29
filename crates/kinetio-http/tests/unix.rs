@@ -11,7 +11,8 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::os::unix::net::UnixListener;
+use std::io::{Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
@@ -222,6 +223,23 @@ fn whole_and_streamed_exchanges() {
         assert!(back == [&sent[..], b"and", &sent].concat());
         assert!(conn.is_reusable());
     });
+}
+
+/// A client that sends all of a body that is too large before it reads
+/// anything still gets the answer.
+#[test]
+fn a_refusal_reaches_a_client_still_sending() {
+    let server = Server::start(1);
+    let mut client = UnixStream::connect(&server.path).unwrap();
+    client.set_read_timeout(Some(TIMEOUT)).unwrap();
+    client.set_write_timeout(Some(TIMEOUT)).unwrap();
+    let length = Config::default().max_body_size + 1;
+    let head = format!("POST / HTTP/1.1\r\nhost: t\r\ncontent-length: {length}\r\n\r\n");
+    client.write_all(head.as_bytes()).unwrap();
+    client.write_all(&vec![b'x'; length]).unwrap();
+    let mut answer = String::new();
+    client.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 413 "), "{answer}");
 }
 
 #[test]
