@@ -315,6 +315,35 @@ async fn exercise(channel: Channel, peer: Peer) {
     assert_eq!(count.message().await.unwrap().unwrap().value, 0);
     assert_eq!(count.message().await.unwrap_err().code(), Code::OutOfRange);
 
+    // The server ends these before the requests have ended. That makes a send
+    // fail, and what the server sent before is still there. (grpc-go takes no
+    // second request for this method.)
+    let values: &[i32] = if peer == Peer::Tachyon { &[3, -1] } else { &[] };
+    for &value in values {
+        let mut count = channel
+            .call::<Int32Value, Int32Value>("/tachyon.test.Echo/Count")
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let failed = loop {
+            if let Err(status) = count.send(&Int32Value { value }).await {
+                break status;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10));
+            kinetio_http::time::sleep(Duration::from_millis(1)).await;
+        };
+        if value < 0 {
+            assert_eq!(failed.code(), Code::OutOfRange);
+            assert_eq!(count.message().await.unwrap().unwrap().value, 0);
+            assert_eq!(count.message().await.unwrap_err().code(), Code::OutOfRange);
+        } else {
+            for want in 1..=value {
+                assert_eq!(count.message().await.unwrap().unwrap().value, want);
+            }
+            assert_eq!(count.message().await.unwrap(), None);
+        }
+    }
+
     // Client streaming.
     let mut sum = channel
         .call::<Int64Value, Int64Value>("/tachyon.test.Echo/Sum")

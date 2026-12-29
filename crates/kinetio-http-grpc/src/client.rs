@@ -330,7 +330,8 @@ impl<Req: Message, Res: Message> ClientCall<Req, Res> {
     ///
     /// # Errors
     /// If the call has already ended (the status it ended with), or the
-    /// deadline passed.
+    /// deadline passed. What the server sent before it ended the call can
+    /// still be read with [`message`](Self::message).
     pub async fn send(&mut self, request: &Req) -> Result<(), Status> {
         if self.sent_close {
             return Err(Status::internal("requests were already closed"));
@@ -409,19 +410,24 @@ impl<Req: Message, Res: Message> ClientCall<Req, Res> {
         Ok(response)
     }
 
-    /// The trailers' status, if the call has already ended, without
-    /// waiting long for it.
+    /// The status of a call that the server has ended, if it is not OK,
+    /// without waiting long for it. The messages that came before it are
+    /// kept for [`message`](Self::message).
     async fn peek_status(&mut self) -> Option<Status> {
         let wait = kinetio_http_io::time::timeout(Duration::from_millis(100), async {
-            loop {
-                match self.next().await {
-                    Ok(Some(_)) => {}
-                    Ok(None) => return None,
-                    Err(status) => return Some(status),
-                }
+            self.wait_head().await?;
+            // A call that is over has no more left to read than the stream's
+            // window holds. One that goes on is left alone after a message.
+            while !self.body_done && self.queue.len() <= self.max_message {
+                self.read_more().await?;
             }
+            Ok(self.body_done.then(|| self.end()))
         });
-        wait.await.ok().flatten()
+        let status = match wait.await.ok()? {
+            Ok(end) => end?,
+            Err(status) => status,
+        };
+        (status.code() != Code::Ok).then_some(status)
     }
 
     async fn wait_head(&mut self) -> Result<(), Status> {
@@ -485,31 +491,33 @@ impl<Req: Message, Res: Message> ClientCall<Req, Res> {
                 if !pending.is_empty() {
                     return Err(Status::internal("the response ended inside a message"));
                 }
-                let status = match self.status.clone() {
-                    Some(status) => status,
-                    None => {
-                        let status = self
-                            .stream
-                            .trailers()
-                            .and_then(|t| Status::from_headers(&t))
-                            .unwrap_or_else(|| {
-                                Status::internal("the response ended without a status")
-                            });
-                        self.status = Some(status.clone());
-                        status
-                    }
-                };
+                let status = self.end();
                 return if status.code() == Code::Ok {
                     Ok(None)
                 } else {
                     Err(status)
                 };
             }
-            match self.stream.read(self.queue.back()).await {
-                Ok(0) => self.body_done = true,
-                Ok(_) => {}
-                Err(error) => return Err(transport_status(&error)),
-            }
+            self.read_more().await?;
         }
+    }
+
+    /// Wait for more of the response, or its end.
+    async fn read_more(&mut self) -> Result<(), Status> {
+        let read = self.stream.read(self.queue.back()).await;
+        self.body_done = read.map_err(|error| transport_status(&error))? == 0;
+        Ok(())
+    }
+
+    /// How the call ended, now that all of the response has come.
+    fn end(&mut self) -> Status {
+        let status = self.status.take().unwrap_or_else(|| {
+            let trailers = self.stream.trailers();
+            trailers
+                .and_then(|trailers| Status::from_headers(&trailers))
+                .unwrap_or_else(|| Status::internal("the response ended without a status"))
+        });
+        self.status = Some(status.clone());
+        status
     }
 }

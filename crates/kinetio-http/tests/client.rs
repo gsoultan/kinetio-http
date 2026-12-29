@@ -602,3 +602,54 @@ fn http2_stream_writes_while_it_reads() {
     });
     server.stop();
 }
+
+/// An answer that has come in full can be read in full, also when the server
+/// has asked for no more of the request since, and when the connection has
+/// gone.
+#[test]
+fn http2_answer_outlives_its_stream() {
+    const LEN: usize = 200_000;
+    let mut config = Config::default();
+    config.shutdown_grace = Duration::from_millis(10);
+    let server = TestServer::start(config, || {
+        Router::new()
+            .route(
+                "/early",
+                stream(
+                    Method::Post,
+                    async |_: Request<'_>, _: BodyReader, mut response: ResponseWriter| {
+                        response.write(&[b'x'; LEN]).await.unwrap();
+                        response.finish(None);
+                    },
+                ),
+            )
+            .route(
+                "/never",
+                get(async |_: Request<'_>| std::future::pending::<Response>().await),
+            )
+    });
+    let url = format!("http://{}", server.addr);
+    run(async move {
+        let client = kinetio_http::client::Http2Client::connect(&url, None)
+            .await
+            .unwrap();
+        let headers = kinetio_http::HeaderList::new();
+        let early = client.request("POST", "/early", &headers, false);
+        let early = early.await.unwrap();
+        let unanswered = client.request("GET", "/never", &headers, true);
+        let unanswered = unanswered.await.unwrap();
+        assert_eq!(early.response().await.unwrap().0, StatusCode::OK);
+        // That it wants no more is the last thing the server says.
+        let start = std::time::Instant::now();
+        while early.write(b"more").await.is_ok() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            kinetio::time::sleep(Duration::from_millis(1)).await;
+        }
+        server.stop();
+        assert!(unanswered.response().await.is_err());
+
+        let mut body = Vec::new();
+        while early.read(&mut body).await.unwrap() > 0 {}
+        assert_eq!(body.len(), LEN);
+    });
+}

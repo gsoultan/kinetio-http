@@ -98,7 +98,8 @@ struct Stream {
     queue: Queue,
     /// The application has given the whole request body.
     send_end: bool,
-    /// END_STREAM has been sent.
+    /// Nothing more is sent: END_STREAM has been, or the server wants no
+    /// more.
     send_closed: bool,
     got_head: bool,
     /// END_STREAM has been received.
@@ -290,7 +291,7 @@ impl ClientConnection {
     /// Queue request body bytes on `id`, taking them from `data`.
     pub fn send_data(&mut self, id: u32, data: &mut Vec<u8>) {
         if let Some(s) = self.stream(id) {
-            if !s.send_end {
+            if !s.send_end && !s.send_closed {
                 s.queue.append(data);
             }
         }
@@ -305,12 +306,12 @@ impl ClientConnection {
     }
 
     /// Request body bytes queued on `id` and not yet sent, or `None` if
-    /// the stream is gone.
+    /// the stream is gone or the server wants no more of the request.
     #[must_use]
     pub fn buffered(&self, id: u32) -> Option<usize> {
         self.streams
             .iter()
-            .find(|s| s.id == id)
+            .find(|s| s.id == id && (s.send_end || !s.send_closed))
             .map(|s| s.queue.len())
     }
 
@@ -491,24 +492,37 @@ impl ClientConnection {
         frame::write_goaway(&mut self.out, last, code);
         self.failed = Some(code);
         self.in_block = false;
-        for s in self.streams.drain(..) {
-            if !s.recv_closed {
-                self.events.push_back(ClientEvent::Reset(s.id, code));
-            }
-        }
+        self.cut_off(code, |_| true);
     }
 
     /// The connection was lost before the server finished.
     pub fn lost(&mut self) {
         if self.failed.is_none() {
             self.failed = Some(ErrorCode::Cancel);
-            for s in self.streams.drain(..) {
-                if !s.recv_closed {
-                    self.events
-                        .push_back(ClientEvent::Reset(s.id, ErrorCode::Cancel));
-                }
-            }
+            self.cut_off(ErrorCode::Cancel, |_| true);
         }
+    }
+
+    /// Nothing passes any more on the streams that `which` names. Where the
+    /// response was still to come or is incomplete, that is a reset. A
+    /// complete one is kept until [`close`](Self::close), since the
+    /// application may not have read all of it yet: a server that has
+    /// answered may well say that it wants no more of the request (RFC 9113
+    /// section 8.1), or hang up.
+    fn cut_off(&mut self, code: ErrorCode, which: impl Fn(u32) -> bool) {
+        let events = &mut self.events;
+        self.streams.retain_mut(|s| {
+            if !which(s.id) {
+                return true;
+            }
+            if s.recv_closed {
+                s.send_closed = true;
+                s.queue = Queue::default();
+            } else {
+                events.push_back(ClientEvent::Reset(s.id, code));
+            }
+            s.recv_closed
+        });
     }
 
     fn stream_error(&mut self, id: u32, code: ErrorCode) {
@@ -547,12 +561,7 @@ impl ClientConnection {
                     return self.fail(ErrorCode::FrameSize);
                 };
                 let code = error_code(u32::from_be_bytes(bytes));
-                if let Some(idx) = self.find(h.stream) {
-                    let s = self.streams.swap_remove(idx);
-                    if !s.recv_closed {
-                        self.events.push_back(ClientEvent::Reset(h.stream, code));
-                    }
-                }
+                self.cut_off(code, |id| id == h.stream);
             }
             kind::SETTINGS => self.on_settings(h, payload),
             // Push was turned off in our settings.
@@ -579,15 +588,7 @@ impl ClientConnection {
                 // Requests after the last one the server will process were
                 // never seen there and are safe to retry.
                 let last = u32::from_be_bytes([l0, l1, l2, l3]) & 0x7fff_ffff;
-                let events = &mut self.events;
-                self.streams.retain(|s| {
-                    if s.id > last {
-                        events.push_back(ClientEvent::Reset(s.id, ErrorCode::RefusedStream));
-                        false
-                    } else {
-                        true
-                    }
-                });
+                self.cut_off(ErrorCode::RefusedStream, |id| id > last);
             }
             kind::WINDOW_UPDATE => self.on_window_update(h, payload),
             kind::CONTINUATION => self.on_continuation(h, payload),
@@ -1053,6 +1054,62 @@ mod tests {
             assert_eq!((got.len(), theirs.len()), (before + LARGE, before + LARGE));
             let (ours, theirs) = held(&client, &server);
             assert!(ours <= 1 << 20 && theirs <= 1 << 20, "{ours} {theirs}");
+        }
+    }
+
+    /// A complete answer is there to be read, whatever comes behind it.
+    #[test]
+    fn a_complete_answer_is_kept() {
+        let ends: [fn(&mut ClientConnection); 3] = [
+            // The server wants no more of the request: that is a reset.
+            |_| {},
+            ClientConnection::lost,
+            // SETTINGS on a stream are a connection error.
+            |client| {
+                client.receive(&[0, 0, 0, kind::SETTINGS, 0, 0, 0, 0, 1]);
+            },
+        ];
+        for (i, end) in ends.iter().enumerate() {
+            let mut client = ClientConnection::new(ClientConfig::default());
+            let mut server = Connection::new(Config::default(), 0);
+            let answered = client.open(&HEAD, [], false).unwrap();
+            let waiting = client.open(&HEAD, [], false).unwrap();
+            client.send_data(answered, &mut b"a question".to_vec());
+            if i > 0 {
+                client.finish(answered);
+            }
+            shuttle(&mut client, &mut server);
+            server.send_head(answered, StatusCode::OK, &HeaderList::new(), false, 0);
+            server.send_data(answered, &mut b"the answer".to_vec());
+            server.finish(answered, None, 0);
+            shuttle(&mut client, &mut server);
+            end(&mut client);
+
+            let (mut ended, mut reset) = (Vec::new(), Vec::new());
+            while let Some(event) = client.poll_event() {
+                match event {
+                    ClientEvent::End(id) => ended.push(id),
+                    ClientEvent::Reset(id, _) => reset.push(id),
+                    _ => {}
+                }
+            }
+            assert_eq!(ended, [answered]);
+            assert_eq!(reset, [waiting][..usize::from(i > 0)]);
+            if i == 0 {
+                assert_eq!(client.buffered(answered), None, "it wants no more");
+            }
+            let mut body = Vec::new();
+            client.read(answered, &mut body);
+            assert_eq!(body, b"the answer");
+
+            // It is over then, and there is nothing to tell the server.
+            assert_eq!(client.active(), usize::from(i == 0));
+            let mut out = Vec::new();
+            client.transmit(&mut out);
+            out.clear();
+            client.close(answered);
+            client.transmit(&mut out);
+            assert!(out.is_empty());
         }
     }
 
