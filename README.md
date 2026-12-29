@@ -398,7 +398,7 @@ blocking pool.
 
 `Client` allocates a few times per request (the URL, the headers, the
 response it hands back). Where that matters, `kinetio_http::client::ClientConn`
-is one HTTP/1.1 connection, plain or TLS, that its owner drives: the caller
+is one HTTP/1.1 connection, over TCP, TLS or a Unix socket, that its owner drives: the caller
 writes the whole request into a buffer it keeps, the connection reads the
 response into one of its own and lends the body out until the next
 exchange, so a warm exchange allocates nothing (`tests/client_conn.rs`
@@ -426,6 +426,18 @@ while timeout(limit, conn.read_body(&mut piece)).await?? > 0 {
 ```
 
 `ClientConn::connect_via` makes the connection through a proxy's tunnel.
+
+Between two processes on one machine, a Unix socket does without the
+network stack and lets file permissions decide who may connect. Serve on
+one with `serve_unix_on`, from as many cores as you like, each with a
+`try_clone` of the listener, and reach it with `ClientConn::connect_unix`.
+
+A connection stays on the core that accepted it, so a few long uploads or
+downloads can end up together on one core while others are idle.
+`Server::balance(true)` has a core hand such a connection to a less busy
+one before it starts the next streamed request. In a runtime of your own,
+`CoreServer` does the same for cores that share a `Balance`, and serves any
+number of listeners.
 
 ## Not built yet
 

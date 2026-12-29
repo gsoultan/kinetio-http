@@ -6,7 +6,7 @@
 
 use std::cell::Cell;
 use std::future::{poll_fn, Future};
-use std::io;
+use std::io::{self, Write as _};
 use std::pin::pin;
 use std::task::Poll;
 use std::time::Duration;
@@ -116,7 +116,8 @@ pub(crate) async fn serve<S: Service>(
     if mode.head_only {
         transport.set_bodyless();
     }
-    if !stream.is_tls() {
+    transport.accept_buffers();
+    if stream.takes_files() {
         transport.accept_files();
     }
     let mut handler = pin!(catch(service.call_stream(request, reader, writer)));
@@ -441,6 +442,14 @@ async fn write_response_through(
                 }
                 continue;
             }
+            if let Some(mut lent) = transport.take_lent() {
+                if body && !write_lent(stream, out, &mut lent, chunked, mode).await {
+                    transport.close();
+                    return Err(Lost);
+                }
+                transport.give_back(lent);
+                continue;
+            }
             woken().await;
             continue;
         }
@@ -464,6 +473,35 @@ async fn write(stream: &Io, out: &mut Vec<u8>, mode: Mode) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// Write a buffer that the handler lent. It may be large, so the client gets
+/// more time for it, as much as if it were written in pieces. `out` is empty,
+/// before and after.
+async fn write_lent(
+    stream: &Io,
+    out: &mut Vec<u8>,
+    lent: &mut Vec<u8>,
+    chunked: bool,
+    mode: Mode,
+) -> bool {
+    if chunked {
+        // Writing to a `Vec` cannot fail.
+        let _ = write!(out, "{:x}\r\n", lent.len());
+        if !write(stream, out, mode).await {
+            return false;
+        }
+        out.clear();
+        out.extend_from_slice(b"\r\n");
+    }
+    let pieces = u32::try_from(lent.len().div_ceil(WINDOW)).unwrap_or(u32::MAX);
+    let mode = Mode {
+        write_timeout: mode.write_timeout.saturating_mul(pieces),
+        ..mode
+    };
+    let sent = write(stream, lent, mode).await && (!chunked || write(stream, out, mode).await);
+    out.clear();
+    sent
 }
 
 /// Send part of a file and tell the handler how that went. False if the

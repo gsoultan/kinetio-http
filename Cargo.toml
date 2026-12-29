@@ -56,3 +56,7 @@ unimplemented = "deny"
 lto = "fat"
 codegen-units = 1
 panic = "unwind"
+
+# Until kinetio 0.3.6 is out.
+[patch.crates-io]
+kinetio = { git = "https://github.com/gsoultan/kinetio", rev = "aaf618032ed372593f542e61eb35611fd97d7747" }
