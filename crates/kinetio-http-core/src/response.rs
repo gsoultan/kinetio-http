@@ -91,10 +91,15 @@ type Pair = (Cow<'static, str>, Cow<'static, str>);
 /// Header lists kept per thread, and the largest worth keeping.
 const KEEP_LISTS: usize = 256;
 const KEEP_LIST_CAPACITY: usize = 64;
+/// The room in the strings that [`HeaderList::insert_fmt`] formats into.
+/// Those are the ones worth keeping: others were made elsewhere.
+const VALUE_CAPACITY: usize = 128;
 
 thread_local! {
     /// The storage of dropped header lists, for the next ones.
     static LISTS: RefCell<Vec<Vec<Pair>>> = const { RefCell::new(Vec::new()) };
+    /// Dropped header values, for the next ones that are formatted.
+    static VALUES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Response headers. Their storage is reused from a per-thread pool, so
@@ -132,6 +137,28 @@ impl HeaderList {
         }
         self.push((name, value));
         Ok(())
+    }
+
+    /// Append a header whose value is made up as it is sent, such as
+    /// `format_args!("bytes {start}-{end}/{size}")`. Unlike a `String`
+    /// given to [`HeaderList::insert`], it is formatted into memory that
+    /// is used again, so after warmup this does not allocate for a value
+    /// of up to 128 bytes.
+    ///
+    /// # Errors
+    /// As [`HeaderList::insert`].
+    pub fn insert_fmt(
+        &mut self,
+        name: &'static str,
+        value: std::fmt::Arguments<'_>,
+    ) -> Result<(), InvalidHeader> {
+        let mut text = VALUES
+            .try_with(|values| values.try_borrow_mut().ok().and_then(|mut v| v.pop()))
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| String::with_capacity(VALUE_CAPACITY));
+        std::fmt::Write::write_fmt(&mut text, value).map_err(|_| InvalidHeader)?;
+        self.insert(name, text)
     }
 
     fn push(&mut self, pair: Pair) {
@@ -196,7 +223,20 @@ impl Drop for HeaderList {
             return;
         }
         let mut pairs = std::mem::take(&mut self.pairs);
-        pairs.clear();
+        for (_, value) in pairs.drain(..) {
+            if let Cow::Owned(mut value) = value {
+                if value.capacity() == VALUE_CAPACITY {
+                    value.clear();
+                    let _ = VALUES.try_with(|values| {
+                        if let Ok(mut values) = values.try_borrow_mut() {
+                            if values.len() < KEEP_LISTS {
+                                values.push(value);
+                            }
+                        }
+                    });
+                }
+            }
+        }
         let _ = LISTS.try_with(|lists| {
             if let Ok(mut lists) = lists.try_borrow_mut() {
                 if lists.len() < KEEP_LISTS {
@@ -435,6 +475,21 @@ mod tests {
         let next = Response::text("hi");
         assert_eq!(next.headers.pairs.as_ptr(), at);
         assert_eq!(next.headers().len(), 1);
+    }
+
+    #[test]
+    fn formatted_values_reuse_storage() {
+        let mut list = HeaderList::new();
+        list.insert_fmt("content-range", format_args!("bytes {}-{}/{}", 1, 2, 3))
+            .unwrap();
+        assert_eq!(list.get("content-range"), Some("bytes 1-2/3"));
+        let place = list.get("content-range").unwrap().as_ptr();
+        drop(list);
+        let mut list = HeaderList::new();
+        list.insert_fmt("x", format_args!("{}", 4)).unwrap();
+        assert_eq!(list.get("x"), Some("4"));
+        assert_eq!(list.get("x").unwrap().as_ptr(), place);
+        assert!(list.insert_fmt("x", format_args!("a\nb")).is_err());
     }
 
     #[test]

@@ -6,16 +6,18 @@
 
 use std::cell::Cell;
 use std::future::{poll_fn, Future};
+use std::io;
 use std::pin::pin;
 use std::task::Poll;
 use std::time::Duration;
 
+use kinetio::fs::File;
 use kinetio_http_codec::h1::{
     encode_chunk, encode_head, encode_last_chunk, encode_stream_head, encode_upgrade_head,
     BodyFraming, ChunkDecoder, CONTINUE,
 };
-use kinetio_http_core::{HeaderList, Request, StatusCode};
-use kinetio_http_service::stream::{exchange, Transport};
+use kinetio_http_core::{pool, HeaderList, Request, StatusCode};
+use kinetio_http_service::stream::{exchange, FilePart, Transport};
 use kinetio_http_service::Service;
 
 use crate::conn::catch;
@@ -28,6 +30,10 @@ const WINDOW: usize = 64 * 1024;
 
 /// Least free space in the read buffer before a read.
 const MIN_READ: usize = 8 * 1024;
+
+/// A response body up to this size is copied next to the head, to go out
+/// in one write with it.
+const INLINE_BODY: usize = 16 * 1024;
 
 /// Most of a request body read and thrown away after a response that did
 /// not wait for it, and how long that may take. See [`serve`].
@@ -97,6 +103,12 @@ pub(crate) async fn serve<S: Service>(
     }
 
     let (reader, writer, transport) = exchange();
+    if mode.head_only {
+        transport.set_bodyless();
+    }
+    if !stream.is_tls() {
+        transport.accept_files();
+    }
     let mut handler = pin!(catch(service.call_stream(request, reader, writer)));
     let raw = mode.upgrade && framing == BodyFraming::None;
     let discard = Cell::new(false);
@@ -182,6 +194,8 @@ async fn read_body(
     // Thrown away so far, and where it goes on the way.
     let mut discarded = 0usize;
     let mut nowhere = Vec::new();
+    // How much to read at a time: more once a read has filled the buffer.
+    let mut room = MIN_READ;
     loop {
         unread = if discard.get() {
             0
@@ -196,6 +210,16 @@ async fn read_body(
             let mut fill = |into: &mut Vec<u8>| {
                 let before = into.len();
                 outcome = match &mut left {
+                    Left::Bytes(left)
+                        if into.is_empty() && buf.len() <= budget && buf.len() <= *left =>
+                    {
+                        // All of it is body: hand over the buffer itself.
+                        // It is empty afterwards, as if it had been used.
+                        std::mem::swap(into, &mut buf);
+                        buf.clear();
+                        *left -= into.len();
+                        Ok(into.len())
+                    }
                     Left::Bytes(left) => {
                         let n = (*left).min(buf.len()).min(budget);
                         into.extend_from_slice(buf.get(..n).unwrap_or(&[]));
@@ -222,7 +246,7 @@ async fn read_body(
                 return Err(Lost);
             };
             used = n;
-            buf.drain(..used);
+            buf.drain(..used.min(buf.len()));
             unread += delivered;
         }
         let done = match &left {
@@ -250,11 +274,15 @@ async fn read_body(
         }
         // Everything in `buf` has been used, or is the start of a line
         // whose rest is still to come.
-        if buf.capacity() - buf.len() < MIN_READ {
-            buf.reserve(MIN_READ);
+        let wanted = room.saturating_sub(buf.len()).max(MIN_READ);
+        if buf.capacity() - buf.len() < wanted {
+            buf.reserve_exact(wanted);
         }
         let (result, back) = stream.read(buf).await;
         buf = back;
+        if buf.len() == buf.capacity() {
+            room = WINDOW;
+        }
         if matches!((&left, &result), (Left::Raw, Ok(0))) {
             // The client has said all it will; the handler may still
             // have things to send.
@@ -271,7 +299,18 @@ async fn read_body(
 /// Move the response from the handler to the socket. Returns whether the
 /// response ended in a way that leaves the connection usable.
 async fn write_response(stream: &Io, transport: &Transport, mode: Mode) -> Result<bool, Lost> {
-    let mut out = Vec::with_capacity(1024);
+    let mut out = pool::take();
+    let result = write_response_through(&mut out, stream, transport, mode).await;
+    pool::give(out);
+    result
+}
+
+async fn write_response_through(
+    out: &mut Vec<u8>,
+    stream: &Io,
+    transport: &Transport,
+    mode: Mode,
+) -> Result<bool, Lost> {
     let mut head_sent = false;
     // Whether body bytes go on the wire, and whether as chunks.
     let (mut body, mut chunked) = (false, false);
@@ -285,14 +324,14 @@ async fn write_response(stream: &Io, transport: &Transport, mode: Mode) -> Resul
             // taken back; cutting it short tells the client it is broken.
             if !head_sent {
                 encode_head(
-                    &mut out,
+                    out,
                     StatusCode::INTERNAL_SERVER_ERROR,
                     &HeaderList::new(),
                     0,
                     false,
                     &crate::date::now(),
                 );
-                let _ = write(stream, &mut out, mode).await;
+                let _ = write(stream, out, mode).await;
             }
             transport.close();
             return Err(Lost);
@@ -304,27 +343,22 @@ async fn write_response(stream: &Io, transport: &Transport, mode: Mode) -> Resul
                 if head.status == StatusCode::SWITCHING_PROTOCOLS {
                     // From here on the bytes are the new protocol's,
                     // until one side closes.
-                    encode_upgrade_head(&mut out, &head.headers, &date);
+                    encode_upgrade_head(out, &head.headers, &date);
                     (body, chunked, delimited) = (true, false, false);
                     finished = head.end;
                 } else if head.end {
-                    encode_head(
-                        &mut out,
-                        head.status,
-                        &head.headers,
-                        0,
-                        mode.keep_alive,
-                        &date,
-                    );
+                    encode_head(out, head.status, &head.headers, 0, mode.keep_alive, &date);
                     finished = true;
                 } else if let Some(length) = transport
-                    .complete_length()
+                    .announced_length()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .or_else(|| transport.complete_length())
                     .filter(|_| !head.status.is_bodyless())
                 {
-                    // The whole response is already here: one write, with
-                    // a length rather than chunks.
+                    // The handler said how long the body is, or all of it
+                    // is already here: a length rather than chunks.
                     encode_head(
-                        &mut out,
+                        out,
                         head.status,
                         &head.headers,
                         length,
@@ -339,7 +373,7 @@ async fn write_response(stream: &Io, transport: &Transport, mode: Mode) -> Resul
                     chunked = mode.chunked || !body;
                     delimited = chunked;
                     encode_stream_head(
-                        &mut out,
+                        out,
                         head.status,
                         &head.headers,
                         chunked,
@@ -350,26 +384,52 @@ async fn write_response(stream: &Io, transport: &Transport, mode: Mode) -> Resul
             }
         }
         if head_sent && !finished {
+            let mut held = false;
             transport.outbound(|data| {
                 if body && chunked {
-                    encode_chunk(&mut out, data);
+                    encode_chunk(out, data);
+                } else if body && out.is_empty() {
+                    // Send the handler's buffer itself.
+                    std::mem::swap(out, data);
+                } else if body && data.len() > INLINE_BODY {
+                    // Likewise, once the head is out of the way.
+                    held = true;
+                    return;
                 } else if body {
                     out.extend_from_slice(data);
                 }
                 data.clear();
             });
+            if held {
+                if !write(stream, out, mode).await {
+                    transport.close();
+                    return Err(Lost);
+                }
+                continue;
+            }
             if let Some(trailers) = transport.take_finish() {
                 if body && chunked {
-                    encode_last_chunk(&mut out, trailers.as_ref());
+                    encode_last_chunk(out, trailers.as_ref());
                 }
                 finished = true;
             }
         }
         if out.is_empty() && !finished {
+            if let Some(part) = transport.take_file() {
+                if body {
+                    if !send_file(stream, transport, part, mode).await {
+                        transport.close();
+                        return Err(Lost);
+                    }
+                } else {
+                    transport.file_sent(Ok(()), 0);
+                }
+                continue;
+            }
             woken().await;
             continue;
         }
-        if !out.is_empty() && !write(stream, &mut out, mode).await {
+        if !out.is_empty() && !write(stream, out, mode).await {
             transport.close();
             return Err(Lost);
         }
@@ -389,4 +449,34 @@ async fn write(stream: &Io, out: &mut Vec<u8>, mode: Mode) -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// Send part of a file and tell the handler how that went. False if the
+/// client will not take it in time.
+async fn send_file(stream: &Io, transport: &Transport, part: FilePart, mode: Mode) -> bool {
+    let (mut file, mut pos, mut len) = (File::from(part.file), part.pos, part.len);
+    while len > 0 {
+        let sending = stream.send_file(file, pos, len);
+        let (result, back) = match kinetio::time::timeout(mode.write_timeout, sending).await {
+            Ok(done) => done,
+            Err(_) => return false,
+        };
+        file = back;
+        match result.map(|sent| sent.min(len)) {
+            Ok(0) => {
+                transport.file_sent(Err(io::ErrorKind::UnexpectedEof.into()), len);
+                return true;
+            }
+            Ok(sent) => {
+                pos += sent;
+                len -= sent;
+            }
+            Err(error) => {
+                transport.file_sent(Err(error), len);
+                return true;
+            }
+        }
+    }
+    transport.file_sent(Ok(()), 0);
+    true
 }

@@ -201,8 +201,11 @@ async fn handle_stream<S: Service>(
     transport: Transport,
     peer: SocketAddr,
 ) {
-    let outcome =
-        crate::conn::catch(service.call_stream(view(&req, &[], peer), body, response)).await;
+    let request = view(&req, &[], peer);
+    if request.method() == Method::Head {
+        transport.set_bodyless();
+    }
+    let outcome = crate::conn::catch(service.call_stream(request, body, response)).await;
     if outcome.is_err() {
         // The response may be half sent; a clean end would pass it off as
         // complete.
