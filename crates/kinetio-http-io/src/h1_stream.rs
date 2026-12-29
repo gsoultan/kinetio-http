@@ -12,6 +12,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use kinetio::fs::File;
+use kinetio::time::timeout;
 use kinetio_http_codec::h1::{
     encode_chunk, encode_head, encode_last_chunk, encode_stream_head, encode_upgrade_head,
     BodyFraming, ChunkDecoder, CONTINUE,
@@ -36,6 +37,9 @@ const MIN_READ: usize = 8 * 1024;
 /// in one write with it.
 const INLINE_BODY: usize = 16 * 1024;
 
+/// Of a large write, the most that the client has to take in one go.
+const PIECE: usize = 64 * 1024;
+
 /// Most of a request body read and thrown away after a response that did
 /// not wait for it, and how long that may take. See [`serve`].
 const MAX_DISCARD: usize = 256 * 1024;
@@ -54,7 +58,7 @@ pub(crate) struct Mode {
     /// client sends after its request is not HTTP, and goes to the handler
     /// as it comes until the client closes.
     pub(crate) upgrade: bool,
-    /// How long one write may take.
+    /// How long the client may take none of what is sent.
     pub(crate) write_timeout: Duration,
 }
 
@@ -113,7 +117,7 @@ pub(crate) async fn serve<S: Service>(
     // middle of the response.
     if expect_continue && framing != BodyFraming::None && rest.is_empty() {
         let write = stream.write_all(CONTINUE);
-        match kinetio::time::timeout(mode.write_timeout, write).await {
+        match timeout(mode.write_timeout, write).await {
             Ok((Ok(()), _)) => {}
             _ => return After::Close,
         }
@@ -196,7 +200,7 @@ pub(crate) async fn serve<S: Service>(
             discard.set(true);
             // Nothing is left for a reader the handler may have kept.
             transport.close();
-            match kinetio::time::timeout(DISCARD_TIMEOUT, inbound).await {
+            match timeout(DISCARD_TIMEOUT, inbound).await {
                 Ok(Ok(rest)) => Ok(rest),
                 _ => return After::Linger,
             }
@@ -498,21 +502,48 @@ async fn write_response_through(
     }
 }
 
-/// Write `out`, giving up on a client that will not take it in time.
+/// Write `out`. The client may take as long as it needs, provided it keeps
+/// taking some.
 async fn write(stream: &Io, out: &mut Vec<u8>, mode: Mode) -> bool {
+    let limit = mode.write_timeout;
     let buf = std::mem::take(out);
-    match kinetio::time::timeout(mode.write_timeout, stream.write_all(buf)).await {
-        Ok((result, back)) => {
-            *out = back;
-            result.is_ok()
-        }
-        Err(_) => false,
+    if buf.len() <= PIECE {
+        let Ok((result, buf)) = timeout(limit, stream.write_all(buf)).await else {
+            return false;
+        };
+        *out = buf;
+        return result.is_ok();
     }
+    #[cfg(feature = "tls")]
+    if let Io::Tls(tls) = stream {
+        for piece in buf.chunks(PIECE) {
+            if !matches!(timeout(limit, tls.write_all(piece)).await, Ok(Ok(()))) {
+                return false;
+            }
+        }
+        *out = buf;
+        return true;
+    }
+    // One write takes as much as the socket has room for. Only what is left
+    // after it is copied, a piece at a time.
+    let Ok((Ok(sent), buf)) = timeout(limit, stream.write(buf)).await else {
+        return false;
+    };
+    let mut piece = pool::take();
+    for part in buf.get(sent..).unwrap_or(&[]).chunks(PIECE) {
+        piece.clear();
+        piece.extend_from_slice(part);
+        match timeout(limit, stream.write_all(piece)).await {
+            Ok((Ok(()), back)) => piece = back,
+            _ => return false,
+        }
+    }
+    pool::give(piece);
+    *out = buf;
+    true
 }
 
-/// Write a buffer that the handler lent. It may be large, so the client gets
-/// more time for it, as much as if it were written in pieces. `out` is empty,
-/// before and after.
+/// Write a buffer that the handler lent. `out` is empty, before and after.
 async fn write_lent(
     stream: &Io,
     out: &mut Vec<u8>,
@@ -529,11 +560,6 @@ async fn write_lent(
         out.clear();
         out.extend_from_slice(b"\r\n");
     }
-    let pieces = u32::try_from(lent.len().div_ceil(WINDOW)).unwrap_or(u32::MAX);
-    let mode = Mode {
-        write_timeout: mode.write_timeout.saturating_mul(pieces),
-        ..mode
-    };
     let sent = write(stream, lent, mode).await && (!chunked || write(stream, out, mode).await);
     out.clear();
     sent
@@ -545,7 +571,7 @@ async fn send_file(stream: &Io, transport: &Transport, part: FilePart, mode: Mod
     let (mut file, mut pos, mut len) = (File::from(part.file), part.pos, part.len);
     while len > 0 {
         let sending = stream.send_file(file, pos, len);
-        let (result, back) = match kinetio::time::timeout(mode.write_timeout, sending).await {
+        let (result, back) = match timeout(mode.write_timeout, sending).await {
             Ok(done) => done,
             Err(_) => return false,
         };
