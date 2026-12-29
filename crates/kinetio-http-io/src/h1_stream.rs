@@ -106,7 +106,7 @@ pub(crate) async fn serve<S: Service>(
     if mode.head_only {
         transport.set_bodyless();
     }
-    if !stream.is_tls() {
+    if stream.takes_files() {
         transport.accept_files();
     }
     let mut handler = pin!(catch(service.call_stream(request, reader, writer)));

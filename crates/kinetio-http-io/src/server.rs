@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use kinetio::net::TcpListener;
 #[cfg(feature = "http3")]
 use kinetio::net::UdpSocket;
+#[cfg(unix)]
+use kinetio::net::UnixListener;
 use kinetio_http_service::Service;
 #[cfg(feature = "tls")]
 use kinetio_http_tls::ServerConfig as TlsConfig;
@@ -259,7 +261,8 @@ impl Server {
                 }
                 _ => None,
             };
-            accept_loop(listener, service, config, tls.clone(), shutdown.clone()).await?;
+            let listener = Listener::Tcp(listener, tls.clone());
+            accept_loop(listener, service, config, shutdown.clone()).await?;
             #[cfg(feature = "http3")]
             match quic {
                 Some(quic) => quic
@@ -331,7 +334,32 @@ pub async fn serve_on<S>(
 where
     S: Service + 'static,
 {
-    accept_loop(listener, Rc::new(service), config, None, shutdown).await
+    let listener = Listener::Tcp(listener, None);
+    accept_loop(listener, Rc::new(service), config, shutdown).await
+}
+
+/// As [`serve_on`], for connections to a Unix socket. Requests that come
+/// this way have no [`peer`](kinetio_http_core::Request::peer).
+///
+/// Cores that share one socket each take a clone of its listener, made
+/// with [`std::os::unix::net::UnixListener::try_clone`]; whichever is free
+/// first accepts a connection. Who may connect is up to the permissions
+/// of the socket's file. Removing that file is up to the caller.
+///
+/// # Errors
+/// Currently never; accept failures are retried after a short pause.
+#[cfg(unix)]
+pub async fn serve_unix_on<S>(
+    listener: UnixListener,
+    service: S,
+    config: Config,
+    shutdown: Option<Shutdown>,
+) -> io::Result<()>
+where
+    S: Service + 'static,
+{
+    let listener = Listener::Unix(listener);
+    accept_loop(listener, Rc::new(service), config, shutdown).await
 }
 
 /// As [`serve_on`], serving TLS 1.3 with `tls`.
@@ -349,14 +377,46 @@ pub async fn serve_tls_on<S>(
 where
     S: Service + 'static,
 {
-    accept_loop(listener, Rc::new(service), config, Some(tls), shutdown).await
+    let listener = Listener::Tcp(listener, Some(tls));
+    accept_loop(listener, Rc::new(service), config, shutdown).await
+}
+
+/// What an accept loop listens on.
+enum Listener {
+    Tcp(TcpListener, Option<Arc<TlsConfig>>),
+    #[cfg(unix)]
+    Unix(UnixListener),
+}
+
+impl Listener {
+    /// The next connection, and where it comes from. `None` in place of
+    /// the connection if it has to be refused.
+    async fn accept(&self) -> io::Result<(Option<Io>, Option<SocketAddr>)> {
+        match self {
+            Listener::Tcp(listener, tls) => {
+                let (stream, peer) = listener.accept().await?;
+                // Responses are written in one piece, so Nagle only adds delay.
+                let _ = stream.set_nodelay(true);
+                let io = match tls {
+                    None => Some(Io::Plain(stream)),
+                    #[cfg(not(feature = "tls"))]
+                    Some(tls) => match **tls {},
+                    // Without random numbers there can be no handshake.
+                    #[cfg(feature = "tls")]
+                    Some(tls) => Io::tls(stream, tls).ok(),
+                };
+                Ok((io, Some(peer)))
+            }
+            #[cfg(unix)]
+            Listener::Unix(listener) => Ok((Some(Io::Unix(listener.accept().await?)), None)),
+        }
+    }
 }
 
 async fn accept_loop<S>(
-    listener: TcpListener,
+    listener: Listener,
     service: Rc<S>,
     config: Config,
-    tls: Option<Arc<TlsConfig>>,
     shutdown: Option<Shutdown>,
 ) -> io::Result<()>
 where
@@ -391,24 +451,10 @@ where
         };
         match accepted {
             None => break,
-            Some(Ok((stream, peer))) => {
-                // Responses are written in one piece, so Nagle only adds delay.
-                let _ = stream.set_nodelay(true);
+            Some(Ok((None, _))) => {}
+            Some(Ok((Some(io), peer))) => {
                 let (service, state) = (service.clone(), state.clone());
-                let tls = tls.clone();
                 drop(kinetio::spawn(async move {
-                    let io = match tls {
-                        None => Io::Plain(stream),
-                        #[cfg(not(feature = "tls"))]
-                        Some(tls) => match *tls {},
-                        #[cfg(feature = "tls")]
-                        Some(tls) => match Io::tls(stream, &tls) {
-                            Ok(io) => io,
-                            // Without random numbers there can be no
-                            // handshake; refuse the connection.
-                            Err(_) => return,
-                        },
-                    };
                     conn::serve(&io, peer, service, config, state).await;
                     io.close().await;
                 }));

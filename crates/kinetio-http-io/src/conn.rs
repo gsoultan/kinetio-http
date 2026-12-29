@@ -197,15 +197,10 @@ impl Wire<'_> {
             }
             return true;
         }
-        #[cfg_attr(not(feature = "tls"), allow(irrefutable_let_patterns))]
-        let Io::Plain(tcp) = stream
-        else {
-            return false;
-        };
         match body {
             Body::Static(mut bytes) => {
                 while !bytes.is_empty() {
-                    match self.timed(tcp.write(bytes)).await {
+                    match self.timed(stream.write(bytes)).await {
                         Some((Ok(n), _)) if n > 0 => bytes = bytes.get(n..).unwrap_or(&[]),
                         _ => return false,
                     }
@@ -215,7 +210,7 @@ impl Wire<'_> {
             Body::Owned(bytes) => {
                 // One write takes as much as the socket has room for. Only
                 // what is left after it is copied, a piece at a time.
-                let Some((Ok(n), bytes)) = self.timed(tcp.write(bytes)).await else {
+                let Some((Ok(n), bytes)) = self.timed(stream.write(bytes)).await else {
                     return false;
                 };
                 for piece in bytes.get(n..).unwrap_or(&[]).chunks(MAX_PENDING) {
@@ -279,7 +274,7 @@ impl Input {
         head: &Head,
         index: &'a [HeaderIndex; MAX_HEADERS],
         body: (usize, usize),
-        peer: SocketAddr,
+        peer: Option<SocketAddr>,
     ) -> Option<Request<'a>> {
         let unread = self.unread();
         let target = unread
@@ -290,7 +285,7 @@ impl Input {
             index.get(..head.header_count)?,
         );
         let body = unread.get(body.0..body.1)?;
-        Some(Request::new(head.method, target, head.version, headers, body).with_peer(Some(peer)))
+        Some(Request::new(head.method, target, head.version, headers, body).with_peer(peer))
     }
 }
 
@@ -487,7 +482,7 @@ impl Conn<'_> {
         service: &S,
         head: &Head,
         index: &[HeaderIndex; MAX_HEADERS],
-        peer: SocketAddr,
+        peer: Option<SocketAddr>,
     ) -> bool {
         if !self.wire.flush().await {
             return false;
@@ -567,7 +562,7 @@ async fn finish<F: Future>(mut handler: Pin<&mut F>, wire: &mut Wire<'_>) -> Opt
 /// Serve one connection until it closes.
 pub(crate) async fn serve<S: Service + 'static>(
     stream: &Io,
-    peer: SocketAddr,
+    peer: Option<SocketAddr>,
     service: Rc<S>,
     config: Config,
     state: Rc<CoreState>,

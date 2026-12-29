@@ -1,10 +1,12 @@
-//! The byte stream under a connection: TCP, or TLS over TCP.
+//! The byte stream under a connection: TCP, TLS over TCP, or a Unix socket.
 
 use std::io;
 
 use kinetio::buf::IoBuf;
 use kinetio::fs::File;
 use kinetio::net::TcpStream;
+#[cfg(unix)]
+use kinetio::net::UnixStream;
 
 #[cfg(feature = "tls")]
 pub(crate) use crate::tls_stream::TlsStream;
@@ -13,6 +15,8 @@ pub(crate) use crate::tls_stream::TlsStream;
 /// task can do both at once, as HTTP/2 does.
 pub(crate) enum Io {
     Plain(TcpStream),
+    #[cfg(unix)]
+    Unix(UnixStream),
     #[cfg(feature = "tls")]
     Tls(Box<TlsStream>),
 }
@@ -23,6 +27,8 @@ impl Io {
     pub(crate) async fn read(&self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
         match self {
             Io::Plain(tcp) => tcp.read(buf).await,
+            #[cfg(unix)]
+            Io::Unix(unix) => unix.read(buf).await,
             #[cfg(feature = "tls")]
             Io::Tls(tls) => tls.read(buf).await,
         }
@@ -35,6 +41,8 @@ impl Io {
     {
         match self {
             Io::Plain(tcp) => tcp.write_all(buf).await,
+            #[cfg(unix)]
+            Io::Unix(unix) => unix.write_all(buf).await,
             #[cfg(feature = "tls")]
             Io::Tls(tls) => {
                 let result = tls.write_all(buf.as_ref()).await;
@@ -43,8 +51,26 @@ impl Io {
         }
     }
 
-    /// Send part of `file`, as [`TcpStream::send_file`] does. TLS has to
-    /// encrypt it, so it cannot.
+    /// Write some of `buf`, as much as one write takes.
+    pub(crate) async fn write<B>(&self, buf: B) -> (io::Result<usize>, B)
+    where
+        B: IoBuf + AsRef<[u8]>,
+    {
+        match self {
+            Io::Plain(tcp) => tcp.write(buf).await,
+            #[cfg(unix)]
+            Io::Unix(unix) => unix.write(buf).await,
+            #[cfg(feature = "tls")]
+            Io::Tls(tls) => {
+                let len = buf.as_ref().len();
+                let result = tls.write_all(buf.as_ref()).await;
+                (result.map(|()| len), buf)
+            }
+        }
+    }
+
+    /// Send part of `file`, as [`TcpStream::send_file`] does. Only for
+    /// streams that [take files](Io::takes_files).
     pub(crate) async fn send_file(
         &self,
         file: File,
@@ -53,8 +79,8 @@ impl Io {
     ) -> (io::Result<u64>, File) {
         match self {
             Io::Plain(tcp) => tcp.send_file(file, pos, len).await,
-            #[cfg(feature = "tls")]
-            Io::Tls(_) => (Err(io::ErrorKind::Unsupported.into()), file),
+            #[cfg(any(unix, feature = "tls"))]
+            _ => (Err(io::ErrorKind::Unsupported.into()), file),
         }
     }
 
@@ -64,6 +90,8 @@ impl Io {
     pub(crate) async fn close(&self) {
         match self {
             Io::Plain(_) => {}
+            #[cfg(unix)]
+            Io::Unix(_) => {}
             #[cfg(feature = "tls")]
             Io::Tls(tls) => tls.close().await,
         }
@@ -71,6 +99,18 @@ impl Io {
 
     /// Whether the stream is encrypted.
     pub(crate) fn is_tls(&self) -> bool {
-        !matches!(self, Io::Plain(_))
+        match self {
+            Io::Plain(_) => false,
+            #[cfg(unix)]
+            Io::Unix(_) => false,
+            #[cfg(feature = "tls")]
+            Io::Tls(_) => true,
+        }
+    }
+
+    /// Whether [`Io::send_file`] works. TLS has to encrypt what it sends,
+    /// and kinetio has no such call for Unix sockets.
+    pub(crate) fn takes_files(&self) -> bool {
+        matches!(self, Io::Plain(_))
     }
 }

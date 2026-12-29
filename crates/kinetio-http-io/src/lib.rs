@@ -34,6 +34,8 @@ pub use layer::{Timeout, TimeoutService};
 pub use proxy::{Proxies, Proxy};
 #[cfg(feature = "tls")]
 pub use server::serve_tls_on;
+#[cfg(unix)]
+pub use server::serve_unix_on;
 pub use server::{serve_on, Config, Server, Shutdown};
 pub use tls::ClientConfig;
 pub use write_file::write_file;

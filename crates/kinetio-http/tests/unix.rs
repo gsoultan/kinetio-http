@@ -1,0 +1,271 @@
+//! Serving on a Unix socket, and `ClientConn` over one.
+
+#![cfg(unix)]
+#![allow(
+    unsafe_code,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use kinetio::fs::File;
+use kinetio_http::client::{ClientConn, ClientError};
+use kinetio_http::stream::{write_file, BodyReader, ResponseWriter};
+use kinetio_http::{
+    serve_unix_on, Config, HeaderList, Request, Response, Service, Shutdown, StatusCode,
+};
+
+thread_local! {
+    static TRACKED: Cell<bool> = const { Cell::new(false) };
+}
+
+static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+
+struct Counting;
+
+// SAFETY: defers to the system allocator; the counter has no effect on
+// the memory returned.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if TRACKED.try_with(Cell::get).unwrap_or(false) {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
+        // SAFETY: same contract as the caller's.
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: same contract as the caller's.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if TRACKED.try_with(Cell::get).unwrap_or(false) {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
+        // SAFETY: same contract as the caller's.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+const LARGE: usize = 3 << 20;
+const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Answers whole requests with who asked, or with a large body, and
+/// streamed ones with the body they came with, or with a file.
+struct App {
+    core: usize,
+    served: [&'static AtomicUsize; 2],
+    file: PathBuf,
+    buffer: Cell<Vec<u8>>,
+}
+
+impl Service for App {
+    async fn call(&self, req: Request<'_>) -> Response {
+        self.served[self.core].fetch_add(1, Ordering::Relaxed);
+        match req.path() {
+            "/large" => Response::new(StatusCode::OK).body(vec![b'x'; LARGE]),
+            _ => Response::text(match req.peer() {
+                None => "nobody",
+                Some(_) => "somebody",
+            }),
+        }
+    }
+
+    fn is_stream(&self, req: &Request<'_>) -> bool {
+        req.path().starts_with("/stream/")
+    }
+
+    async fn call_stream(
+        &self,
+        req: Request<'_>,
+        mut body: BodyReader,
+        mut response: ResponseWriter,
+    ) {
+        response.send_head(StatusCode::OK, HeaderList::new());
+        if req.path() == "/stream/file" {
+            let file = File::open(&self.file).await.unwrap();
+            write_file(&mut response, file, 0, LARGE as u64)
+                .await
+                .unwrap();
+        } else {
+            let mut all = self.buffer.take();
+            all.clear();
+            while body.read(&mut all).await.unwrap() > 0 {}
+            response.write(&all).await.unwrap();
+            self.buffer.set(all);
+        }
+        response.finish(None);
+    }
+}
+
+struct Server {
+    path: PathBuf,
+    shutdown: Shutdown,
+    threads: Vec<JoinHandle<()>>,
+    served: [&'static AtomicUsize; 2],
+}
+
+impl Server {
+    /// A server on `cores` threads that share one socket.
+    fn start(cores: usize) -> Server {
+        Server::start_tracked(cores, false)
+    }
+
+    /// As `start`; `tracked` says whether its allocations count.
+    fn start_tracked(cores: usize, tracked: bool) -> Server {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("kinetio-http-{}-{n}.sock", std::process::id()));
+        let file = path.with_extension("file");
+        std::fs::write(&file, vec![b'f'; LARGE]).unwrap();
+        let listener = UnixListener::bind(&path).unwrap();
+        let shutdown = Shutdown::new();
+        let served = [(); 2].map(|()| &*Box::leak(Box::new(AtomicUsize::new(0))));
+        let threads = (0..cores)
+            .map(|core| {
+                let listener = listener.try_clone().unwrap();
+                let (shutdown, file) = (shutdown.clone(), file.clone());
+                std::thread::spawn(move || {
+                    TRACKED.with(|t| t.set(tracked));
+                    let app = App {
+                        core,
+                        served,
+                        file,
+                        buffer: Cell::default(),
+                    };
+                    kinetio::Runtime::new()
+                        .unwrap()
+                        .block_on(serve_unix_on(
+                            listener.into(),
+                            app,
+                            Config::default(),
+                            Some(shutdown),
+                        ))
+                        .unwrap();
+                })
+            })
+            .collect();
+        Server {
+            path,
+            shutdown,
+            threads,
+            served,
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.shutdown.shutdown();
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(self.path.with_extension("file"));
+    }
+}
+
+async fn get(conn: &mut ClientConn, path: &str) -> u16 {
+    let mut request = format!("GET {path} HTTP/1.1\r\nhost: t\r\n\r\n").into_bytes();
+    let response = conn.round_trip(&mut request, false, usize::MAX, |_, _| {});
+    response.await.unwrap().status.as_u16()
+}
+
+#[test]
+fn whole_and_streamed_exchanges() {
+    let server = Server::start(1);
+    kinetio::Runtime::new().unwrap().block_on(async {
+        let mut conn = ClientConn::connect_unix(&server.path, TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(get(&mut conn, "/").await, 200);
+        assert_eq!(conn.body(), b"nobody");
+        assert_eq!(get(&mut conn, "/large").await, 200);
+        assert!(conn.body() == vec![b'x'; LARGE]);
+        assert_eq!(get(&mut conn, "/stream/file").await, 200);
+        assert!(conn.body() == vec![b'f'; LARGE]);
+
+        // A body larger than the socket and every buffer on the way.
+        let mut head =
+            b"POST /stream/echo HTTP/1.1\r\nhost: t\r\ntransfer-encoding: chunked\r\n\r\n".to_vec();
+        let sent: Vec<u8> = (0..200_000u32).flat_map(u32::to_le_bytes).collect();
+        conn.send_head(&mut head, None).await.unwrap();
+        for piece in sent.chunks(20_000) {
+            conn.send_body(&mut piece.to_vec()).await.unwrap();
+        }
+        assert_eq!(conn.respond(|_, _| {}).await.unwrap().status.as_u16(), 200);
+        let mut back = Vec::new();
+        while conn.read_body(&mut back).await.unwrap() > 0 {}
+        assert!(back == sent);
+        assert!(conn.is_reusable());
+    });
+}
+
+#[test]
+fn cores_share_one_socket() {
+    let server = Server::start(2);
+    kinetio::Runtime::new().unwrap().block_on(async {
+        for _ in 0..2000 {
+            let mut conn = ClientConn::connect_unix(&server.path, TIMEOUT)
+                .await
+                .unwrap();
+            assert_eq!(get(&mut conn, "/").await, 200);
+            if server.served.iter().all(|n| n.load(Ordering::Relaxed) > 0) {
+                return;
+            }
+        }
+        panic!("one core got every connection");
+    });
+}
+
+#[test]
+fn nobody_listens() {
+    kinetio::Runtime::new().unwrap().block_on(async {
+        let path = std::env::temp_dir().join("kinetio-http-no-such.sock");
+        let error = ClientConn::connect_unix(path, TIMEOUT).await.unwrap_err();
+        assert!(matches!(error, ClientError::Connect(_)), "{error}");
+        // Longer than a socket's address can be.
+        let error = ClientConn::connect_unix("x".repeat(200), TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ClientError::Connect(_)), "{error}");
+    });
+}
+
+#[test]
+fn a_warm_connection_does_not_allocate() {
+    let server = Server::start_tracked(1, true);
+    kinetio::Runtime::new().unwrap().block_on(async {
+        let mut conn = ClientConn::connect_unix(&server.path, TIMEOUT)
+            .await
+            .unwrap();
+        let mut request =
+            b"POST /stream/echo HTTP/1.1\r\nhost: t\r\ncontent-length: 5\r\n\r\nhello".to_vec();
+        let mut round = async |n: usize| {
+            for _ in 0..n {
+                let reply = conn
+                    .round_trip(&mut request, false, 100, |_, _| {})
+                    .await
+                    .unwrap();
+                assert_eq!((reply.status.as_u16(), conn.body()), (200, &b"hello"[..]));
+            }
+        };
+        round(100).await;
+        let before = ALLOCATIONS.load(Ordering::Relaxed);
+        round(500).await;
+        assert!(before > 0);
+        assert_eq!(ALLOCATIONS.load(Ordering::Relaxed) - before, 0);
+    });
+}

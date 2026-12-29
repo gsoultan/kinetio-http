@@ -59,6 +59,8 @@ pub use kinetio_http_core::{
 pub use kinetio_http_io::serve_h3_on;
 #[cfg(feature = "tls")]
 pub use kinetio_http_io::serve_tls_on;
+#[cfg(unix)]
+pub use kinetio_http_io::serve_unix_on;
 pub use kinetio_http_io::{serve_on, Config, Server, Shutdown};
 pub use router::{routing, MethodRouter, RouteError, Router};
 
