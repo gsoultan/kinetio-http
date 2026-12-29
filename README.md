@@ -136,9 +136,13 @@ let app = Routes::new().add_service(Greeter).fallback(router);
 Unary, server streaming, client streaming and bidirectional calls are
 supported, as is the standard `grpc.health.v1.Health` service
 (`kinetio_http::grpc::Health`). A `grpc-timeout` deadline or a reset from the
-caller drops the handler. Messages compressed with gzip are accepted,
-and `Routes::send_gzip(true)` compresses responses for callers that
-accept gzip; the message size limit applies after decompression. The
+caller drops the handler. A caller that goes silent can be given up on too:
+`Routes::read_timeout` says how long a request may bring no bytes at all,
+and `Streaming::set_read_timeout` says it for a single stream. The time
+counts from the last byte and not from the last message, so a large message
+may take as long as it needs over a slow line. Messages compressed with gzip
+are accepted, and `Routes::send_gzip(true)` compresses responses for callers
+that accept gzip; the message size limit applies after decompression. The
 memory that a message's lists and maps take is bounded as well, since an
 empty element is two bytes in the message but a whole struct in memory:
 to 16 MiB plus 64 times the size of the message, or to what
@@ -150,8 +154,9 @@ kinetio-http server.
 `kinetio_http::grpc::Channel` is a gRPC client on kinetio-http's own HTTP/2 client:
 one connection per channel, shared by any number of calls at once, made
 again if it is lost. It does all four call shapes, deadlines
-(`with_timeout`, sent as `grpc-timeout`), metadata, gzip both ways and
-TLS with `h2` chosen by ALPN.
+(`with_timeout`, sent as `grpc-timeout`), a limit on how long the server may
+be silent (`with_read_timeout`), metadata, gzip both ways and TLS with `h2`
+chosen by ALPN.
 
 ```rust
 let channel = Channel::connect("http://127.0.0.1:50051").await?;

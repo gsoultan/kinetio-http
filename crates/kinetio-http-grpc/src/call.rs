@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::marker::PhantomData;
+use std::time::Duration;
 
 use kinetio_http_compress::{Deflater, InflateError};
 use kinetio_http_core::{pool, HeaderList, Headers, Queue, Request, StatusCode};
@@ -9,6 +10,7 @@ use kinetio_http_protobuf::{json, DecodeError, Message, Reader};
 use kinetio_http_service::{BodyReader, ResponseWriter};
 
 use crate::context::{Context, ResponseMetadata};
+use crate::silence::Silence;
 use crate::Status;
 
 /// Length of the prefix before every message: a compression flag and a
@@ -515,6 +517,8 @@ pub(crate) struct Inbound {
     /// The most memory a message's lists and maps may take, if the service
     /// says so itself.
     pub(crate) memory: Option<usize>,
+    /// How long the caller may send nothing while a message is awaited.
+    pub(crate) read_timeout: Option<Duration>,
     pub(crate) encoding: Encoding,
     pub(crate) format: Format,
     /// gRPC-Web text: the body is base64.
@@ -593,6 +597,7 @@ pub struct Streaming<T> {
     plain: Vec<u8>,
     /// For gRPC-Web text: base64 read but not yet decoded.
     text: Option<Vec<u8>>,
+    silence: Silence,
     _message: PhantomData<fn() -> T>,
 }
 
@@ -619,8 +624,25 @@ impl<T: Message> Streaming<T> {
             taken: false,
             plain: Vec::new(),
             text: inbound.text.then(Vec::new),
+            silence: Silence::new(inbound.read_timeout),
             _message: PhantomData,
         }
+    }
+
+    /// Give up on a caller that sends nothing at all for this long while
+    /// [`message`](Self::message) waits for it: the wait then ends with
+    /// `DEADLINE_EXCEEDED`. `None` waits for as long as the call lives, which
+    /// is what happens unless [`Routes::read_timeout`](crate::Routes::read_timeout)
+    /// says otherwise.
+    ///
+    /// Every byte counts, not only a whole message. A large one over a slow
+    /// line may take many times as long, and yet a caller that has gone
+    /// silent is noticed, between two messages or in the middle of one. A
+    /// time limit around `message` cannot tell the two apart. The time
+    /// between two waits does not count, and a wait that is given up goes
+    /// on with the next.
+    pub fn set_read_timeout(&mut self, limit: Option<Duration>) {
+        self.silence = Silence::new(limit);
     }
 
     /// A Connect unary request: the whole body, which is one message.
@@ -628,7 +650,6 @@ impl<T: Message> Streaming<T> {
         if self.taken {
             return Ok(None);
         }
-        self.taken = true;
         let max = self.inbound.max;
         let too_large =
             || Status::resource_exhausted(format!("the request is over the limit of {max} bytes"));
@@ -636,12 +657,14 @@ impl<T: Message> Streaming<T> {
             if self.queue.len() > max {
                 return Err(too_large());
             }
-            match self.body.read(self.queue.back()).await {
+            let read = self.body.read(self.queue.back());
+            match self.silence.until(read).await? {
                 Ok(0) => self.ended = true,
                 Ok(_) => {}
                 Err(_) => return Err(Status::cancelled("the stream was reset")),
             }
         }
+        self.taken = true;
         let body = std::mem::take(&mut self.queue).into_buffer();
         if body.len() > max {
             return Err(too_large());
@@ -666,7 +689,8 @@ impl<T: Message> Streaming<T> {
     ///
     /// # Errors
     /// If the message is malformed or larger than the limit (before or
-    /// after decompression), or the caller went away.
+    /// after decompression), or the caller went away or has been silent for
+    /// [too long](Self::set_read_timeout).
     pub async fn message(&mut self) -> Result<Option<T>, Status> {
         if self.inbound.bare {
             return self.bare().await;
@@ -692,7 +716,7 @@ impl<T: Message> Streaming<T> {
                 };
             }
             let into = self.text.as_mut().unwrap_or_else(|| self.queue.back());
-            match self.body.read(into).await {
+            match self.silence.until(self.body.read(into)).await? {
                 Ok(0) => self.ended = true,
                 Ok(_) => {}
                 Err(_) => return Err(Status::cancelled("the stream was reset")),
@@ -896,6 +920,7 @@ mod tests {
             let inbound = Inbound {
                 max: 2 * LARGE,
                 memory: None,
+                read_timeout: None,
                 encoding: Encoding::Identity,
                 format: Format::Proto,
                 text,

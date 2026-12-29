@@ -352,8 +352,11 @@ impl GrpcService for Talk {
                 })
                 .await
             }
-            "Echo" => {
+            "Echo" | "Timed" => {
                 call.bidi(async |requests, sink| {
+                    if method == "Timed" {
+                        requests.set_read_timeout(Some(PATIENCE));
+                    }
                     while let Some(message) = requests.message().await? {
                         let message: Text = message;
                         sink.send(&message).await?;
@@ -745,7 +748,8 @@ fn sockets_and_events_leave_no_room_behind() {
 }
 
 /// Once the buffers have grown to what the messages need, all the memory
-/// that is asked for is that of the messages' own texts.
+/// that is asked for is that of the messages' own texts, also when a stream
+/// has a limit on how long it may be silent.
 #[test]
 fn ordinary_messages_find_their_buffers_ready() {
     const ROUNDS: u64 = 100;
@@ -763,21 +767,23 @@ fn ordinary_messages_find_their_buffers_ready() {
         let channel = Channel::connect(&format!("http://{}", server.addr))
             .await
             .unwrap();
-        let mut call = channel.call::<Text, Text>("/test.Talk/Echo").await.unwrap();
-        // Longer ones make the connection's own buffer grow, which it does
-        // not keep: it has no more than 64 KiB when it is idle.
-        for len in [100, 10_000, 30_000] {
-            let message = Text::long(len);
-            let mut before = 0;
-            for turn in 0..2 * ROUNDS {
-                if turn == ROUNDS {
-                    before = meter.calls();
+        for path in ["/test.Talk/Echo", "/test.Talk/Timed"] {
+            let mut call = channel.call::<Text, Text>(path).await.unwrap();
+            // Longer ones make the connection's own buffer grow, which it
+            // does not keep: it has no more than 64 KiB when it is idle.
+            for len in [100, 10_000, 30_000] {
+                let message = Text::long(len);
+                let mut before = 0;
+                for turn in 0..2 * ROUNDS {
+                    if turn == ROUNDS {
+                        before = meter.calls();
+                    }
+                    call.send(&message).await.unwrap();
+                    let answer = call.message().await.unwrap().unwrap();
+                    assert_eq!(answer.text.len(), len);
                 }
-                call.send(&message).await.unwrap();
-                let answer = call.message().await.unwrap().unwrap();
-                assert_eq!(answer.text.len(), len);
+                check(before, len);
             }
-            check(before, len);
         }
 
         let mut client = Raw::open(

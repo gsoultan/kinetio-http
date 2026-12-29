@@ -11,6 +11,7 @@ use kinetio_http_io::{ClientConfig, ClientError, Http2Client, Http2Stream};
 use kinetio_http_protobuf::Message;
 
 use crate::call::{frame_message, next_message, Encoding, ACCEPT_ENCODING};
+use crate::silence::Silence;
 use crate::status::format_timeout;
 use crate::{Code, Status};
 
@@ -57,6 +58,7 @@ pub struct Channel {
     conn: Rc<Connection>,
     metadata: HeaderList,
     timeout: Option<Duration>,
+    read_timeout: Option<Duration>,
     send_gzip: bool,
     max_message: usize,
 }
@@ -135,6 +137,7 @@ impl Channel {
             }),
             metadata: HeaderList::new(),
             timeout: None,
+            read_timeout: None,
             send_gzip: false,
             max_message: MAX_MESSAGE,
         }
@@ -162,6 +165,20 @@ impl Channel {
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Channel {
         self.timeout = Some(timeout);
+        self
+    }
+
+    /// Give up on a call when the server sends nothing at all for this long
+    /// while the call waits for its headers or for a response: the wait then
+    /// ends with `DEADLINE_EXCEEDED`. Off by default.
+    ///
+    /// The time starts anew with every byte. So a response of any size may
+    /// take as long as it needs, even over a slow line, and yet a server that
+    /// has gone silent is noticed. The time it takes the server to come up
+    /// with an answer counts too.
+    #[must_use]
+    pub fn with_read_timeout(mut self, limit: Duration) -> Channel {
+        self.read_timeout = Some(limit);
         self
     }
 
@@ -239,6 +256,7 @@ impl Channel {
             head: None,
             encoding: Encoding::Identity,
             queue: Queue::default(),
+            silence: Silence::new(self.read_timeout),
             body_done: false,
             status: None,
             _types: PhantomData,
@@ -311,6 +329,7 @@ pub struct ClientCall<Req, Res> {
     encoding: Encoding,
     /// What has arrived and not been decoded yet.
     queue: Queue,
+    silence: Silence,
     body_done: bool,
     /// How the call ended, once it has.
     status: Option<Status>,
@@ -383,7 +402,8 @@ impl<Req: Message, Res: Message> ClientCall<Req, Res> {
     /// with OK.
     ///
     /// # Errors
-    /// The status the call ended with, if not OK; or the deadline passed.
+    /// The status the call ended with, if not OK; or the deadline passed, or
+    /// the server was silent for [too long](Channel::with_read_timeout).
     pub async fn message(&mut self) -> Result<Option<Res>, Status> {
         let deadline = self.deadline;
         let result = within(deadline, self.next()).await;
@@ -435,9 +455,9 @@ impl<Req: Message, Res: Message> ClientCall<Req, Res> {
             return Ok(());
         }
         let (status, headers) = self
-            .stream
-            .response()
-            .await
+            .silence
+            .until(self.stream.response())
+            .await?
             .map_err(|error| transport_status(&error))?;
         if status != StatusCode::OK {
             let status = http_status(status);
@@ -504,7 +524,8 @@ impl<Req: Message, Res: Message> ClientCall<Req, Res> {
 
     /// Wait for more of the response, or its end.
     async fn read_more(&mut self) -> Result<(), Status> {
-        let read = self.stream.read(self.queue.back()).await;
+        let read = self.stream.read(self.queue.back());
+        let read = self.silence.until(read).await?;
         self.body_done = read.map_err(|error| transport_status(&error))? == 0;
         Ok(())
     }
