@@ -22,6 +22,7 @@ use kinetio_http_service::Service;
 
 use crate::conn::catch;
 use crate::io::Io;
+use crate::reader::Reader;
 
 /// Request body bytes handed to the handler and not yet read by it. No
 /// more are taken from the socket beyond this, which is what holds a fast
@@ -83,8 +84,13 @@ async fn woken() {
 /// would make the kernel reset the connection when the rest arrives, and
 /// the reset can destroy the response before the client has read it. So
 /// what is left of a body is read first, within limits.
+///
+/// If the client leaves before the handler has ended its response, the
+/// handler is dropped. That shows while the body is read, and after it by
+/// the [watch](crate::reader). It does not show while the handler leaves
+/// more than [`WINDOW`] of the body unread, for then nothing is read.
 pub(crate) async fn serve<S: Service>(
-    stream: &Io,
+    reader: &Reader<'_>,
     service: &S,
     request: Request<'_>,
     framing: BodyFraming,
@@ -92,6 +98,7 @@ pub(crate) async fn serve<S: Service>(
     rest: Vec<u8>,
     mode: Mode,
 ) -> Option<Vec<u8>> {
+    let stream = reader.stream;
     // Written before anything else can be, so that it cannot land in the
     // middle of the response.
     if expect_continue && framing != BodyFraming::None && rest.is_empty() {
@@ -102,24 +109,28 @@ pub(crate) async fn serve<S: Service>(
             .ok()?;
     }
 
-    let (reader, writer, transport) = exchange();
+    let (body, writer, transport) = exchange();
     if mode.head_only {
         transport.set_bodyless();
     }
     if !stream.is_tls() {
         transport.accept_files();
     }
-    let mut handler = pin!(catch(service.call_stream(request, reader, writer)));
+    let mut handler = pin!(catch(service.call_stream(request, body, writer)));
     let raw = mode.upgrade && framing == BodyFraming::None;
     let discard = Cell::new(false);
-    let mut inbound = pin!(read_body(stream, &transport, &discard, framing, raw, rest));
-    let mut outbound = pin!(write_response(stream, &transport, mode));
+    let switched = Cell::new(false);
+    let mut inbound = pin!(read_body(
+        reader, &transport, &discard, &switched, framing, raw, rest
+    ));
+    let mut outbound = pin!(write_response(stream, &transport, &switched, mode));
     let mut handler_done = false;
     let mut received = None;
     let mut sent = None;
 
     let reusable = poll_fn(|cx| {
         transport.set_waker(Some(cx.waker().clone()));
+        let complete = received.is_some();
         if !handler_done {
             if let Poll::Ready(result) = handler.as_mut().poll(cx) {
                 handler_done = true;
@@ -131,6 +142,11 @@ pub(crate) async fn serve<S: Service>(
         if received.is_none() {
             if let Poll::Ready(result) = inbound.as_mut().poll(cx) {
                 received = Some(result);
+                if !handler_done {
+                    // It first gets to answer what is now complete: a
+                    // client may well have finished sending by that time.
+                    cx.waker().wake_by_ref();
+                }
             }
         }
         if sent.is_none() {
@@ -143,6 +159,10 @@ pub(crate) async fn serve<S: Service>(
             // its client has gone.
             (Some(Err(Lost)), _) | (_, Some(Err(Lost))) => Poll::Ready(None),
             (Some(Ok(reusable)), _) if handler_done => Poll::Ready(Some(*reusable)),
+            _ if complete && !raw && !transport.is_ended() && reader.client_has_gone() => {
+                transport.close();
+                Poll::Ready(None)
+            }
             _ => Poll::Pending,
         }
     })
@@ -170,9 +190,10 @@ pub(crate) async fn serve<S: Service>(
 /// Move the request body from the socket to the handler, or nowhere once
 /// `discard` is set. Returns the bytes that followed it.
 async fn read_body(
-    stream: &Io,
+    reader: &Reader<'_>,
     transport: &Transport,
     discard: &Cell<bool>,
+    switched: &Cell<bool>,
     framing: BodyFraming,
     raw: bool,
     mut buf: Vec<u8>,
@@ -278,12 +299,13 @@ async fn read_body(
         if buf.capacity() - buf.len() < wanted {
             buf.reserve_exact(wanted);
         }
-        let (result, back) = stream.read(buf).await;
+        let (result, back) = reader.read(buf).await;
         buf = back;
         if buf.len() == buf.capacity() {
             room = WINDOW;
         }
-        if matches!((&left, &result), (Left::Raw, Ok(0))) {
+        let answered = switched.get() || transport.is_ended();
+        if answered && matches!((&left, &result), (Left::Raw, Ok(0))) {
             // The client has said all it will; the handler may still
             // have things to send.
             transport.end();
@@ -297,10 +319,16 @@ async fn read_body(
 }
 
 /// Move the response from the handler to the socket. Returns whether the
-/// response ended in a way that leaves the connection usable.
-async fn write_response(stream: &Io, transport: &Transport, mode: Mode) -> Result<bool, Lost> {
+/// response ended in a way that leaves the connection usable. `switched`
+/// is set if it switches protocols.
+async fn write_response(
+    stream: &Io,
+    transport: &Transport,
+    switched: &Cell<bool>,
+    mode: Mode,
+) -> Result<bool, Lost> {
     let mut out = pool::take();
-    let result = write_response_through(&mut out, stream, transport, mode).await;
+    let result = write_response_through(&mut out, stream, transport, switched, mode).await;
     pool::give(out);
     result
 }
@@ -309,6 +337,7 @@ async fn write_response_through(
     out: &mut Vec<u8>,
     stream: &Io,
     transport: &Transport,
+    switched: &Cell<bool>,
     mode: Mode,
 ) -> Result<bool, Lost> {
     let mut head_sent = false;
@@ -343,6 +372,7 @@ async fn write_response_through(
                 if head.status == StatusCode::SWITCHING_PROTOCOLS {
                     // From here on the bytes are the new protocol's,
                     // until one side closes.
+                    switched.set(true);
                     encode_upgrade_head(out, &head.headers, &date);
                     (body, chunked, delimited) = (true, false, false);
                     finished = head.end;

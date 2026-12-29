@@ -659,6 +659,14 @@ impl Transport {
         matches!(state.finish, Some(None)).then_some(state.outbound.len())
     }
 
+    /// Whether the handler has ended the response, of which some may still
+    /// be waiting here. Until then a client that leaves makes the handler's
+    /// work pointless; from then on it does not matter to the handler.
+    #[must_use]
+    pub fn is_ended(&self) -> bool {
+        self.state.borrow().done
+    }
+
     /// Whether the handler is done with the response and the transport
     /// has taken all of it.
     #[must_use]

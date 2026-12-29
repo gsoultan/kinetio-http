@@ -24,6 +24,7 @@ use kinetio_http_service::Service;
 
 use crate::h1_stream::Mode;
 use crate::io::Io;
+use crate::reader::Reader;
 use crate::server::{Config, CoreState};
 
 /// Bodies up to this size are copied next to the head and sent in one write.
@@ -296,6 +297,7 @@ impl Input {
 
 struct Conn<'a> {
     wire: Wire<'a>,
+    reader: &'a Reader<'a>,
     input: Input,
     config: Config,
     limits: Limits,
@@ -329,7 +331,7 @@ impl Conn<'_> {
         let mut write = pin!(stream.write_all(out));
         // On timeout the read is cancelled and kinetio frees the buffer once
         // the kernel lets go of it; the connection is closed either way.
-        let mut read = pin!(stream.read(buf));
+        let mut read = pin!(self.reader.read(buf));
         let mut received = None;
         let (result, buf) = poll_fn(|cx| {
             if writing {
@@ -512,7 +514,7 @@ impl Conn<'_> {
             ..mode
         };
         let rest = crate::h1_stream::serve(
-            self.wire.stream,
+            self.reader,
             service,
             request,
             head.framing,
@@ -535,8 +537,13 @@ impl Conn<'_> {
 }
 
 /// Run a handler that did not answer at once, sending the responses held
-/// back for the requests before it meanwhile. `None` if that failed.
-async fn finish<F: Future>(mut handler: Pin<&mut F>, wire: &mut Wire<'_>) -> Option<F::Output> {
+/// back for the requests before it meanwhile. `None` if that failed, or if
+/// the client has gone.
+async fn finish<F: Future>(
+    mut handler: Pin<&mut F>,
+    wire: &mut Wire<'_>,
+    reader: &Reader<'_>,
+) -> Option<F::Output> {
     let mut done = None;
     let mut sent = None;
     {
@@ -552,7 +559,12 @@ async fn finish<F: Future>(mut handler: Pin<&mut F>, wire: &mut Wire<'_>) -> Opt
                     sent = Some(ok);
                 }
             }
-            if done.is_some() && sent.is_some() {
+            let over = match sent {
+                None => false,
+                Some(true) => done.is_some() || reader.client_has_gone(),
+                Some(false) => true,
+            };
+            if over {
                 Poll::Ready(())
             } else {
                 Poll::Pending
@@ -572,6 +584,21 @@ pub(crate) async fn serve<S: Service + 'static>(
     config: Config,
     state: Rc<CoreState>,
 ) {
+    let reader = Reader::new(stream, config.read_buffer_size.max(MIN_READ));
+    let mut watch = pin!(reader.watch());
+    let mut requests = pin!(requests(&reader, peer, service, config, state));
+    poll_fn(|cx| reader.poll_beside(watch.as_mut(), requests.as_mut(), cx)).await;
+}
+
+/// Answer the requests of one connection until it closes.
+async fn requests<S: Service + 'static>(
+    reader: &Reader<'_>,
+    peer: SocketAddr,
+    service: Rc<S>,
+    config: Config,
+    state: Rc<CoreState>,
+) {
+    let stream = reader.stream;
     let now = Instant::now();
     let mut conn = Conn {
         wire: Wire {
@@ -583,6 +610,7 @@ pub(crate) async fn serve<S: Service + 'static>(
             write_timeout: config.request_timeout,
             state: state.clone(),
         },
+        reader,
         input: Input {
             buf: Vec::with_capacity(config.read_buffer_size),
             start: 0,
@@ -645,7 +673,7 @@ pub(crate) async fn serve<S: Service + 'static>(
                 match poll_fn(|cx| Poll::Ready(handler.as_mut().poll(cx))).await {
                     Poll::Ready(done) => done,
                     Poll::Pending => {
-                        let Some(done) = finish(handler, &mut conn.wire).await else {
+                        let Some(done) = finish(handler, &mut conn.wire, reader).await else {
                             return;
                         };
                         done

@@ -82,6 +82,17 @@ fn request_path_does_not_allocate_after_warmup() {
             )
             .route("/sum", get(async |_: Request<'_>| Json([1u32, 2, 3])))
             .route(
+                "/turn",
+                post(async |req: Request<'_>| {
+                    // Not ready for a while, like a handler that asks a
+                    // database.
+                    for _ in 0..3 {
+                        kinetio::yield_now().await;
+                    }
+                    Response::text_fmt(format_args!("{} bytes", req.body().len()))
+                }),
+            )
+            .route(
                 "/echo",
                 post(async |req: Request<'_>| {
                     // More headers than a small list would hold.
@@ -108,6 +119,11 @@ fn request_path_does_not_allocate_after_warmup() {
     let chunked = b"POST /echo HTTP/1.1\r\nHost: bench\r\nTransfer-Encoding: chunked\r\n\r\n\
         5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
 
+    let small = b"POST /turn HTTP/1.1\r\nHost: bench\r\nContent-Length: 5\r\n\r\nhello";
+    // More than one read brings.
+    let mut large = b"POST /turn HTTP/1.1\r\nHost: bench\r\nContent-Length: 30000\r\n\r\n".to_vec();
+    large.resize(large.len() + 30_000, b'x');
+
     let round = |client: &mut common::Client| {
         let r = client.request(plain);
         assert_eq!((r.status, r.text()), (200, "Hello, World!"));
@@ -117,6 +133,10 @@ fn request_path_does_not_allocate_after_warmup() {
         assert_eq!(client.request(sum).text(), "[1,2,3]");
         assert_eq!(client.request(sized).text(), "yes");
         assert_eq!(client.request(chunked).text(), "yes");
+        assert_eq!(client.request(small).text(), "5 bytes");
+        assert_eq!(client.request(small).text(), "5 bytes");
+        assert_eq!(client.request(&large).text(), "30000 bytes");
+        assert_eq!(client.request(&large).text(), "30000 bytes");
         // Two pipelined requests in one packet.
         client.send(&[&plain[..], &json[..]].concat());
         assert_eq!(client.read_reply(false).status, 200);
@@ -131,6 +151,6 @@ fn request_path_does_not_allocate_after_warmup() {
         round(&mut client);
     }
     let after = ALLOCATIONS.load(Ordering::Relaxed);
-    assert_eq!(after - before, 0, "server allocated during 4000 requests");
+    assert_eq!(after - before, 0, "server allocated during 6000 requests");
     assert!(before > 0, "the counter is not wired to the server thread");
 }

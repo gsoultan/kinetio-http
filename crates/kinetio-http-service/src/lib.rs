@@ -20,14 +20,15 @@ pub use stream::{BodyReader, ResponseWriter};
 /// An asynchronous function from a request to a response.
 pub trait Service {
     /// Handle one request.
+    ///
+    /// If the client goes away meanwhile, the server drops this future
+    /// where it waits, rather than let it work for nobody. What must be
+    /// finished all the same belongs in a task of its own.
     fn call(&self, req: Request<'_>) -> impl Future<Output = Response>;
 
     /// Whether the request with this head should go to
     /// [`Service::call_stream`] instead of [`Service::call`]. Asked before
     /// the body has arrived, so `req.body()` is empty. Defaults to no.
-    ///
-    /// Streamed exchanges need a transport that can carry them; today that
-    /// is HTTP/2. Over HTTP/1.1 every request goes to [`Service::call`].
     fn is_stream(&self, req: &Request<'_>) -> bool {
         let _ = req;
         false
@@ -36,6 +37,9 @@ pub trait Service {
     /// Handle one request as a stream: read the body from `body` as it
     /// arrives and write the response to `response` in pieces. Only called
     /// for requests [`Service::is_stream`] accepted.
+    ///
+    /// If the client goes away before the response has ended, the server
+    /// drops the future, as with [`Service::call`].
     fn call_stream(
         &self,
         req: Request<'_>,

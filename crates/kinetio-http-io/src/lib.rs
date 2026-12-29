@@ -19,6 +19,7 @@ mod h3;
 mod io;
 mod layer;
 mod proxy;
+mod reader;
 mod server;
 mod tls;
 #[cfg(feature = "tls")]

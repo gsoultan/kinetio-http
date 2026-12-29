@@ -116,6 +116,11 @@ impl Service for Bodies {
                         Err(_) => return,
                     }
                 }
+                // Not ready for a while, like a handler that has something
+                // to do with the body.
+                for _ in 0..3 {
+                    kinetio::yield_now().await;
+                }
                 let right = Some(at) == size("size");
                 let status = if right {
                     StatusCode::OK

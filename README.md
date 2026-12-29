@@ -53,6 +53,10 @@ third-party crates.
 * Limits and timeouts by default: head size, body size, header count,
   request timeout (408), idle keep-alive timeout.
 * A panicking handler becomes a `500`; the server keeps running.
+* A handler whose client has gone is dropped where it waits, so nothing is
+  computed for nobody. Over HTTP/1.1 a client that closes only its sending
+  side counts as gone, as in Go's `net/http`, unless the answer is ready as
+  soon as the request is complete.
 * Graceful shutdown that waits for requests in flight.
 * JSON from scratch: a strict RFC 8259 reader and writer with
   `#[derive(ToJson, FromJson)]`, typed request access (`req.json()`,
