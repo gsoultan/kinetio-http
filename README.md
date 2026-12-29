@@ -432,6 +432,13 @@ network stack and lets file permissions decide who may connect. Serve on
 one with `serve_unix_on`, from as many cores as you like, each with a
 `try_clone` of the listener, and reach it with `ClientConn::connect_unix`.
 
+A connection stays on the core that accepted it, so a few long uploads or
+downloads can end up together on one core while others are idle.
+`Server::balance(true)` has a core hand such a connection to a less busy
+one before it starts the next streamed request. In a runtime of your own,
+`CoreServer` does the same for cores that share a `Balance`, and serves any
+number of listeners.
+
 ## Not built yet
 
 Compression is gzip only (no Brotli or zstd) and covers buffered

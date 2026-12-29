@@ -22,6 +22,7 @@ use kinetio_http_core::{
 };
 use kinetio_http_service::Service;
 
+use crate::balance::{Load, Move};
 use crate::h1_stream::Mode;
 use crate::io::Io;
 use crate::server::{Config, CoreState};
@@ -475,7 +476,17 @@ impl Conn<'_> {
         self.wire.flush().await;
     }
 
+    /// Prepare to go on on another core with the request whose head starts
+    /// the unread bytes.
+    fn part(&mut self, mut to: Move) -> Move {
+        self.input.compact();
+        to.unread = std::mem::take(&mut self.input.buf);
+        to.out = std::mem::take(&mut self.wire.out);
+        to
+    }
+
     /// Serve the request whose head starts the unread bytes as a stream.
+    /// Nothing is left to send for those before it.
     /// Returns whether the connection can serve another request.
     async fn stream<S: Service>(
         &mut self,
@@ -484,9 +495,6 @@ impl Conn<'_> {
         index: &[HeaderIndex; MAX_HEADERS],
         peer: Option<SocketAddr>,
     ) -> bool {
-        if !self.wire.flush().await {
-            return false;
-        }
         // The head stays where the request points into it; what follows
         // it moves to a buffer of its own that the body is read through.
         self.input.compact();
@@ -559,29 +567,47 @@ async fn finish<F: Future>(mut handler: Pin<&mut F>, wire: &mut Wire<'_>) -> Opt
     done.filter(|_| sent == Some(true))
 }
 
-/// Serve one connection until it closes.
+/// What a connection brings from the core it was on before.
+pub(crate) struct Arrival {
+    /// Starts with the head of a request that is to be streamed.
+    pub(crate) unread: Vec<u8>,
+    /// An empty buffer.
+    pub(crate) out: Vec<u8>,
+    /// Counts that request.
+    pub(crate) load: Load,
+}
+
+/// Serve one connection until it closes. If it has to go on on another core,
+/// that is returned.
 pub(crate) async fn serve<S: Service + 'static>(
     stream: &Io,
     peer: Option<SocketAddr>,
     service: Rc<S>,
     config: Config,
     state: Rc<CoreState>,
-) {
+    arrival: Option<Arrival>,
+) -> Option<Move> {
     let now = Instant::now();
+    let since = arrival.as_ref().map(|_| now);
+    let (buf, out, mut counted) = match arrival {
+        Some(Arrival { unread, out, load }) => (unread, out, Some(load)),
+        None => (
+            Vec::with_capacity(config.read_buffer_size),
+            Vec::with_capacity(WRITE_BUFFER),
+            None,
+        ),
+    };
     let mut conn = Conn {
         wire: Wire {
             stream,
-            out: Vec::with_capacity(WRITE_BUFFER),
+            out,
             held: false,
             timer: kinetio::time::sleep_until(now + config.keep_alive_timeout),
             now,
             write_timeout: config.request_timeout,
             state: state.clone(),
         },
-        input: Input {
-            buf: Vec::with_capacity(config.read_buffer_size),
-            start: 0,
-        },
+        input: Input { buf, start: 0 },
         config,
         limits: Limits {
             max_head: config.max_head_size,
@@ -599,38 +625,59 @@ pub(crate) async fn serve<S: Service + 'static>(
         if n == PREFACE.len() {
             let buf = std::mem::take(&mut conn.input.buf);
             drop(conn);
-            return crate::h2::serve(stream, peer, service, config, state, buf).await;
+            crate::h2::serve(stream, peer, service, config, state, buf).await;
+            return None;
         }
         if conn.fill(None).await.is_err() {
-            return;
+            return None;
         }
     }
 
     let mut index = [HeaderIndex::default(); MAX_HEADERS];
 
     loop {
-        if state.draining.get() {
+        // A request that came from another core is served all the same.
+        if state.draining.get() && counted.is_none() {
             conn.wire.flush().await;
-            return;
+            return None;
         }
         let (head, deadline) = match conn.read_head(&mut index).await {
             Ok(head) => head,
-            Err(stop) => return conn.stop(stop).await,
+            Err(stop) => {
+                conn.stop(stop).await;
+                return None;
+            }
         };
         let wants_stream = conn
             .input
             .request(&head, &index, (0, 0), peer)
             .is_some_and(|request| service.is_stream(&request));
+        let counted = counted.take();
         if wants_stream {
             let _busy = Busy::new(&state);
+            let _load = match counted {
+                Some(load) => load,
+                None => {
+                    if !conn.wire.flush().await {
+                        return None;
+                    }
+                    if let Some(to) = Move::find(&state, stream, since, conn.wire.now) {
+                        return Some(conn.part(to));
+                    }
+                    Load::new(&state)
+                }
+            };
             if !conn.stream(&*service, &head, &index, peer).await {
-                return;
+                return None;
             }
             continue;
         }
         let (body, consumed) = match conn.read_body(&head, deadline).await {
             Ok(body) => body,
-            Err(stop) => return conn.stop(stop).await,
+            Err(stop) => {
+                conn.stop(stop).await;
+                return None;
+            }
         };
 
         let busy = Busy::new(&state);
@@ -639,12 +686,7 @@ pub(crate) async fn serve<S: Service + 'static>(
                 let mut handler = pin!(call(&*service, request));
                 match poll_fn(|cx| Poll::Ready(handler.as_mut().poll(cx))).await {
                     Poll::Ready(done) => done,
-                    Poll::Pending => {
-                        let Some(done) = finish(handler, &mut conn.wire).await else {
-                            return;
-                        };
-                        done
-                    }
+                    Poll::Pending => finish(handler, &mut conn.wire).await?,
                 }
             }
             // Unreachable: the parser only accepts ASCII targets.
@@ -663,15 +705,15 @@ pub(crate) async fn serve<S: Service + 'static>(
         if !keep_alive || large.is_some() || conn.wire.out.len() >= MAX_PENDING {
             let _busy = Busy::new(&state);
             if !conn.wire.flush().await {
-                return;
+                return None;
             }
             if let Some(body) = large {
                 if !conn.wire.send_body(body).await {
-                    return;
+                    return None;
                 }
             }
             if !keep_alive {
-                return;
+                return None;
             }
         }
         conn.input.start = conn.input.start.saturating_add(consumed);

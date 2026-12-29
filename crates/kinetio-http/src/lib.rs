@@ -61,7 +61,7 @@ pub use kinetio_http_io::serve_h3_on;
 pub use kinetio_http_io::serve_tls_on;
 #[cfg(unix)]
 pub use kinetio_http_io::serve_unix_on;
-pub use kinetio_http_io::{serve_on, Config, Server, Shutdown};
+pub use kinetio_http_io::{serve_on, Balance, Config, CoreServer, Server, Shutdown};
 pub use router::{routing, MethodRouter, RouteError, Router};
 
 /// An HTTP/1.1 client on the same runtime.

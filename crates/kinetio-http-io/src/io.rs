@@ -21,7 +21,52 @@ pub(crate) enum Io {
     Tls(Box<TlsStream>),
 }
 
+/// A stream that is on no core.
+pub(crate) enum Parted {
+    #[cfg(unix)]
+    Tcp(std::net::TcpStream),
+    #[cfg(unix)]
+    Unix(std::os::unix::net::UnixStream),
+}
+
+impl From<Parted> for Io {
+    fn from(parted: Parted) -> Io {
+        match parted {
+            #[cfg(unix)]
+            Parted::Tcp(tcp) => Io::Plain(tcp.into()),
+            #[cfg(unix)]
+            Parted::Unix(unix) => Io::Unix(unix.into()),
+        }
+    }
+}
+
 impl Io {
+    /// Whether [`Io::part`] works. What TLS knows of a connection would have
+    /// to come along, and Windows ties sockets to a core.
+    pub(crate) fn can_part(&self) -> bool {
+        match self {
+            Io::Plain(_) => cfg!(unix),
+            #[cfg(unix)]
+            Io::Unix(_) => true,
+            #[cfg(feature = "tls")]
+            Io::Tls(_) => false,
+        }
+    }
+
+    /// Take the stream off this core.
+    pub(crate) fn part(self) -> Option<Parted> {
+        match self {
+            #[cfg(unix)]
+            Io::Plain(tcp) => Some(Parted::Tcp(tcp.into())),
+            #[cfg(not(unix))]
+            Io::Plain(_) => None,
+            #[cfg(unix)]
+            Io::Unix(unix) => Some(Parted::Unix(unix.into())),
+            #[cfg(feature = "tls")]
+            Io::Tls(_) => None,
+        }
+    }
+
     /// Read some bytes, appending them to `buf`. Zero means the peer has
     /// finished sending.
     pub(crate) async fn read(&self, buf: Vec<u8>) -> (io::Result<usize>, Vec<u8>) {
