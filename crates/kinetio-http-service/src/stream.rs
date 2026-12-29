@@ -78,6 +78,12 @@ struct State {
     /// waits for `file_result`.
     file: Option<FilePart>,
     file_result: Option<io::Result<()>>,
+    /// Whether the transport sends lent buffers and hands them back.
+    takes_buffers: bool,
+    /// Goes out after `outbound`, like a file: the handler waits for
+    /// `returned`.
+    lent: Option<Vec<u8>>,
+    returned: Option<Vec<u8>>,
     /// How the response ends, once the handler has said so.
     finish: Option<Option<HeaderList>>,
     done: bool,
@@ -393,6 +399,44 @@ impl ResponseWriter {
         self.wait_drained().await
     }
 
+    /// Write `data` and wait until all of it has been sent. The buffer then
+    /// comes back with its contents, so a handler that keeps large buffers
+    /// can use them again: [`write_vec`](Self::write_vec) gives them away.
+    /// HTTP/1.1 sends the bytes from the buffer itself; elsewhere they are
+    /// copied.
+    ///
+    /// A handler that is dropped while it waits, or gets an error, may lose
+    /// the buffer.
+    ///
+    /// # Errors
+    /// [`Reset`] if the stream is gone; the handler should stop.
+    pub async fn lend(&mut self, data: &mut Vec<u8>) -> Result<(), Reset> {
+        if data.is_empty() || !self.state.borrow().takes_buffers {
+            return self.write(data).await;
+        }
+        self.set_head(StatusCode::OK, HeaderList::new(), false);
+        {
+            let mut state = self.state.borrow_mut();
+            state.admit(data.len() as u64)?;
+            state.returned = None;
+            state.lent = Some(std::mem::take(data));
+            state.notify_transport();
+        }
+        *data = poll_fn(|cx| {
+            let mut state = self.state.borrow_mut();
+            if let Some(data) = state.returned.take() {
+                return Poll::Ready(Ok(data));
+            }
+            if state.closed {
+                return Poll::Ready(Err(Reset));
+            }
+            state.writer = Some(cx.waker().clone());
+            Poll::Pending
+        })
+        .await?;
+        Ok(())
+    }
+
     /// Whether [`ResponseWriter::send_file`] works: the transport can send
     /// files, and this response has an announced length.
     #[must_use]
@@ -546,6 +590,7 @@ impl Transport {
         state.closed = true;
         state.outbound.clear();
         state.file = None;
+        state.lent = None;
         for waker in [state.reader.take(), state.writer.take()]
             .into_iter()
             .flatten()
@@ -581,6 +626,33 @@ impl Transport {
         // makes up for it.
         state.left += missing;
         state.file_result = Some(result);
+        if let Some(waker) = state.writer.take() {
+            waker.wake();
+        }
+    }
+
+    /// Say that this transport sends the buffers of
+    /// [`ResponseWriter::lend`] itself; see [`Transport::take_lent`].
+    pub fn accept_buffers(&self) {
+        self.state.borrow_mut().takes_buffers = true;
+    }
+
+    /// The lent buffer to send next, once everything written before it has
+    /// been taken. The handler waits for [`Transport::give_back`].
+    #[must_use]
+    pub fn take_lent(&self) -> Option<Vec<u8>> {
+        let mut state = self.state.borrow_mut();
+        if state.outbound.is_empty() {
+            state.lent.take()
+        } else {
+            None
+        }
+    }
+
+    /// The buffer from [`Transport::take_lent`] has been sent.
+    pub fn give_back(&self, data: Vec<u8>) {
+        let mut state = self.state.borrow_mut();
+        state.returned = Some(data);
         if let Some(waker) = state.writer.take() {
             waker.wake();
         }
@@ -643,7 +715,7 @@ impl Transport {
     #[must_use]
     pub fn take_finish(&self) -> Option<Option<HeaderList>> {
         let mut state = self.state.borrow_mut();
-        if state.outbound.is_empty() {
+        if state.outbound.is_empty() && state.lent.is_none() && state.file.is_none() {
             state.finish.take()
         } else {
             None

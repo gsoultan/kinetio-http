@@ -67,7 +67,7 @@ struct App {
     core: usize,
     served: [&'static AtomicUsize; 2],
     file: PathBuf,
-    buffer: Cell<Vec<u8>>,
+    buffers: Cell<[Vec<u8>; 2]>,
 }
 
 impl Service for App {
@@ -92,18 +92,29 @@ impl Service for App {
         mut body: BodyReader,
         mut response: ResponseWriter,
     ) {
-        response.send_head(StatusCode::OK, HeaderList::new());
         if req.path() == "/stream/file" {
+            response.send_head(StatusCode::OK, HeaderList::new());
             let file = File::open(&self.file).await.unwrap();
             write_file(&mut response, file, 0, LARGE as u64)
                 .await
                 .unwrap();
         } else {
-            let mut all = self.buffer.take();
+            let [mut all, mut piece] = self.buffers.take();
             all.clear();
-            while body.read(&mut all).await.unwrap() > 0 {}
-            response.write(&all).await.unwrap();
-            self.buffer.set(all);
+            while body.read(&mut piece).await.unwrap() > 0 {
+                all.append(&mut piece);
+            }
+            // As chunks, or with a length.
+            if req.path() == "/stream/sized" {
+                let length = 3 + 2 * all.len() as u64;
+                response.send_sized_head(StatusCode::OK, HeaderList::new(), length);
+            }
+            let before = (all.as_ptr(), all.len());
+            response.lend(&mut all).await.unwrap();
+            response.write(b"and").await.unwrap();
+            response.lend(&mut all).await.unwrap();
+            assert_eq!((all.as_ptr(), all.len()), before);
+            self.buffers.set([all, piece]);
         }
         response.finish(None);
     }
@@ -143,7 +154,7 @@ impl Server {
                         core,
                         served,
                         file,
-                        buffer: Cell::default(),
+                        buffers: Cell::default(),
                     };
                     kinetio::Runtime::new()
                         .unwrap()
@@ -208,7 +219,7 @@ fn whole_and_streamed_exchanges() {
         assert_eq!(conn.respond(|_, _| {}).await.unwrap().status.as_u16(), 200);
         let mut back = Vec::new();
         while conn.read_body(&mut back).await.unwrap() > 0 {}
-        assert!(back == sent);
+        assert!(back == [&sent[..], b"and", &sent].concat());
         assert!(conn.is_reusable());
     });
 }
@@ -251,15 +262,23 @@ fn a_warm_connection_does_not_allocate() {
         let mut conn = ClientConn::connect_unix(&server.path, TIMEOUT)
             .await
             .unwrap();
-        let mut request =
-            b"POST /stream/echo HTTP/1.1\r\nhost: t\r\ncontent-length: 5\r\n\r\nhello".to_vec();
+        let mut requests = ["echo", "sized"].map(|path| {
+            let head = format!(
+                "POST /stream/{path} HTTP/1.1\r\nhost: t\r\ncontent-length: {SIZE}\r\n\r\n"
+            );
+            [head.as_bytes(), &[7; SIZE]].concat()
+        });
+        const SIZE: usize = 300_000;
         let mut round = async |n: usize| {
             for _ in 0..n {
-                let reply = conn
-                    .round_trip(&mut request, false, 100, |_, _| {})
-                    .await
-                    .unwrap();
-                assert_eq!((reply.status.as_u16(), conn.body()), (200, &b"hello"[..]));
+                for request in &mut requests {
+                    let reply = conn
+                        .round_trip(request, false, usize::MAX, |_, _| {})
+                        .await
+                        .unwrap();
+                    assert_eq!(reply.status.as_u16(), 200);
+                    assert_eq!(conn.body().len(), 2 * SIZE + 3);
+                }
             }
         };
         round(100).await;
