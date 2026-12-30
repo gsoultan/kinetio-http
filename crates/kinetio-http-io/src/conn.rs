@@ -25,6 +25,7 @@ use kinetio_http_service::Service;
 use crate::balance::{Load, Move};
 use crate::h1_stream::{After, Mode};
 use crate::io::Io;
+use crate::reader::Reader;
 use crate::server::{Config, CoreState};
 
 /// Bodies up to this size are copied next to the head and sent in one write.
@@ -302,6 +303,7 @@ impl Input {
 
 struct Conn<'a> {
     wire: Wire<'a>,
+    reader: &'a Reader<'a>,
     input: Input,
     config: Config,
     limits: Limits,
@@ -338,7 +340,7 @@ impl Conn<'_> {
         let mut write = pin!(stream.write_all(out));
         // On timeout the read is cancelled and kinetio frees the buffer once
         // the kernel lets go of it; the connection is closed either way.
-        let mut read = pin!(stream.read(buf));
+        let mut read = pin!(self.reader.read(buf));
         let mut received = None;
         let (result, buf) = poll_fn(|cx| {
             if writing {
@@ -487,7 +489,7 @@ impl Conn<'_> {
             let _ = self.wire.encode(Response::new(status), false, false);
         }
         if self.wire.flush().await && matches!(stop, Stop::Reject(_)) {
-            linger(self.wire.stream).await;
+            linger(self.reader).await;
         }
     }
 
@@ -530,7 +532,7 @@ impl Conn<'_> {
             ..mode
         };
         let after = crate::h1_stream::serve(
-            self.wire.stream,
+            self.reader,
             service,
             request,
             head.framing,
@@ -557,8 +559,13 @@ impl Conn<'_> {
 }
 
 /// Run a handler that did not answer at once, sending the responses held
-/// back for the requests before it meanwhile. `None` if that failed.
-async fn finish<F: Future>(mut handler: Pin<&mut F>, wire: &mut Wire<'_>) -> Option<F::Output> {
+/// back for the requests before it meanwhile. `None` if that failed, or if
+/// the client has gone.
+async fn finish<F: Future>(
+    mut handler: Pin<&mut F>,
+    wire: &mut Wire<'_>,
+    reader: &Reader<'_>,
+) -> Option<F::Output> {
     let mut done = None;
     let mut sent = None;
     {
@@ -574,7 +581,12 @@ async fn finish<F: Future>(mut handler: Pin<&mut F>, wire: &mut Wire<'_>) -> Opt
                     sent = Some(ok);
                 }
             }
-            if done.is_some() && sent.is_some() {
+            let over = match sent {
+                None => false,
+                Some(true) => done.is_some() || reader.client_has_gone(),
+                Some(false) => true,
+            };
+            if over {
                 Poll::Ready(())
             } else {
                 Poll::Pending
@@ -592,8 +604,8 @@ async fn finish<F: Future>(mut handler: Pin<&mut F>, wire: &mut Wire<'_>) -> Opt
 /// before the client has read it. So only the server's half is closed, and
 /// what the client still sends is thrown away until it closes its own,
 /// within limits.
-async fn linger(stream: &Io) {
-    if stream.finish().await.is_err() {
+async fn linger(reader: &Reader<'_>) {
+    if reader.stream.finish().await.is_err() {
         return;
     }
     let discard = async {
@@ -601,7 +613,7 @@ async fn linger(stream: &Io) {
         let mut thrown = 0usize;
         while thrown < LINGER_BYTES {
             buf.clear();
-            let read = kinetio::time::timeout(LINGER_IDLE, stream.read(buf));
+            let read = kinetio::time::timeout(LINGER_IDLE, reader.read(buf));
             match read.await {
                 Ok((Ok(n), back)) if n > 0 => {
                     thrown = thrown.saturating_add(n);
@@ -634,6 +646,22 @@ pub(crate) async fn serve<S: Service + 'static>(
     state: Rc<CoreState>,
     arrival: Option<Arrival>,
 ) -> Option<Move> {
+    let reader = Reader::new(stream, config.read_buffer_size.max(MIN_READ));
+    let mut watch = pin!(reader.watch());
+    let mut requests = pin!(requests(&reader, peer, service, config, state, arrival));
+    poll_fn(|cx| reader.poll_beside(watch.as_mut(), requests.as_mut(), cx)).await
+}
+
+/// Answer the requests of one connection until it closes or moves.
+async fn requests<S: Service + 'static>(
+    reader: &Reader<'_>,
+    peer: Option<SocketAddr>,
+    service: Rc<S>,
+    config: Config,
+    state: Rc<CoreState>,
+    arrival: Option<Arrival>,
+) -> Option<Move> {
+    let stream = reader.stream;
     let now = Instant::now();
     let since = arrival.as_ref().map(|_| now);
     let (buf, out, mut counted) = match arrival {
@@ -654,6 +682,7 @@ pub(crate) async fn serve<S: Service + 'static>(
             write_timeout: config.request_timeout,
             state: state.clone(),
         },
+        reader,
         input: Input { buf, start: 0 },
         config,
         limits: Limits {
@@ -709,8 +738,11 @@ pub(crate) async fn serve<S: Service + 'static>(
                     if !conn.wire.flush().await {
                         return None;
                     }
-                    if let Some(to) = Move::find(&state, stream, since, conn.wire.now) {
-                        return Some(conn.part(to));
+                    // A read that has started stays with this core.
+                    if reader.is_quiet() {
+                        if let Some(to) = Move::find(&state, stream, since, conn.wire.now) {
+                            return Some(conn.part(to));
+                        }
                     }
                     Load::new(&state)
                 }
@@ -721,7 +753,7 @@ pub(crate) async fn serve<S: Service + 'static>(
             // Throwing away what the client still sends is no load.
             drop((busy, load));
             if conn.linger {
-                linger(stream).await;
+                linger(reader).await;
             }
             return None;
         }
@@ -739,7 +771,7 @@ pub(crate) async fn serve<S: Service + 'static>(
                 let mut handler = pin!(call(&*service, request));
                 match poll_fn(|cx| Poll::Ready(handler.as_mut().poll(cx))).await {
                     Poll::Ready(done) => done,
-                    Poll::Pending => finish(handler, &mut conn.wire).await?,
+                    Poll::Pending => finish(handler, &mut conn.wire, reader).await?,
                 }
             }
             // Unreachable: the parser only accepts ASCII targets.

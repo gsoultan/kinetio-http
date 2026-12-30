@@ -1,6 +1,7 @@
 //! Routing calls to services.
 
 use std::future::Future;
+use std::time::Duration;
 
 use kinetio_http_core::{HeaderList, Method, Request, Response, StatusCode, Version};
 use kinetio_http_service::{BodyReader, ResponseWriter, Service};
@@ -92,6 +93,8 @@ pub struct Routes<L = Nil, F = NotFound> {
     services: L,
     fallback: F,
     max_message: usize,
+    max_memory: Option<usize>,
+    read_timeout: Option<Duration>,
     send_gzip: bool,
     web_cors: Option<&'static str>,
 }
@@ -104,6 +107,8 @@ impl Routes {
             services: Nil,
             fallback: NotFound,
             max_message: MAX_MESSAGE,
+            max_memory: None,
+            read_timeout: None,
             send_gzip: false,
             web_cors: None,
         }
@@ -127,6 +132,8 @@ impl<L, F> Routes<L, F> {
             },
             fallback: self.fallback,
             max_message: self.max_message,
+            max_memory: self.max_memory,
+            read_timeout: self.read_timeout,
             send_gzip: self.send_gzip,
             web_cors: self.web_cors,
         }
@@ -140,6 +147,8 @@ impl<L, F> Routes<L, F> {
             services: self.services,
             fallback,
             max_message: self.max_message,
+            max_memory: self.max_memory,
+            read_timeout: self.read_timeout,
             send_gzip: self.send_gzip,
             web_cors: self.web_cors,
         }
@@ -169,6 +178,42 @@ impl<L, F> Routes<L, F> {
     #[must_use]
     pub fn max_message_size(mut self, bytes: usize) -> Routes<L, F> {
         self.max_message = bytes;
+        self
+    }
+
+    /// Set the most memory that the lists and maps in one request message
+    /// may take. Default: 16 MiB plus 64 times the size of the message.
+    ///
+    /// An empty element is two bytes of a message but a whole struct in
+    /// memory. Where messages may be large (a file in one field, say) but
+    /// their lists are short, set this to a small part of the machine's
+    /// memory. Packed numbers, text and bytes are not counted: the size of
+    /// the message bounds those. A call that needs more ends with
+    /// `resource_exhausted`.
+    ///
+    /// Once this is set, messages are read with
+    /// [`Message::merge`](kinetio_http_protobuf::Message::merge) and its
+    /// JSON counterpart, not with a `decode` that a type defines itself.
+    #[must_use]
+    pub fn max_message_memory(mut self, bytes: usize) -> Routes<L, F> {
+        self.max_memory = Some(bytes);
+        self
+    }
+
+    /// Give up on a caller that sends nothing at all for this long while a
+    /// request message is awaited: the call ends with `DEADLINE_EXCEEDED`.
+    /// Off by default, and a request that stops half way then stays in
+    /// memory for as long as its connection lasts.
+    ///
+    /// The time starts anew with every byte, so a large request over a slow
+    /// line may take as long as it needs. How long a handler works or
+    /// answers does not matter either: nothing is awaited meanwhile. A
+    /// handler that reads a stream of requests whose caller may be quiet for
+    /// longer sets another limit, or none, with
+    /// [`Streaming::set_read_timeout`](crate::Streaming::set_read_timeout).
+    #[must_use]
+    pub fn read_timeout(mut self, limit: Duration) -> Routes<L, F> {
+        self.read_timeout = Some(limit);
         self
     }
 }
@@ -294,6 +339,8 @@ impl<L: Dispatch, F> Routes<L, F> {
             out,
             inbound: Inbound {
                 max: self.max_message,
+                memory: self.max_memory,
+                read_timeout: self.read_timeout,
                 encoding,
                 format,
                 text: protocol == Protocol::WebText,

@@ -5,7 +5,8 @@
 //! [`BodyReader`] and [`ResponseWriter`]; the connection driver keeps the
 //! [`Transport`] and moves bytes between it and the wire. Both directions
 //! apply backpressure: the peer may only send what the handler has read,
-//! and [`ResponseWriter::write`] waits while too much is queued.
+//! and [`ResponseWriter::write`] waits while too much is queued. The memory
+//! that a large message took is given back once it has been passed on.
 
 use std::cell::RefCell;
 use std::fs::File;
@@ -14,7 +15,7 @@ use std::io;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
 
-use kinetio_http_core::{HeaderList, StatusCode};
+use kinetio_http_core::{pool, HeaderList, StatusCode};
 
 /// [`ResponseWriter::write`] waits while more than this is queued.
 const HIGH_WATER: usize = 64 * 1024;
@@ -64,6 +65,9 @@ pub struct Head {
 struct State {
     inbound: Vec<u8>,
     in_end: bool,
+    /// There is no body, but an offer to go on with another protocol, which
+    /// the handler has not taken up.
+    offered: bool,
     consumed: usize,
     reader: Option<Waker>,
 
@@ -141,6 +145,7 @@ impl State {
     fn fail(&mut self) {
         self.aborted = true;
         self.outbound.clear();
+        pool::trim(&mut self.outbound);
         self.notify_transport();
     }
 }
@@ -228,6 +233,11 @@ impl BodyReader {
     /// `into`. Returns how many bytes were added; zero means the body is
     /// complete.
     ///
+    /// A request without a body may offer to switch protocols (HTTP/1.1's
+    /// `Upgrade`). Once the handler has taken that up, by sending
+    /// `101 Switching Protocols`, this reads what the client says in the new
+    /// protocol, until it closes; until then it returns zero.
+    ///
     /// # Errors
     /// [`Reset`] if the stream ended before the body did.
     pub async fn read(&mut self, into: &mut Vec<u8>) -> Result<usize, Reset> {
@@ -241,11 +251,12 @@ impl BodyReader {
                 } else {
                     into.append(&mut state.inbound);
                 }
+                pool::trim(&mut state.inbound);
                 state.consumed += n;
                 state.notify_transport();
                 return Poll::Ready(Ok(n));
             }
-            if state.in_end {
+            if state.in_end || state.offered {
                 return Poll::Ready(Ok(0));
             }
             if state.closed {
@@ -336,6 +347,7 @@ impl ResponseWriter {
                 headers.append(extra);
             }
             state.head_set = true;
+            state.offered &= status != StatusCode::SWITCHING_PROTOCOLS;
             state.head = Some(Head {
                 status,
                 headers,
@@ -370,7 +382,8 @@ impl ResponseWriter {
     /// Like [`write`](Self::write), but takes the bytes out of `data`,
     /// leaving it empty. When nothing is queued the buffer itself is
     /// handed over, so the bytes are not copied, and `data` becomes one
-    /// that was sent before. If they do not fit behind what is queued,
+    /// that was sent before, unless that was a large one, which is not
+    /// kept. If they do not fit behind what is queued,
     /// this waits for that to be taken first, so that the queue does not
     /// grow.
     ///
@@ -392,6 +405,7 @@ impl ResponseWriter {
                 state.writer = Some(cx.waker().clone());
                 return Poll::Pending;
             }
+            pool::trim(data);
             state.notify_transport();
             Poll::Ready(Ok(()))
         })
@@ -584,11 +598,28 @@ impl Transport {
         }
     }
 
+    /// The request has no body, but its client offers to go on in another
+    /// protocol. Until the handler takes that up, with `101 Switching
+    /// Protocols`, the reader finds the end of the body, and what the client
+    /// sends must not be [delivered](Self::deliver): it may be its next
+    /// request. To be called before the handler can answer.
+    pub fn offer_switch(&self) {
+        self.state.borrow_mut().offered = true;
+    }
+
+    /// Whether there is an [offer](Self::offer_switch) that the handler has
+    /// not taken up.
+    #[must_use]
+    pub fn is_offered(&self) -> bool {
+        self.state.borrow().offered
+    }
+
     /// The stream is gone: pending and future reads and writes fail.
     pub fn close(&self) {
         let mut state = self.state.borrow_mut();
         state.closed = true;
         state.outbound.clear();
+        pool::trim(&mut state.outbound);
         state.file = None;
         state.lent = None;
         for waker in [state.reader.take(), state.writer.take()]
@@ -703,6 +734,7 @@ impl Transport {
     pub fn outbound(&self, drain: impl FnOnce(&mut Vec<u8>)) {
         let mut state = self.state.borrow_mut();
         drain(&mut state.outbound);
+        pool::trim(&mut state.outbound);
         if state.outbound.len() <= HIGH_WATER {
             if let Some(waker) = state.writer.take() {
                 waker.wake();
@@ -729,6 +761,14 @@ impl Transport {
     pub fn complete_length(&self) -> Option<usize> {
         let state = self.state.borrow();
         matches!(state.finish, Some(None)).then_some(state.outbound.len())
+    }
+
+    /// Whether the handler has ended the response, of which some may still
+    /// be waiting here. Until then a client that leaves makes the handler's
+    /// work pointless; from then on it does not matter to the handler.
+    #[must_use]
+    pub fn is_ended(&self) -> bool {
+        self.state.borrow().done
     }
 
     /// Whether the handler is done with the response and the transport
@@ -802,6 +842,36 @@ mod tests {
         );
     }
 
+    /// A request without a body does not wait for one because its client
+    /// would rather speak another protocol.
+    #[test]
+    fn an_offer_is_no_body_until_it_is_taken_up() {
+        let (_wakes, waker) = counter();
+        let mut cx = Context::from_waker(&waker);
+        for status in [StatusCode::SWITCHING_PROTOCOLS, StatusCode::OK] {
+            let (mut reader, mut writer, transport) = exchange();
+            transport.offer_switch();
+            let mut body = Vec::new();
+            assert_eq!(
+                pin!(reader.read(&mut body)).poll(&mut cx),
+                Poll::Ready(Ok(0))
+            );
+            writer.send_head(status, HeaderList::new());
+            let taken = status == StatusCode::SWITCHING_PROTOCOLS;
+            assert_eq!(transport.is_offered(), !taken);
+            assert_eq!(
+                pin!(reader.read(&mut body)).poll(&mut cx),
+                if taken {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(Ok(0))
+                }
+            );
+        }
+        // The next exchange gets the state of the last one, but no offer.
+        assert!(!exchange().2.is_offered());
+    }
+
     #[test]
     fn added_headers_follow_the_handlers() {
         let (_reader, mut writer, transport) = exchange();
@@ -869,6 +939,69 @@ mod tests {
         let finish = transport.take_finish().unwrap().unwrap();
         assert_eq!(finish.get("grpc-status"), Some("0"));
         assert!(transport.is_drained());
+    }
+
+    /// However a large message goes through an exchange, its memory goes
+    /// with it.
+    #[test]
+    fn a_large_message_leaves_no_room_behind() {
+        const LARGE: usize = 8 << 20;
+        const LITTLE: usize = 1 << 20;
+        let (_, waker) = counter();
+        let mut cx = Context::from_waker(&waker);
+        let (mut reader, mut writer, transport) = exchange();
+        let held = || {
+            let state = transport.state.borrow();
+            state.inbound.capacity().max(state.outbound.capacity())
+        };
+
+        // Handed over, for a buffer that was large before, and copied behind
+        // what the reader has already.
+        for mut body in [Vec::with_capacity(LARGE), vec![0]] {
+            transport.deliver(|buf| buf.resize(LARGE, 1));
+            let read = pin!(reader.read(&mut body)).poll(&mut cx);
+            assert_eq!(read, Poll::Ready(Ok(LARGE)));
+            assert!(held() <= LITTLE, "{}", held());
+        }
+
+        // Taken out of the queue, or swapped for a buffer that was large
+        // before.
+        let mut data = vec![2; LARGE];
+        for taken in [vec![0], Vec::with_capacity(LARGE)] {
+            let mut write = pin!(writer.write(&data));
+            assert!(write.as_mut().poll(&mut cx).is_pending());
+            let mut taken = taken;
+            transport.outbound(|buf| {
+                if taken.is_empty() {
+                    std::mem::swap(buf, &mut taken);
+                } else {
+                    taken.append(buf);
+                }
+            });
+            assert!(taken.len() >= LARGE && held() <= LITTLE, "{}", held());
+            assert!(write.as_mut().poll(&mut cx).is_ready());
+        }
+
+        // Handed over by the writer, whose own buffer is then an old one, or
+        // copied behind what is queued.
+        assert!(pin!(writer.write_vec(&mut data)).poll(&mut cx).is_pending());
+        assert!(data.is_empty() && data.capacity() <= LITTLE);
+        let mut roomy = Vec::with_capacity(LARGE);
+        transport.outbound(|buf| buf.truncate(1));
+        roomy.push(3);
+        assert!(pin!(writer.write_vec(&mut roomy)).poll(&mut cx).is_ready());
+        assert!(roomy.is_empty() && roomy.capacity() <= LITTLE);
+        assert_eq!(transport.state.borrow().outbound, [2, 3]);
+
+        // Thrown away, when the client has gone or the handler gives up.
+        let data = vec![4; LARGE];
+        assert!(pin!(writer.write(&data)).poll(&mut cx).is_pending());
+        transport.close();
+        assert!(held() <= LITTLE, "{}", held());
+        let (_reader, mut writer, transport) = exchange();
+        assert!(pin!(writer.write(&data)).poll(&mut cx).is_pending());
+        writer.abort();
+        assert!(transport.state.borrow().outbound.capacity() <= LITTLE);
     }
 
     #[test]

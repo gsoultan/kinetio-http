@@ -627,7 +627,10 @@ fn connect_failures() {
             matches!(refused, Err(ClientError::Connect(_))),
             "{refused:?}"
         );
-        let unknown = ClientConn::connect("no-such-host.invalid", 80, None, TIMEOUT).await;
+        // A question to the name server can get lost on its way, and is only
+        // asked again after five seconds.
+        let patient = 6 * TIMEOUT;
+        let unknown = ClientConn::connect("no-such-host.invalid", 80, None, patient).await;
         assert!(
             matches!(unknown, Err(ClientError::Resolve(_))),
             "{unknown:?}"

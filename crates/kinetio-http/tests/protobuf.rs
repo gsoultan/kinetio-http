@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use kinetio_http::protobuf::{DecodeError, Enumeration, Message, Oneof};
+use kinetio_http::protobuf::{json, DecodeError, Enumeration, Message, Oneof, Reader};
 
 #[derive(Default, Debug, PartialEq, Clone, Copy, Enumeration)]
 enum Kind {
@@ -256,4 +256,108 @@ fn decoding_rules() {
         Everything::decode(&[0x7a, 0x02, 0xc3, 0x28]),
         Err(DecodeError::Utf8)
     );
+}
+
+/// Every way a message can hold others, and what else goes into a list.
+#[derive(Default, Debug, PartialEq, Message)]
+struct Lists {
+    #[proto(1)]
+    all: Vec<Everything>,
+    #[proto(2)]
+    lists: Vec<Lists>,
+    #[proto(3)]
+    by_name: BTreeMap<String, Lists>,
+    #[proto(4)]
+    child: Option<Box<Lists>>,
+    #[proto(5)]
+    names: Vec<String>,
+    #[proto(6)]
+    numbers: Vec<f64>,
+    #[proto(7)]
+    kinds: Vec<Kind>,
+}
+
+/// What the lists, maps and boxes of a message take is counted to the
+/// byte, however they hold each other, in both formats.
+#[test]
+fn the_memory_of_lists_is_counted() {
+    let (all, lists, name) = (
+        size_of::<Everything>(),
+        size_of::<Lists>(),
+        size_of::<String>(),
+    );
+    let cases: [(&[u8], &str, usize); 7] = [
+        (&[0x0a, 0, 0x0a, 0], r#"{"all":[{},{}]}"#, 2 * all),
+        (&[0x2a, 0, 0x2a, 0], r#"{"names":["",""]}"#, 2 * name),
+        (
+            // Two lists of one element each.
+            &[0x12, 2, 0x0a, 0, 0x12, 2, 0x0a, 0],
+            r#"{"lists":[{"all":[{}]},{"all":[{}]}]}"#,
+            2 * (lists + all),
+        ),
+        (
+            // A list in the value of a map.
+            &[0x1a, 7, 0x0a, 1, b'k', 0x12, 2, 0x0a, 0],
+            r#"{"byName":{"k":{"all":[{}]}}}"#,
+            size_of::<(String, Lists)>() + all,
+        ),
+        (
+            // A box in a box, and a list after it.
+            &[0x22, 2, 0x22, 0, 0x0a, 0],
+            r#"{"child":{"child":{}},"all":[{}]}"#,
+            2 * lists + all,
+        ),
+        (
+            // Numbers are free, packed or not.
+            &[
+                0x32, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0x31, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+            r#"{"numbers":[0,0]}"#,
+            0,
+        ),
+        (&[0x3a, 2, 1, 2, 0x38, 1], r#"{"kinds":["SMALL",2,1]}"#, 0),
+    ];
+    for (bytes, text, takes) in cases {
+        let read = |memory| {
+            let mut message = Lists::default();
+            message
+                .merge(&mut Reader::new(bytes).with_memory(memory))
+                .map(|()| message)
+        };
+        let read_json = |memory| {
+            let mut message = Lists::default();
+            message
+                .merge_json(&mut json::Parser::new(text.as_bytes()).with_memory(memory))
+                .map(|()| message)
+                .map_err(|error| error.kind())
+        };
+        let message = Lists::decode(bytes).unwrap();
+        assert_eq!(read(takes).as_ref(), Ok(&message), "{text}");
+        assert_eq!(read_json(takes).as_ref(), Ok(&message), "{text}");
+        if let Some(less) = takes.checked_sub(1) {
+            assert_eq!(read(less), Err(DecodeError::Memory), "{text}");
+            assert_eq!(read_json(less), Err(json::ErrorKind::Memory), "{text}");
+        }
+    }
+}
+
+/// Two bytes of a message make a whole struct, but only so many of them,
+/// while lists of small things may be as long as the message.
+#[test]
+fn a_short_message_cannot_ask_for_all_the_memory() {
+    let all = size_of::<Everything>();
+    let empty = |n: usize| [0x0a, 0].repeat(n);
+    let fit = (16 << 20) / (all - 2 * 64);
+    assert_eq!(Lists::decode(&empty(fit)).unwrap().all.len(), fit);
+    assert_eq!(Lists::decode(&empty(fit + 1)), Err(DecodeError::Memory));
+
+    // Three bytes for each element, and nine around them.
+    let json = |n: usize| format!(r#"{{"all":[{}]}}"#, vec!["{}"; n].join(","));
+    let fit = ((16 << 20) + 9 * 64) / (all - 3 * 64);
+    let read = |n: usize| Lists::decode_json(json(n).as_bytes());
+    assert_eq!(read(fit).unwrap().all.len(), fit);
+    assert_eq!(read(fit + 1).unwrap_err().kind(), json::ErrorKind::Memory);
+
+    let names = [0x2a, 0].repeat(1_000_000);
+    assert_eq!(Lists::decode(&names).unwrap().names.len(), 1_000_000);
 }

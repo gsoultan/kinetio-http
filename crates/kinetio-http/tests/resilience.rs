@@ -14,8 +14,9 @@ use std::io::Read;
 use std::time::{Duration, Instant};
 
 use common::TestServer;
-use kinetio_http::routing::{get, post};
-use kinetio_http::{Config, Request, Response, Router, StatusCode};
+use kinetio_http::routing::{get, post, stream};
+use kinetio_http::stream::{BodyReader, ResponseWriter};
+use kinetio_http::{Config, Method, Request, Response, Router, StatusCode};
 
 /// More than the kernel buffers for one loopback connection.
 const HUGE: usize = 32 * 1024 * 1024;
@@ -34,6 +35,8 @@ fn server() -> TestServer {
                 get(async |_: Request<'_>| Response::new(StatusCode::OK).body(&HUGE_BODY[..])),
             )
             .route("/owned", get(async |_: Request<'_>| vec![b'x'; HUGE]))
+            .route("/stream", stream(Method::Get, huge_at_once))
+            .route("/lent", stream(Method::Get, huge_and_lent))
             .route(
                 "/slow",
                 get(async |_: Request<'_>| {
@@ -46,6 +49,16 @@ fn server() -> TestServer {
                 post(async |req: Request<'_>| req.body().len().to_string()),
             )
     })
+}
+
+/// A streamed response whose handler has all of it at once.
+async fn huge_at_once(_: Request<'_>, _: BodyReader, mut response: ResponseWriter) {
+    let _ = response.write_vec(&mut vec![b'x'; HUGE]).await;
+}
+
+/// The same, with a buffer that it wants back.
+async fn huge_and_lent(_: Request<'_>, _: BodyReader, mut response: ResponseWriter) {
+    let _ = response.lend(&mut vec![b'x'; HUGE]).await;
 }
 
 fn get_req(path: &str) -> Vec<u8> {
@@ -69,7 +82,7 @@ fn drain(stream: &mut std::net::TcpStream, stop_at: usize, pause: Duration) -> u
 #[test]
 fn a_client_that_stops_reading_is_disconnected() {
     let server = server();
-    for path in ["/static", "/owned"] {
+    for path in ["/static", "/owned", "/stream", "/lent"] {
         let mut client = server.connect();
         client.send(&get_req(path));
         std::thread::sleep(Duration::from_millis(1500));
@@ -81,7 +94,7 @@ fn a_client_that_stops_reading_is_disconnected() {
 #[test]
 fn a_client_that_reads_slowly_gets_everything() {
     let server = server();
-    for path in ["/static", "/owned"] {
+    for path in ["/static", "/owned", "/stream", "/lent"] {
         let mut client = server.connect();
         client.send(&get_req(path));
         let started = Instant::now();

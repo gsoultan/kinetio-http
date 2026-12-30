@@ -9,9 +9,11 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use kinetio_http_json::{from_str, to_string, ErrorKind, Number, Value, MAX_DEPTH};
+use kinetio_http_json::{
+    from_str, to_string, Error, ErrorKind, FromJson, Number, Parser, Value, MAX_DEPTH,
+};
 
-fn kind<T: kinetio_http_json::FromJson + std::fmt::Debug>(input: &str) -> ErrorKind {
+fn kind<T: FromJson + std::fmt::Debug>(input: &str) -> ErrorKind {
     from_str::<T>(input).unwrap_err().kind()
 }
 
@@ -211,4 +213,52 @@ fn every_truncation_of_a_document_is_an_error() {
             assert!(from_str::<Value>(&text[..cut]).is_err(), "cut at {cut}");
         }
     }
+}
+
+/// `T` takes `takes` bytes of lists, maps and boxes to read from `input`,
+/// and not one less.
+fn takes<T: FromJson + std::fmt::Debug>(input: &str, takes: usize) {
+    let read = |memory| T::from_json(&mut Parser::new(input.as_bytes()).with_memory(memory));
+    read(takes).unwrap();
+    if let Some(less) = takes.checked_sub(1) {
+        assert_eq!(read(less).unwrap_err().kind(), ErrorKind::Memory, "{input}");
+    }
+}
+
+#[test]
+fn the_memory_of_lists_is_counted() {
+    let (text, value) = (size_of::<String>(), size_of::<Value>());
+    takes::<Vec<String>>(r#"["a",""]"#, 2 * text);
+    takes::<Vec<Vec<String>>>(r#"[["a"],[""]]"#, 2 * (size_of::<Vec<String>>() + text));
+    takes::<BTreeMap<String, String>>(r#"{"a":"","b":""}"#, 4 * text);
+    takes::<HashMap<String, String>>(r#"{"a":"","b":""}"#, 4 * text);
+    takes::<Box<Vec<String>>>("[]", size_of::<Vec<String>>());
+    takes::<Value>("[null,[1]]", 3 * value);
+    takes::<Value>(r#"{"a":{"b":null}}"#, 2 * size_of::<(String, Value)>());
+    // Numbers are bounded by the text itself.
+    takes::<Vec<f64>>("[0,1,2]", 0);
+}
+
+/// A few bytes of text make a whole struct, but only so many of them, while
+/// lists of small things may be as long as the text.
+#[test]
+fn a_short_document_cannot_ask_for_all_the_memory() {
+    #[derive(Debug)]
+    struct Wide {
+        _fields: [u64; 128],
+    }
+    impl FromJson for Wide {
+        fn from_json(parser: &mut Parser<'_>) -> Result<Wide, Error> {
+            parser.parse_null().map(|_| Wide { _fields: [0; 128] })
+        }
+    }
+    let list = |item: &str, n: usize| format!("[{}]", vec![item; n].join(","));
+    let fit = ((16 << 20) + 64) / (size_of::<Wide>() - 5 * 64);
+    assert_eq!(
+        from_str::<Vec<Wide>>(&list("null", fit)).unwrap().len(),
+        fit
+    );
+    assert_eq!(kind::<Vec<Wide>>(&list("null", fit + 1)), ErrorKind::Memory);
+    let names = list(r#""""#, 1_000_000);
+    assert_eq!(from_str::<Vec<String>>(&names).unwrap().len(), 1_000_000);
 }

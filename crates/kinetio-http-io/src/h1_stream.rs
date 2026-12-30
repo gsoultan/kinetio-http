@@ -12,6 +12,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use kinetio::fs::File;
+use kinetio::time::timeout;
 use kinetio_http_codec::h1::{
     encode_chunk, encode_head, encode_last_chunk, encode_stream_head, encode_upgrade_head,
     BodyFraming, ChunkDecoder, CONTINUE,
@@ -22,6 +23,7 @@ use kinetio_http_service::Service;
 
 use crate::conn::catch;
 use crate::io::Io;
+use crate::reader::Reader;
 
 /// Request body bytes handed to the handler and not yet read by it. No
 /// more are taken from the socket beyond this, which is what holds a fast
@@ -34,6 +36,9 @@ const MIN_READ: usize = 8 * 1024;
 /// A response body up to this size is copied next to the head, to go out
 /// in one write with it.
 const INLINE_BODY: usize = 16 * 1024;
+
+/// Of a large write, the most that the client has to take in one go.
+const PIECE: usize = 64 * 1024;
 
 /// Most of a request body read and thrown away after a response that did
 /// not wait for it, and how long that may take. See [`serve`].
@@ -49,11 +54,11 @@ pub(crate) struct Mode {
     pub(crate) head_only: bool,
     /// The connection may serve another request afterwards.
     pub(crate) keep_alive: bool,
-    /// The client asked to switch protocols. Whatever it sends after its
-    /// request is then not HTTP, and goes to the handler as it comes
-    /// until the client closes.
+    /// The client offers to switch protocols. If the handler does, what the
+    /// client sends after its request is not HTTP, and goes to the handler
+    /// as it comes until the client closes.
     pub(crate) upgrade: bool,
-    /// How long one write may take.
+    /// How long the client may take none of what is sent.
     pub(crate) write_timeout: Duration,
 }
 
@@ -93,8 +98,13 @@ async fn woken() {
 /// the reset can destroy the response before the client has read it. So
 /// what is left of a body is read first, within limits; beyond them the
 /// connection has to [linger](After::Linger).
+///
+/// If the client leaves before the handler has ended its response, the
+/// handler is dropped. That shows while the body is read, and after it by
+/// the [watch](crate::reader). It does not show while the handler leaves
+/// more than [`WINDOW`] of the body unread, for then nothing is read.
 pub(crate) async fn serve<S: Service>(
-    stream: &Io,
+    input: &Reader<'_>,
     service: &S,
     request: Request<'_>,
     framing: BodyFraming,
@@ -102,17 +112,21 @@ pub(crate) async fn serve<S: Service>(
     rest: Vec<u8>,
     mode: Mode,
 ) -> After {
+    let stream = input.stream;
     // Written before anything else can be, so that it cannot land in the
     // middle of the response.
     if expect_continue && framing != BodyFraming::None && rest.is_empty() {
         let write = stream.write_all(CONTINUE);
-        match kinetio::time::timeout(mode.write_timeout, write).await {
+        match timeout(mode.write_timeout, write).await {
             Ok((Ok(()), _)) => {}
             _ => return After::Close,
         }
     }
 
     let (reader, writer, transport) = exchange();
+    if mode.upgrade && framing == BodyFraming::None {
+        transport.offer_switch();
+    }
     if mode.head_only {
         transport.set_bodyless();
     }
@@ -124,7 +138,7 @@ pub(crate) async fn serve<S: Service>(
     let mut handler = pin!(catch(handler));
     let raw = mode.upgrade && framing == BodyFraming::None;
     let discard = Cell::new(false);
-    let mut inbound = pin!(read_body(stream, &transport, &discard, framing, raw, rest));
+    let mut inbound = pin!(read_body(input, &transport, &discard, framing, raw, rest));
     let mut outbound = pin!(write_response(stream, &transport, mode));
     let mut handler_done = false;
     let mut received = None;
@@ -132,6 +146,7 @@ pub(crate) async fn serve<S: Service>(
 
     let reusable = poll_fn(|cx| {
         transport.set_waker(Some(cx.waker().clone()));
+        let complete = received.is_some();
         if !handler_done {
             if let Poll::Ready(result) = handler.as_mut().poll(cx) {
                 handler_done = true;
@@ -143,6 +158,11 @@ pub(crate) async fn serve<S: Service>(
         if received.is_none() {
             if let Poll::Ready(result) = inbound.as_mut().poll(cx) {
                 received = Some(result);
+                if !handler_done {
+                    // It first gets to answer what is now complete: a
+                    // client may well have finished sending by that time.
+                    cx.waker().wake_by_ref();
+                }
             }
         }
         if sent.is_none() {
@@ -155,6 +175,15 @@ pub(crate) async fn serve<S: Service>(
             // its client has gone.
             (Some(Err(Lost)), _) | (_, Some(Err(Lost))) => Poll::Ready(None),
             (Some(Ok(reusable)), _) if handler_done => Poll::Ready(Some(*reusable)),
+            // Nothing more is read for the handler. Once it has switched
+            // protocols, the end of what the client says is for it to hear.
+            _ if (transport.is_offered() || complete && !raw)
+                && !transport.is_ended()
+                && input.client_has_gone() =>
+            {
+                transport.close();
+                Poll::Ready(None)
+            }
             _ => Poll::Pending,
         }
     })
@@ -172,7 +201,7 @@ pub(crate) async fn serve<S: Service>(
             discard.set(true);
             // Nothing is left for a reader the handler may have kept.
             transport.close();
-            match kinetio::time::timeout(DISCARD_TIMEOUT, inbound).await {
+            match timeout(DISCARD_TIMEOUT, inbound).await {
                 Ok(Ok(rest)) => Ok(rest),
                 _ => return After::Linger,
             }
@@ -185,9 +214,10 @@ pub(crate) async fn serve<S: Service>(
 }
 
 /// Move the request body from the socket to the handler, or nowhere once
-/// `discard` is set. Returns the bytes that followed it.
+/// `discard` is set. Returns the bytes that followed it. A `raw` request has
+/// no body, but if its handler switches protocols it gets all that follows.
 async fn read_body(
-    stream: &Io,
+    reader: &Reader<'_>,
     transport: &Transport,
     discard: &Cell<bool>,
     framing: BodyFraming,
@@ -199,6 +229,14 @@ async fn read_body(
         Chunks(ChunkDecoder),
         /// Everything, until the client closes.
         Raw,
+    }
+    // Until the handler switches protocols this is a request like any other,
+    // without a body, and what follows it is the next one.
+    while transport.is_offered() {
+        if transport.is_ended() {
+            return Ok(buf);
+        }
+        woken().await;
     }
     let mut left = match framing {
         BodyFraming::None if raw => Left::Raw,
@@ -295,7 +333,7 @@ async fn read_body(
         if buf.capacity() - buf.len() < wanted {
             buf.reserve_exact(wanted);
         }
-        let (result, back) = stream.read(buf).await;
+        let (result, back) = reader.read(buf).await;
         buf = back;
         if buf.len() == buf.capacity() {
             room = WINDOW;
@@ -335,6 +373,7 @@ async fn write_response_through(
     let mut delimited = true;
     loop {
         out.clear();
+        pool::trim(out);
         let mut finished = false;
         if transport.is_aborted() {
             // The handler panicked. A response that has started cannot be
@@ -464,21 +503,48 @@ async fn write_response_through(
     }
 }
 
-/// Write `out`, giving up on a client that will not take it in time.
+/// Write `out`. The client may take as long as it needs, provided it keeps
+/// taking some.
 async fn write(stream: &Io, out: &mut Vec<u8>, mode: Mode) -> bool {
+    let limit = mode.write_timeout;
     let buf = std::mem::take(out);
-    match kinetio::time::timeout(mode.write_timeout, stream.write_all(buf)).await {
-        Ok((result, back)) => {
-            *out = back;
-            result.is_ok()
-        }
-        Err(_) => false,
+    if buf.len() <= PIECE {
+        let Ok((result, buf)) = timeout(limit, stream.write_all(buf)).await else {
+            return false;
+        };
+        *out = buf;
+        return result.is_ok();
     }
+    #[cfg(feature = "tls")]
+    if let Io::Tls(tls) = stream {
+        for piece in buf.chunks(PIECE) {
+            if !matches!(timeout(limit, tls.write_all(piece)).await, Ok(Ok(()))) {
+                return false;
+            }
+        }
+        *out = buf;
+        return true;
+    }
+    // One write takes as much as the socket has room for. Only what is left
+    // after it is copied, a piece at a time.
+    let Ok((Ok(sent), buf)) = timeout(limit, stream.write(buf)).await else {
+        return false;
+    };
+    let mut piece = pool::take();
+    for part in buf.get(sent..).unwrap_or(&[]).chunks(PIECE) {
+        piece.clear();
+        piece.extend_from_slice(part);
+        match timeout(limit, stream.write_all(piece)).await {
+            Ok((Ok(()), back)) => piece = back,
+            _ => return false,
+        }
+    }
+    pool::give(piece);
+    *out = buf;
+    true
 }
 
-/// Write a buffer that the handler lent. It may be large, so the client gets
-/// more time for it, as much as if it were written in pieces. `out` is empty,
-/// before and after.
+/// Write a buffer that the handler lent. `out` is empty, before and after.
 async fn write_lent(
     stream: &Io,
     out: &mut Vec<u8>,
@@ -495,11 +561,6 @@ async fn write_lent(
         out.clear();
         out.extend_from_slice(b"\r\n");
     }
-    let pieces = u32::try_from(lent.len().div_ceil(WINDOW)).unwrap_or(u32::MAX);
-    let mode = Mode {
-        write_timeout: mode.write_timeout.saturating_mul(pieces),
-        ..mode
-    };
     let sent = write(stream, lent, mode).await && (!chunked || write(stream, out, mode).await);
     out.clear();
     sent
@@ -511,7 +572,7 @@ async fn send_file(stream: &Io, transport: &Transport, part: FilePart, mode: Mod
     let (mut file, mut pos, mut len) = (File::from(part.file), part.pos, part.len);
     while len > 0 {
         let sending = stream.send_file(file, pos, len);
-        let (result, back) = match kinetio::time::timeout(mode.write_timeout, sending).await {
+        let (result, back) = match timeout(mode.write_timeout, sending).await {
             Ok(done) => done,
             Err(_) => return false,
         };

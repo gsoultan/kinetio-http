@@ -21,9 +21,11 @@
 //! over Connect.
 //!
 //! Deadlines (`grpc-timeout`, `connect-timeout-ms`) cancel the handler when
-//! they pass; so does the caller resetting the stream. Messages compressed
-//! with gzip are read, and responses are compressed when
-//! [`Routes::send_gzip`] is on.
+//! they pass; so does the caller resetting the stream. A caller or a server
+//! that goes silent can be given up on, however long a message that keeps
+//! coming may take: [`Routes::read_timeout`], [`Streaming::set_read_timeout`]
+//! and [`Channel::with_read_timeout`]. Messages compressed with gzip are
+//! read, and responses are compressed when [`Routes::send_gzip`] is on.
 
 #![forbid(unsafe_code)]
 
@@ -35,6 +37,7 @@ mod context;
 mod health;
 mod reflection;
 mod routes;
+mod silence;
 mod status;
 
 pub use call::{Call, Sink, Streaming};

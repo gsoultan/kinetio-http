@@ -128,6 +128,7 @@ macro_rules! pointers {
 
         impl<T: FromJson> FromJson for $ptr<T> {
             fn from_json(parser: &mut Parser<'_>) -> Result<Self, Error> {
+                parser.claim::<T>()?;
                 T::from_json(parser).map($ptr::new)
             }
         }
@@ -193,6 +194,7 @@ impl<T: FromJson> FromJson for Vec<T> {
         let mut items = Vec::new();
         let mut array = parser.array()?;
         while array.next(parser)? {
+            parser.claim::<T>()?;
             items.push(T::from_json(parser)?);
         }
         Ok(items)
@@ -233,6 +235,7 @@ impl<V: FromJson> FromJson for BTreeMap<String, V> {
         let mut map = BTreeMap::new();
         let mut object = parser.object()?;
         while let Some(key) = object.next_key(parser)? {
+            parser.claim::<(String, V)>()?;
             map.insert(key.into_owned(), V::from_json(parser)?);
         }
         Ok(map)
@@ -247,6 +250,7 @@ where
         let mut map = HashMap::default();
         let mut object = parser.object()?;
         while let Some(key) = object.next_key(parser)? {
+            parser.claim::<(String, V)>()?;
             map.insert(key.into_owned(), V::from_json(parser)?);
         }
         Ok(map)

@@ -9,7 +9,7 @@
 
 use std::collections::VecDeque;
 
-use kinetio_http_core::{Body, HeaderList, Response, StatusCode};
+use kinetio_http_core::{pool, Body, HeaderList, Queue, Response, StatusCode};
 
 use super::frame::{
     self, flag, kind, setting, ErrorCode, FrameHeader, DEFAULT_MAX_FRAME, DEFAULT_WINDOW,
@@ -33,17 +33,87 @@ const MAX_CONTROL_BACKLOG: usize = 128 * 1024;
 /// Most consecutive empty CONTINUATION frames tolerated.
 const MAX_EMPTY_CONTINUATIONS: u32 = 8;
 
-/// Streams the peer may reset before any response starts, on top of twice
-/// the number of responses completed, before the connection is closed
-/// (the "rapid reset" attack, CVE-2023-44487).
-const RESET_ALLOWANCE: u64 = 100;
+/// Fewest requests that may start at once, however few streams the peer may
+/// have open. See [`Starts`].
+const MIN_STARTS: u64 = 100;
 
-/// How many recently reset stream ids are remembered, so frames the peer
+/// Most recently reset stream ids that are remembered, so frames the peer
 /// sent before it saw the reset are ignored instead of treated as errors.
-const RESET_RING: usize = 32;
+/// As many as the peer may have streams open are enough, since it can still
+/// be sending on no more than those.
+const MAX_RESET_RING: usize = 4096;
 
 /// The dynamic table size advertised by default (and never changed here).
 const HEADER_TABLE_SIZE: usize = 4096;
+
+/// How many requests may start now.
+///
+/// A peer can reset a request the moment it has started and send the next:
+/// that costs it nothing, leaves the server with the work, and gets round
+/// the limit on open streams ("rapid reset", CVE-2023-44487). Closing the
+/// connection would end that, but also the requests of everybody else when
+/// the peer is a proxy that sends all its visitors' requests over one
+/// connection. So every start takes one from a store that an answer adds two
+/// to, and time as many a second as the peer may have streams open. A peer
+/// that waits for its answers never runs out. For one that doesn't,
+/// requests wait their turn: about a second at most, and at no cost if they
+/// are reset before it comes.
+struct Starts {
+    /// What is left, in thousandths of a start, so that time adds a whole
+    /// number of them every millisecond.
+    left: u64,
+    /// The most starts the store holds, and what a second adds.
+    most: u64,
+    /// The time up to which time has been added.
+    at: u64,
+}
+
+impl Starts {
+    const ONE: u64 = 1000;
+
+    fn new(config: &Config, now: u64) -> Starts {
+        let most = u64::from(config.max_concurrent_streams).max(MIN_STARTS);
+        Starts {
+            left: most * Self::ONE,
+            most,
+            at: now,
+        }
+    }
+
+    fn add(&mut self, amount: u64) {
+        self.left = self.left.saturating_add(amount).min(self.most * Self::ONE);
+    }
+
+    /// Add what the time since the last call has earned.
+    fn pass(&mut self, now: u64) {
+        if let Some(passed) = now.checked_sub(self.at) {
+            self.at = now;
+            self.add(passed.saturating_mul(self.most));
+        }
+    }
+
+    /// Take one, if there is one.
+    fn take(&mut self) -> bool {
+        match self.left.checked_sub(Self::ONE) {
+            Some(left) => {
+                self.left = left;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// A request that had started was not wasted.
+    fn answered(&mut self) {
+        self.add(2 * Self::ONE);
+    }
+
+    /// When time alone will have added enough for the next start.
+    fn next(&self) -> u64 {
+        let missing = Self::ONE.saturating_sub(self.left);
+        self.at.saturating_add(missing.div_ceil(self.most))
+    }
+}
 
 /// Limits and timeouts for a [`Connection`].
 #[derive(Clone, Copy, Debug)]
@@ -75,6 +145,11 @@ impl Default for Config {
 }
 
 /// Something the connection needs its driver to act on.
+///
+/// A request usually comes with the bytes that complete it. When the peer
+/// keeps resetting requests before they are answered, the next ones are
+/// held back for up to about a second, and come out after
+/// [`Connection::handle_timeout`] or after an answer.
 #[derive(Debug)]
 pub enum Event {
     /// A complete request. Answer it with [`Connection::respond`].
@@ -121,16 +196,16 @@ struct Stream {
     /// flow-control window.
     unreleased: i64,
     /// Body bytes of a streamed response not yet framed.
-    sbuf: Vec<u8>,
-    ssent: usize,
+    queue: Queue,
     finish: Finish,
     /// The application has said everything it will on this stream.
     closed_local: bool,
-    /// The request while it is still arriving.
+    /// The request while it is still arriving, or waits for its start.
     req: Option<RequestBuf>,
     /// The peer has not finished sending the request.
     recv_open: bool,
-    /// The request was handed out as an [`Event::Request`].
+    /// The request was handed out as an [`Event::Request`] or an
+    /// [`Event::Open`].
     delivered: bool,
     /// The request was rejected here; the rest of it is thrown away.
     discard: bool,
@@ -143,6 +218,23 @@ struct Stream {
     content_length: Option<u64>,
     received: u64,
     out: Option<Outgoing>,
+    /// Some of the response went out in the `transmit` that is running.
+    moved: bool,
+    /// Since when the peer has left no room for the rest of the response.
+    stalled_since: Option<u64>,
+}
+
+impl Stream {
+    /// Whether body bytes of the response are ready to be sent.
+    fn has_body(&self) -> bool {
+        self.out.is_some() || !self.queue.is_empty()
+    }
+
+    /// Since when the peer has left no room for the rest of this response,
+    /// if it still leaves none.
+    fn stalled(&self) -> Option<u64> {
+        self.stalled_since.filter(|_| self.send_window <= 0)
+    }
 }
 
 /// What to do with the header block being received.
@@ -176,11 +268,18 @@ pub struct Connection {
     streams: Vec<Stream>,
     /// Highest stream id the peer has opened.
     highest: u32,
-    reset_ring: [u32; RESET_RING],
+    /// Streams reset here last; it grows to `remembered` ids and then the
+    /// oldest makes way.
+    reset_ring: Vec<u32>,
     reset_cursor: usize,
-    peer_resets: u64,
-    completed: u64,
+    remembered: usize,
+    starts: Starts,
+    /// Streams whose request waits for its start, in the order they came.
+    waiting: VecDeque<u32>,
+    /// The stream whose turn to send it is, as a place in `streams`.
+    turn: usize,
     idle_since: u64,
+    /// Since when the peer has left no room for anybody's response.
     stalled_since: Option<u64>,
 
     /// The header block in progress, when it spans CONTINUATION frames.
@@ -253,10 +352,13 @@ impl Connection {
             encoder: IndexingEncoder::new(),
             streams: Vec::new(),
             highest: 0,
-            reset_ring: [0; RESET_RING],
+            reset_ring: Vec::new(),
             reset_cursor: 0,
-            peer_resets: 0,
-            completed: 0,
+            remembered: usize::try_from(config.max_concurrent_streams)
+                .map_or(MAX_RESET_RING, |n| n.clamp(1, MAX_RESET_RING)),
+            starts: Starts::new(&config, now),
+            waiting: VecDeque::new(),
+            turn: 0,
             idle_since: now,
             stalled_since: None,
             in_block: false,
@@ -305,6 +407,7 @@ impl Connection {
         streamed: &mut dyn FnMut(&RequestBuf) -> bool,
     ) -> usize {
         self.now = now;
+        self.start_waiting();
         let mut pos = 0;
         if !self.preface_done {
             let Some(start) = data.first_chunk::<24>() else {
@@ -351,9 +454,17 @@ impl Connection {
         self.events.pop_front()
     }
 
+    /// Whether [`Connection::poll_event`] has something to give. Besides
+    /// bytes from the peer, a timeout or an answer can bring events too: a
+    /// request may have waited for its start (see [`Event`]).
+    #[must_use]
+    pub fn has_events(&self) -> bool {
+        !self.events.is_empty()
+    }
+
     /// Return a request's buffers for reuse.
     pub fn recycle(&mut self, mut req: RequestBuf) {
-        if self.pool.len() < 32 && req.body.capacity() <= 256 * 1024 {
+        if self.pool.len() < 32 && req.is_reusable() {
             req.clear();
             self.pool.push(req);
         }
@@ -373,8 +484,8 @@ impl Connection {
         let content_length = (!status.is_bodyless()).then_some(body.len());
         let send_body = !head_only && !status.is_bodyless() && !body.is_empty();
         self.write_head(stream, status, &headers, content_length, !send_body);
+        self.answered(idx);
         if let Some(s) = self.streams.get_mut(idx) {
-            s.responded = true;
             s.closed_local = true;
             if send_body {
                 s.out = Some(Outgoing { body, sent: 0 });
@@ -399,72 +510,71 @@ impl Connection {
             return;
         }
         let mut sent_data = false;
-        loop {
-            let mut progressed = false;
-            let mut i = 0;
-            while let Some(s) = self.streams.get_mut(i) {
-                if out.len() >= SEND_TARGET || self.conn_send_window <= 0 {
-                    break;
-                }
-                let (rest, ends) = if let Some(o) = &s.out {
-                    (o.body.as_bytes().get(o.sent..).unwrap_or(&[]), true)
-                } else {
-                    (
-                        s.sbuf.get(s.ssent..).unwrap_or(&[]),
-                        matches!(s.finish, Finish::End),
-                    )
-                };
-                let allowed = s.send_window.min(self.conn_send_window).max(0) as usize;
-                let n = rest.len().min(self.peer_max_frame).min(allowed);
-                if n == 0 {
-                    i += 1;
-                    continue;
-                }
-                let drained = n == rest.len();
-                let last = drained && ends;
-                let flags = if last { flag::END_STREAM } else { 0 };
-                frame::write_header(out, n, kind::DATA, flags, s.id);
-                out.extend_from_slice(rest.get(..n).unwrap_or(&[]));
-                if let Some(o) = &mut s.out {
-                    o.sent += n;
-                } else if drained {
-                    s.sbuf.clear();
-                    s.ssent = 0;
-                } else {
-                    s.ssent += n;
-                }
-                s.send_window -= n as i64;
-                self.conn_send_window -= n as i64;
-                progressed = true;
-                if last {
-                    // Removes the stream at `i`; the one swapped into its
-                    // place is visited next.
-                    self.finish_send(i);
-                } else if drained && matches!(s.finish, Finish::Trailers(_)) {
-                    let id = s.id;
-                    if let Finish::Trailers(trailers) =
-                        std::mem::replace(&mut s.finish, Finish::Open)
-                    {
-                        self.write_block(id, None, &trailers, None, true);
-                    }
-                    self.finish_send(i);
-                } else {
-                    i += 1;
-                }
+        // Every stream gets its turn, going on where the last call stopped:
+        // starting over would let a few large responses use up every call
+        // and keep the others waiting until they are through.
+        let mut passed = 0;
+        while passed < self.streams.len() && out.len() < SEND_TARGET && self.conn_send_window > 0 {
+            if self.turn >= self.streams.len() {
+                self.turn = 0;
             }
-            if !progressed {
+            let Some(s) = self.streams.get_mut(self.turn) else {
                 break;
+            };
+            let (rest, ends) = if let Some(o) = &s.out {
+                (o.body.as_bytes().get(o.sent..).unwrap_or(&[]), true)
+            } else {
+                (s.queue.bytes(), matches!(s.finish, Finish::End))
+            };
+            let allowed = s.send_window.min(self.conn_send_window).max(0) as usize;
+            let n = rest.len().min(self.peer_max_frame).min(allowed);
+            if n == 0 {
+                self.turn += 1;
+                passed += 1;
+                continue;
             }
+            let drained = n == rest.len();
+            let last = drained && ends;
+            let flags = if last { flag::END_STREAM } else { 0 };
+            frame::write_header(out, n, kind::DATA, flags, s.id);
+            out.extend_from_slice(rest.get(..n).unwrap_or(&[]));
+            if let Some(o) = &mut s.out {
+                o.sent += n;
+            } else {
+                s.queue.consume(n);
+            }
+            s.send_window -= n as i64;
+            s.moved = true;
+            self.conn_send_window -= n as i64;
+            passed = 0;
             sent_data = true;
+            if last {
+                // Removes the stream; the one put into its place is next.
+                self.finish_send(self.turn);
+            } else if drained && matches!(s.finish, Finish::Trailers(_)) {
+                let id = s.id;
+                if let Finish::Trailers(trailers) = std::mem::replace(&mut s.finish, Finish::Open) {
+                    self.write_block(id, None, &trailers, None, true);
+                }
+                self.finish_send(self.turn);
+            } else {
+                self.turn += 1;
+            }
         }
         // Resets written by `finish_send` while sending.
         out.append(&mut self.out);
 
-        let waiting = self
-            .streams
-            .iter()
-            .any(|s| s.out.is_some() || s.ssent < s.sbuf.len());
-        if waiting && !sent_data {
+        let mut waiting = false;
+        for s in &mut self.streams {
+            let moved = std::mem::take(&mut s.moved);
+            waiting |= s.has_body();
+            if moved || !s.has_body() || s.send_window > 0 {
+                s.stalled_since = None;
+            } else {
+                s.stalled_since.get_or_insert(now);
+            }
+        }
+        if waiting && !sent_data && self.conn_send_window <= 0 {
             self.stalled_since.get_or_insert(now);
         } else {
             self.stalled_since = None;
@@ -481,6 +591,7 @@ impl Connection {
             } else {
                 into.append(&mut s.inbox);
             }
+            pool::trim(&mut s.inbox);
         }
     }
 
@@ -518,8 +629,8 @@ impl Connection {
             return;
         }
         self.write_block(stream, Some(status), headers, None, end_stream);
+        self.answered(idx);
         if let Some(s) = self.streams.get_mut(idx) {
-            s.responded = true;
             s.closed_local = end_stream;
         }
         if end_stream {
@@ -536,11 +647,7 @@ impl Connection {
         if s.closed_local || !s.responded {
             return false;
         }
-        if s.sbuf.is_empty() {
-            std::mem::swap(&mut s.sbuf, data);
-        } else {
-            s.sbuf.append(data);
-        }
+        s.queue.append(data);
         true
     }
 
@@ -550,7 +657,7 @@ impl Connection {
     pub fn buffered(&self, stream: u32) -> Option<usize> {
         self.find(stream)
             .and_then(|i| self.streams.get(i))
-            .map(|s| s.sbuf.len() - s.ssent.min(s.sbuf.len()))
+            .map(|s| s.queue.len())
     }
 
     /// End a streamed response, with `trailers` if given, once the body
@@ -567,7 +674,7 @@ impl Connection {
             return;
         }
         s.closed_local = true;
-        if s.ssent < s.sbuf.len() {
+        if !s.queue.is_empty() {
             s.finish = trailers.map_or(Finish::End, Finish::Trailers);
             return;
         }
@@ -581,6 +688,10 @@ impl Connection {
     /// Abandon a stream from the application's side with `code`.
     pub fn cancel(&mut self, stream: u32, code: ErrorCode) {
         if let Some(idx) = self.find(stream) {
+            if self.streams.get(idx).is_some_and(|s| !s.responded) {
+                // As good as an answer: the peer waited for one.
+                self.answered(idx);
+            }
             self.reset(stream, code);
             self.remove(idx, false);
         }
@@ -624,19 +735,26 @@ impl Connection {
         if self.in_block {
             consider(self.block_started.saturating_add(request));
         }
-        if let Some(since) = self.stalled_since {
+        if let Some(since) = self.stalled() {
             consider(since.saturating_add(request));
+        }
+        if !self.waiting.is_empty() {
+            consider(self.starts.next());
         }
         for s in &self.streams {
             if s.recv_open && !s.discard && !s.streaming {
                 consider(s.started.saturating_add(request));
+            }
+            if let Some(since) = s.stalled() {
+                consider(since.saturating_add(request));
             }
         }
         deadline
     }
 
     /// Act on every deadline that has passed at `now`: close an idle or
-    /// stalled connection, answer `408` to requests that took too long.
+    /// stalled connection, reset a stream whose reader has stalled, answer
+    /// `408` to requests that took too long, start those that waited.
     pub fn handle_timeout(&mut self, now: u64) {
         self.now = now;
         if self.dead {
@@ -646,27 +764,26 @@ impl Connection {
         let idle = self.streams.is_empty()
             && !self.in_block
             && now >= self.idle_since.saturating_add(self.config.idle_timeout_ms);
-        let stalled = self
-            .stalled_since
-            .is_some_and(|since| now >= since.saturating_add(request));
-        if idle || stalled {
+        let late = |since: u64| now >= since.saturating_add(request);
+        if idle || self.stalled().is_some_and(late) {
             self.fail(ErrorCode::NoError);
             return;
         }
-        if self.in_block && now >= self.block_started.saturating_add(request) {
+        if self.in_block && late(self.block_started) {
             self.fail(ErrorCode::EnhanceYourCalm);
             return;
         }
+        self.start_waiting();
         let mut i = 0;
         while let Some(s) = self.streams.get(i) {
-            let (id, late) = (
-                s.id,
-                s.recv_open
-                    && !s.discard
-                    && !s.streaming
-                    && now >= s.started.saturating_add(request),
-            );
-            if late {
+            let id = s.id;
+            if s.stalled().is_some_and(late) {
+                // Whoever reads this response has stopped. The others on
+                // the connection may be somebody else's, behind a proxy.
+                self.stream_error(id, ErrorCode::Cancel);
+                continue;
+            }
+            if s.recv_open && !s.discard && !s.streaming && late(s.started) {
                 self.reject(id, StatusCode::REQUEST_TIMEOUT);
             }
             // A rejected stream stays in place until its response is sent.
@@ -821,16 +938,9 @@ impl Connection {
         if payload.len() != 4 {
             return self.fail(ErrorCode::FrameSize);
         }
-        let Some(idx) = self.find(h.stream) else {
-            return;
-        };
-        if self.streams.get(idx).is_some_and(|s| !s.responded) {
-            self.peer_resets += 1;
-            if self.peer_resets > RESET_ALLOWANCE + 2 * self.completed {
-                return self.fail(ErrorCode::EnhanceYourCalm);
-            }
+        if let Some(idx) = self.find(h.stream) {
+            self.remove(idx, true);
         }
-        self.remove(idx, true);
     }
 
     fn on_data(&mut self, h: FrameHeader, payload: &[u8]) {
@@ -887,14 +997,18 @@ impl Connection {
             if s.received > max_body && !s.streaming {
                 self.reject(id, StatusCode::PAYLOAD_TOO_LARGE);
             } else {
-                if let Some(req) = &mut s.req {
-                    req.body.extend_from_slice(data);
-                } else if s.streaming && !data.is_empty() {
-                    if s.inbox.capacity() == 0 {
-                        s.inbox = kinetio_http_core::pool::take();
+                if s.streaming {
+                    if !data.is_empty() {
+                        if s.inbox.capacity() == 0 {
+                            s.inbox = pool::take();
+                        }
+                        s.inbox.extend_from_slice(data);
+                        if s.delivered {
+                            self.events.push_back(Event::Data(id));
+                        }
                     }
-                    s.inbox.extend_from_slice(data);
-                    self.events.push_back(Event::Data(id));
+                } else if let Some(req) = &mut s.req {
+                    req.body.extend_from_slice(data);
                 }
                 // Padding is not kept, so its share of the window is
                 // returned at once; body bytes never are, since the window
@@ -1058,11 +1172,12 @@ impl Connection {
             content_length: None,
             received: 0,
             out: None,
+            moved: false,
+            stalled_since: None,
             streaming: false,
             inbox: Vec::new(),
             unreleased: 0,
-            sbuf: Vec::new(),
-            ssent: 0,
+            queue: Queue::default(),
             finish: Finish::Open,
             closed_local: false,
         };
@@ -1091,15 +1206,12 @@ impl Connection {
                     self.reset(id, ErrorCode::Protocol);
                 } else if streamed(&req) {
                     stream.streaming = true;
-                    stream.delivered = true;
+                    stream.req = Some(req);
                     self.streams.push(stream);
                     if expect_continue && !end_stream {
                         self.write_head(id, StatusCode::CONTINUE, &HeaderList::new(), None, false);
                     }
-                    self.events.push_back(Event::Open(req));
-                    if end_stream {
-                        self.events.push_back(Event::End(id));
-                    }
+                    self.arrived(id, self.streams.len() - 1);
                 } else if content_length.is_some_and(|n| n > self.config.max_body as u64) {
                     // Only collected bodies have a size limit.
                     self.recycle(req);
@@ -1118,9 +1230,9 @@ impl Connection {
                         self.write_head(id, StatusCode::CONTINUE, &HeaderList::new(), None, false);
                     }
                 } else {
-                    stream.delivered = true;
+                    stream.req = Some(req);
                     self.streams.push(stream);
-                    self.events.push_back(Event::Request(req));
+                    self.arrived(id, self.streams.len() - 1);
                 }
             }
         }
@@ -1128,7 +1240,10 @@ impl Connection {
 
     /// The peer finished sending the request on `id`.
     fn end_request(&mut self, id: u32) {
-        let Some(s) = self.find(id).and_then(|i| self.streams.get_mut(i)) else {
+        let Some(idx) = self.find(id) else {
+            return;
+        };
+        let Some(s) = self.streams.get_mut(idx) else {
             return;
         };
         s.recv_open = false;
@@ -1138,18 +1253,92 @@ impl Connection {
         if s.content_length.is_some_and(|n| n != s.received) {
             return self.stream_error(id, ErrorCode::Protocol);
         }
-        if s.streaming {
+        if !s.streaming {
+            self.arrived(id, idx);
+        } else if s.delivered {
             self.events.push_back(Event::End(id));
-        } else if let Some(req) = s.req.take() {
-            s.delivered = true;
+        }
+    }
+
+    // ----- starting -----------------------------------------------------
+
+    /// The request on `id`, at `idx`, is here: whole, or its head when it
+    /// is streamed. Start it, now or when its turn comes.
+    fn arrived(&mut self, id: u32, idx: usize) {
+        if self.waiting.is_empty() && self.starts.take() {
+            self.start(idx);
+        } else {
+            self.waiting.push_back(id);
+        }
+    }
+
+    /// Start the requests that wait for it, as far as [`Starts`] allows.
+    fn start_waiting(&mut self) {
+        self.starts.pass(self.now);
+        while let Some(&id) = self.waiting.front() {
+            if !self.starts.take() {
+                break;
+            }
+            self.waiting.pop_front();
+            if let Some(idx) = self.find(id) {
+                self.start(idx);
+            }
+        }
+    }
+
+    /// Hand the request at `idx` to the driver, with what has arrived of
+    /// its body.
+    fn start(&mut self, idx: usize) {
+        let Some(s) = self.streams.get_mut(idx) else {
+            return;
+        };
+        let Some(req) = s.req.take() else {
+            return;
+        };
+        s.delivered = true;
+        if !s.streaming {
             self.events.push_back(Event::Request(req));
+            return;
+        }
+        self.events.push_back(Event::Open(req));
+        if !s.inbox.is_empty() {
+            self.events.push_back(Event::Data(s.id));
+        }
+        if !s.recv_open {
+            self.events.push_back(Event::End(s.id));
+        }
+    }
+
+    /// The response on the stream at `idx` has started.
+    fn answered(&mut self, idx: usize) {
+        let Some(s) = self.streams.get_mut(idx) else {
+            return;
+        };
+        s.responded = true;
+        if s.delivered {
+            self.starts.answered();
+            self.start_waiting();
         }
     }
 
     // ----- stream bookkeeping -------------------------------------------
 
+    /// Since when the peer has left no room for any response, if it still
+    /// leaves none.
+    fn stalled(&self) -> Option<u64> {
+        self.stalled_since.filter(|_| self.conn_send_window <= 0)
+    }
+
     fn find(&self, id: u32) -> Option<usize> {
         self.streams.iter().position(|s| s.id == id)
+    }
+
+    /// The memory that the buffers of the stream at `idx` take.
+    #[cfg(test)]
+    pub(super) fn held(&self, idx: usize) -> usize {
+        self.streams
+            .get(idx)
+            .map_or(0, |s| s.inbox.capacity() + s.queue.capacity())
     }
 
     /// Whether the peer has not opened `id` yet.
@@ -1173,10 +1362,15 @@ impl Connection {
     /// Send RST_STREAM for a stream that is not (or no longer) tracked.
     fn reset(&mut self, id: u32, code: ErrorCode) {
         self.control(|out| frame::write_rst_stream(out, id, code));
-        if let Some(slot) = self.reset_ring.get_mut(self.reset_cursor) {
-            *slot = id;
+        if self.reset_ring.capacity() == 0 {
+            self.reset_ring.reserve_exact(self.remembered);
         }
-        self.reset_cursor = (self.reset_cursor + 1) % RESET_RING;
+        if self.reset_ring.len() < self.remembered {
+            self.reset_ring.push(id);
+        } else if let Some(slot) = self.reset_ring.get_mut(self.reset_cursor) {
+            *slot = id;
+            self.reset_cursor = (self.reset_cursor + 1) % self.remembered;
+        }
     }
 
     /// A stream error (RFC 9113 section 5.4.2): reset the stream and
@@ -1195,14 +1389,17 @@ impl Connection {
             return;
         }
         let stream = self.streams.swap_remove(idx);
+        if !self.waiting.is_empty() {
+            self.waiting.retain(|&id| id != stream.id);
+        }
         if let Some(req) = stream.req {
             self.recycle(req);
         }
         if let Some(sent) = stream.out {
             sent.body.recycle();
         }
-        kinetio_http_core::pool::give(stream.sbuf);
-        kinetio_http_core::pool::give(stream.inbox);
+        pool::give(stream.queue.into_buffer());
+        pool::give(stream.inbox);
         if notify && stream.delivered && !stream.closed_local {
             self.events.push_back(Event::Reset(stream.id));
         }
@@ -1235,7 +1432,6 @@ impl Connection {
             let id = s.id;
             self.reset(id, ErrorCode::NoError);
         }
-        self.completed += 1;
         self.remove(idx, false);
     }
 

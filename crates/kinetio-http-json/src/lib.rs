@@ -6,9 +6,9 @@
 //! JSON whose shape is not known in advance.
 //!
 //! The parser is strict: no trailing commas, comments, leading zeros,
-//! unescaped control characters, lone surrogates or invalid UTF-8, and
-//! nesting is limited to [`MAX_DEPTH`] so hostile input cannot overflow the
-//! stack.
+//! unescaped control characters, lone surrogates or invalid UTF-8.
+//! Nesting is limited to [`MAX_DEPTH`] so hostile input cannot overflow the
+//! stack, and so is the memory that lists and maps take (see [`Parser`]).
 
 #![forbid(unsafe_code)]
 

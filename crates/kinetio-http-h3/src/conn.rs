@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use kinetio_http_codec::date::DATE_LEN;
 use kinetio_http_codec::request::{FieldParser, Parsed, RequestBuf};
-use kinetio_http_core::{Body, HeaderList, Response, StatusCode};
+use kinetio_http_core::{Body, HeaderList, Queue, Response, StatusCode};
 use kinetio_http_quic::conn::{Closed, Connection as Quic, Event as QuicEvent, StreamError};
 use kinetio_http_quic::varint;
 
@@ -142,9 +142,8 @@ struct Request {
     data_notified: bool,
     content_length: Option<u64>,
     received: u64,
-    /// Frames to write, and how much of them QUIC has taken.
-    out: Vec<u8>,
-    out_sent: usize,
+    /// Frames that QUIC has not taken yet.
+    out: Queue,
     /// The body of a response given whole, after `out`.
     body: Body,
     body_sent: usize,
@@ -168,8 +167,7 @@ impl Request {
             data_notified: false,
             content_length: None,
             received: 0,
-            out: Vec::new(),
-            out_sent: 0,
+            out: Queue::default(),
             body: Body::Empty,
             body_sent: 0,
             finish: false,
@@ -293,7 +291,7 @@ impl Connection {
 
     /// Give a request's buffers back for reuse.
     pub fn recycle(&mut self, mut req: RequestBuf) {
-        if self.pool.len() < 32 {
+        if self.pool.len() < 32 && req.is_reusable() {
             req.clear();
             self.pool.push(req);
         }
@@ -892,9 +890,9 @@ impl Connection {
         let (status, headers, body) = response.into_parts();
         let content_length = (!status.is_bodyless()).then_some(body.len());
         let send_body = !head_only && !status.is_bodyless() && !body.is_empty();
-        self.write_head(&mut out, Some(status), &headers, content_length);
+        self.write_head(out.back(), Some(status), &headers, content_length);
         if send_body {
-            write_frame_header(&mut out, frame::DATA, body.len());
+            write_frame_header(out.back(), frame::DATA, body.len());
         }
         if let Some(request) = self.requests.get_mut(&id) {
             request.out = out;
@@ -920,7 +918,7 @@ impl Connection {
         else {
             return;
         };
-        self.write_head(&mut out, Some(status), headers, None);
+        self.write_head(out.back(), Some(status), headers, None);
         if let Some(request) = self.requests.get_mut(&id) {
             request.out = out;
             request.finish |= end;
@@ -932,8 +930,9 @@ impl Connection {
     pub fn send_data(&mut self, id: u64, data: &mut Vec<u8>) {
         if let Some(request) = self.requests.get_mut(&id).filter(|r| !r.finish) {
             if !data.is_empty() {
-                write_frame_header(&mut request.out, frame::DATA, data.len());
-                request.out.extend_from_slice(data);
+                let out = request.out.back();
+                write_frame_header(out, frame::DATA, data.len());
+                out.extend_from_slice(data);
             }
         }
         data.clear();
@@ -947,7 +946,7 @@ impl Connection {
         self.requests
             .get(&id)
             .filter(|request| !request.finish)
-            .map(|request| request.out.len() - request.out_sent)
+            .map(|request| request.out.len())
     }
 
     /// End a streamed response, with trailers if given.
@@ -960,7 +959,7 @@ impl Connection {
             return;
         };
         if let Some(trailers) = trailers {
-            self.write_head(&mut out, None, &trailers, None);
+            self.write_head(out.back(), None, &trailers, None);
         }
         if let Some(request) = self.requests.get_mut(&id) {
             request.out = out;
@@ -999,11 +998,10 @@ impl Connection {
             return;
         };
         let mut failed = false;
-        while request.out_sent < request.out.len() {
-            let pending = request.out.get(request.out_sent..).unwrap_or(&[]);
-            match self.quic.stream_write(id, pending) {
+        while !request.out.is_empty() {
+            match self.quic.stream_write(id, request.out.bytes()) {
                 Ok(0) => return,
-                Ok(n) => request.out_sent += n,
+                Ok(n) => request.out.consume(n),
                 Err(_) => {
                     failed = true;
                     break;
@@ -1011,8 +1009,6 @@ impl Connection {
             }
         }
         if !failed {
-            request.out.clear();
-            request.out_sent = 0;
             while request.body_sent < request.body.len() {
                 let pending = request
                     .body

@@ -1,5 +1,6 @@
 //! The standard health checking service, `grpc.health.v1.Health`.
 
+use std::collections::BTreeMap;
 use std::future::poll_fn;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Poll, Waker};
@@ -64,7 +65,27 @@ struct State {
     services: Vec<(String, bool)>,
     /// Bumped on every change, so watchers can tell they missed one.
     version: u64,
-    watchers: Vec<Waker>,
+    /// Those waiting for a change, by the number of each.
+    watchers: BTreeMap<u64, Waker>,
+    /// The number of the next watcher.
+    next: u64,
+}
+
+/// One that waits for a change. It is forgotten when it is dropped, as
+/// happens when its caller has gone: a waker left behind would keep the
+/// memory of the whole call.
+struct Watcher<'a> {
+    health: &'a Health,
+    number: u64,
+}
+
+impl Drop for Watcher<'_> {
+    fn drop(&mut self) {
+        // The lock is given back at the end of this line, before the waker
+        // is dropped.
+        let waker = self.health.lock().watchers.remove(&self.number);
+        drop(waker);
+    }
 }
 
 /// The health service. Clones share one state, across cores: keep one to
@@ -108,7 +129,7 @@ impl Health {
             state.version += 1;
             std::mem::take(&mut state.watchers)
         };
-        watchers.into_iter().for_each(Waker::wake);
+        watchers.into_values().for_each(Waker::wake);
     }
 
     fn status(&self, service: &str) -> (Option<i32>, u64) {
@@ -121,14 +142,27 @@ impl Health {
         (status, state.version)
     }
 
+    fn watcher(&self) -> Watcher<'_> {
+        let mut state = self.lock();
+        let number = state.next;
+        state.next += 1;
+        Watcher {
+            health: self,
+            number,
+        }
+    }
+
     /// Wait until the state has changed since `version`.
     async fn changed(&self, version: u64) {
+        let watcher = self.watcher();
         poll_fn(|cx| {
             let mut state = self.lock();
             if state.version != version {
                 return Poll::Ready(());
             }
-            state.watchers.push(cx.waker().clone());
+            let before = state.watchers.insert(watcher.number, cx.waker().clone());
+            drop(state);
+            drop(before);
             Poll::Pending
         })
         .await;
@@ -167,5 +201,52 @@ impl GrpcService for Health {
             }
             _ => Err(Status::unimplemented("unknown method")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Wake};
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Woken(AtomicUsize);
+
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn watchers_that_leave_are_forgotten() {
+        let health = Health::new();
+        let (_, version) = health.status("");
+        let woken = Arc::new(Woken::default());
+        let waker = Waker::from(woken.clone());
+        let mut cx = Context::from_waker(&waker);
+
+        let mut stays = pin!(health.changed(version));
+        for _ in 0..10 {
+            let mut leaves = pin!(health.changed(version));
+            // Whoever is asked again does not wait twice.
+            for _ in 0..3 {
+                assert!(stays.as_mut().poll(&mut cx).is_pending());
+                assert!(leaves.as_mut().poll(&mut cx).is_pending());
+            }
+            assert_eq!(health.lock().watchers.len(), 2);
+        }
+        assert_eq!(health.lock().watchers.len(), 1);
+        // This, the context's and the one watcher's.
+        assert_eq!(Arc::strong_count(&woken), 3);
+
+        health.set_serving("", false);
+        assert_eq!(woken.0.load(Ordering::SeqCst), 1);
+        assert!(stays.as_mut().poll(&mut cx).is_ready());
+        assert!(health.lock().watchers.is_empty());
     }
 }

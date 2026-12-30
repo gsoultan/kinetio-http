@@ -39,7 +39,7 @@ use kinetio_http_codec::ws::{
     base64_encode, encode_close, encode_frame, is_valid_key, parse_close, parse_header, unmask,
     Opcode, ACCEPT_GUID,
 };
-use kinetio_http_core::{HeaderList, Request, StatusCode, Version};
+use kinetio_http_core::{pool, HeaderList, Request, StatusCode, Version};
 use kinetio_http_service::stream::{BodyReader, ResponseWriter};
 
 pub use kinetio_http_codec::ws::close;
@@ -300,6 +300,7 @@ impl WebSocket {
                 }
             }
             self.inbuf.drain(..end);
+            pool::trim(&mut self.inbuf);
             if broken {
                 return self.fail(close::PROTOCOL_ERROR, Error::Protocol).await;
             }
@@ -399,7 +400,10 @@ impl WebSocket {
 
     /// Write the frame in `out`.
     async fn flush(&mut self) -> Result<(), Error> {
-        if self.writer.write(&self.out).await.is_err() {
+        let sent = self.writer.write(&self.out).await;
+        self.out.clear();
+        pool::trim(&mut self.out);
+        if sent.is_err() {
             self.closed = true;
             return Err(Error::Disconnected);
         }

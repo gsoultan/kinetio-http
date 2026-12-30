@@ -4,6 +4,15 @@
 /// cannot overflow the stack.
 const MAX_DEPTH: u32 = 100;
 
+/// The memory that the lists and maps of any message may take, however
+/// short it is.
+const MEMORY: usize = 16 << 20;
+
+/// The memory that every byte of a message adds to [`MEMORY`]. Ordinary
+/// messages need far less: a list of empty strings, for example, takes
+/// twelve times as much memory as bytes on the wire.
+const MEMORY_PER_BYTE: usize = 64;
+
 /// The wire type in a field key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WireType {
@@ -39,6 +48,8 @@ pub enum DecodeError {
     Depth,
     /// An end-group key without its start.
     Group,
+    /// Lists and maps that take more memory than the [`Reader`] allows.
+    Memory,
 }
 
 impl std::fmt::Display for DecodeError {
@@ -51,6 +62,7 @@ impl std::fmt::Display for DecodeError {
             DecodeError::Utf8 => "string field is not UTF-8",
             DecodeError::Depth => "message nesting too deep",
             DecodeError::Group => "unbalanced group",
+            DecodeError::Memory => "lists and maps take too much memory",
         })
     }
 }
@@ -91,23 +103,82 @@ pub fn put_len_prefixed(out: &mut Vec<u8>, write: impl FnOnce(&mut Vec<u8>)) {
 }
 
 /// Reads fields from a buffer.
+///
+/// An empty element of a list is two bytes of a message but a whole struct
+/// in memory, so the reader also bounds what the lists and maps read from
+/// it take: 16 MiB plus 64 times the length of the message, or what
+/// [`with_memory`](Reader::with_memory) sets. Past that, reading fails with
+/// [`DecodeError::Memory`].
 #[derive(Clone, Debug)]
 pub struct Reader<'a> {
     buf: &'a [u8],
     depth: u32,
+    /// The memory that lists and maps may still take.
+    memory: usize,
 }
 
 impl<'a> Reader<'a> {
     /// A reader over a whole message.
     #[must_use]
     pub fn new(buf: &'a [u8]) -> Reader<'a> {
-        Reader { buf, depth: 0 }
+        Reader {
+            buf,
+            depth: 0,
+            memory: buf
+                .len()
+                .saturating_mul(MEMORY_PER_BYTE)
+                .saturating_add(MEMORY),
+        }
+    }
+
+    /// Let the lists and maps read from here take up to `bytes` of memory,
+    /// whatever the length of the message. Packed numbers, text and bytes
+    /// are not counted: the length of the message bounds those.
+    #[must_use]
+    pub fn with_memory(mut self, bytes: usize) -> Reader<'a> {
+        self.memory = bytes;
+        self
+    }
+
+    /// Count one `T` that goes into a list, a map or a box. The functions
+    /// in [`field`](crate::field) do this themselves; call it for each
+    /// element before reading it when you collect them on your own.
+    ///
+    /// # Errors
+    /// [`DecodeError::Memory`] if lists and maps would now take more memory
+    /// than they may.
+    pub fn claim<T>(&mut self) -> Result<(), DecodeError> {
+        let size = size_of::<T>();
+        // Numbers are free: they take at most eight bytes here and at least
+        // one in the message.
+        if size > size_of::<u64>() {
+            self.memory = self.memory.checked_sub(size).ok_or(DecodeError::Memory)?;
+        }
+        Ok(())
     }
 
     /// Whether everything has been read.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.buf.is_empty()
+    }
+
+    /// What has not been read yet.
+    #[must_use]
+    pub fn rest(&self) -> &'a [u8] {
+        self.buf
+    }
+
+    /// How many numbers of a wire type are packed in what has not been
+    /// read yet.
+    pub(crate) fn packed(&self, wire: WireType) -> usize {
+        match wire {
+            // Only the last byte of a varint has its high bit off.
+            WireType::Varint => self.buf.iter().filter(|&&byte| byte < 0x80).count(),
+            WireType::Fixed64 => self.buf.len() / 8,
+            WireType::Fixed32 => self.buf.len() / 4,
+            WireType::Len | WireType::StartGroup | WireType::EndGroup => 0,
+        }
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
@@ -188,7 +259,9 @@ impl<'a> Reader<'a> {
     }
 
     /// Read a length-delimited value as a reader over its content, one
-    /// level deeper.
+    /// level deeper. The memory that lists and maps in it take is not
+    /// counted here: use [`within`](Reader::within) for a value that may
+    /// hold some.
     ///
     /// # Errors
     /// If the value is malformed or nesting is too deep.
@@ -199,7 +272,23 @@ impl<'a> Reader<'a> {
         Ok(Reader {
             buf: self.bytes()?,
             depth: self.depth + 1,
+            memory: self.memory,
         })
+    }
+
+    /// Read a length-delimited value with `read`, one level deeper. The
+    /// memory that its lists and maps take counts here too.
+    ///
+    /// # Errors
+    /// If the value is malformed, nesting is too deep, or `read` fails.
+    pub fn within<T>(
+        &mut self,
+        read: impl FnOnce(&mut Reader<'a>) -> Result<T, DecodeError>,
+    ) -> Result<T, DecodeError> {
+        let mut inner = self.nested()?;
+        let value = read(&mut inner)?;
+        self.memory = inner.memory;
+        Ok(value)
     }
 
     /// Skip the value of a field with wire type `wire`.

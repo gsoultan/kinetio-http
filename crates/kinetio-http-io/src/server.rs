@@ -50,7 +50,8 @@ pub struct Config {
     /// How long a client may take to send one whole request, from its first
     /// byte. A client that makes no progress reading a response for this
     /// long is disconnected too; one that takes less than about 64 KiB in
-    /// that time may be. Default 30 s.
+    /// that time may be. Over HTTP/2 a client that reads other responses
+    /// meanwhile only loses the one. Default 30 s.
     pub request_timeout: Duration,
     /// How long shutdown waits for requests in flight. Default 5 s.
     pub shutdown_grace: Duration,

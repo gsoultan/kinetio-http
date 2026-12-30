@@ -53,6 +53,10 @@ third-party crates.
 * Limits and timeouts by default: head size, body size, header count,
   request timeout (408), idle keep-alive timeout.
 * A panicking handler becomes a `500`; the server keeps running.
+* A handler whose client has gone is dropped where it waits, so nothing is
+  computed for nobody. Over HTTP/1.1 a client that closes only its sending
+  side counts as gone, as in Go's `net/http`, unless the answer is ready as
+  soon as the request is complete.
 * Graceful shutdown that waits for requests in flight.
 * JSON from scratch: a strict RFC 8259 reader and writer with
   `#[derive(ToJson, FromJson)]`, typed request access (`req.json()`,
@@ -81,7 +85,9 @@ third-party crates.
   A response that ends before its length, or that the handler gives up on
   (`abort`), is cut off rather than passed off as complete. Implementing
   `Service::call_stream` directly, such an exchange allocates nothing once
-  warm (`crates/kinetio-http/tests/bodies.rs`).
+  warm (`crates/kinetio-http/tests/bodies.rs`). The room that a large
+  message took is given back once it has been passed on, and a stream takes
+  no more memory the longer it is (`crates/kinetio-http/tests/buffers.rs`).
 * Server-sent events on top of that: `kinetio_http::sse`.
 * WebSocket (RFC 6455) over HTTP/1.1: `kinetio_http::ws`, with fragmented
   messages, automatic pongs, the closing handshake, subprotocols and a
@@ -89,7 +95,10 @@ third-party crates.
   extension, and not over HTTP/2 or HTTP/3.
 * HTTP/2 abuse limits: concurrent streams, header list and header block
   size, rapid reset (CVE-2023-44487), CONTINUATION and control-frame
-  floods, stalled flow-control windows.
+  floods, stalled flow-control windows. A client that keeps resetting its
+  requests, or stops reading a response, is slowed down or loses that
+  response, never the connection: a proxy may send the requests of all its
+  visitors over one.
 * HTTP/3 server (RFC 9114) over kinetio-http's own QUIC transport (RFC 9000 to
   9002), with buffered and streamed exchanges, trailers and `GOAWAY` on
   shutdown. See [HTTP/3](#http3) below.
@@ -130,18 +139,27 @@ let app = Routes::new().add_service(Greeter).fallback(router);
 Unary, server streaming, client streaming and bidirectional calls are
 supported, as is the standard `grpc.health.v1.Health` service
 (`kinetio_http::grpc::Health`). A `grpc-timeout` deadline or a reset from the
-caller drops the handler. Messages compressed with gzip are accepted,
-and `Routes::send_gzip(true)` compresses responses for callers that
-accept gzip; the message size limit applies after decompression. The
-test suite runs grpc-go against a kinetio-http server.
+caller drops the handler. A caller that goes silent can be given up on too:
+`Routes::read_timeout` says how long a request may bring no bytes at all,
+and `Streaming::set_read_timeout` says it for a single stream. The time
+counts from the last byte and not from the last message, so a large message
+may take as long as it needs over a slow line. Messages compressed with gzip
+are accepted, and `Routes::send_gzip(true)` compresses responses for callers
+that accept gzip; the message size limit applies after decompression. The
+memory that a message's lists and maps take is bounded as well, since an
+empty element is two bytes in the message but a whole struct in memory:
+to 16 MiB plus 64 times the size of the message, or to what
+`Routes::max_message_memory` sets. The test suite runs grpc-go against a
+kinetio-http server.
 
 ### Calling services
 
 `kinetio_http::grpc::Channel` is a gRPC client on kinetio-http's own HTTP/2 client:
 one connection per channel, shared by any number of calls at once, made
 again if it is lost. It does all four call shapes, deadlines
-(`with_timeout`, sent as `grpc-timeout`), metadata, gzip both ways and
-TLS with `h2` chosen by ALPN.
+(`with_timeout`, sent as `grpc-timeout`), a limit on how long the server may
+be silent (`with_read_timeout`), metadata, gzip both ways and TLS with `h2`
+chosen by ALPN.
 
 ```rust
 let channel = Channel::connect("http://127.0.0.1:50051").await?;

@@ -179,6 +179,7 @@ impl FromJson for Value {
                 let mut items = Vec::new();
                 let mut array = parser.array()?;
                 while array.next(parser)? {
+                    parser.claim::<Value>()?;
                     items.push(Value::from_json(parser)?);
                 }
                 Value::Array(items)
@@ -187,6 +188,7 @@ impl FromJson for Value {
                 let mut members = Vec::new();
                 let mut object = parser.object()?;
                 while let Some(key) = object.next_key(parser)? {
+                    parser.claim::<(String, Value)>()?;
                     members.push((key.into_owned(), Value::from_json(parser)?));
                 }
                 Value::Object(members)

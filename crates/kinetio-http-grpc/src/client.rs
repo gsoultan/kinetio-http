@@ -6,11 +6,12 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use kinetio_http_core::{HeaderList, StatusCode};
+use kinetio_http_core::{pool, HeaderList, Queue, StatusCode};
 use kinetio_http_io::{ClientConfig, ClientError, Http2Client, Http2Stream};
 use kinetio_http_protobuf::Message;
 
 use crate::call::{frame_message, next_message, Encoding, ACCEPT_ENCODING};
+use crate::silence::{Silence, FOREVER};
 use crate::status::format_timeout;
 use crate::{Code, Status};
 
@@ -57,6 +58,7 @@ pub struct Channel {
     conn: Rc<Connection>,
     metadata: HeaderList,
     timeout: Option<Duration>,
+    read_timeout: Option<Duration>,
     send_gzip: bool,
     max_message: usize,
 }
@@ -135,6 +137,7 @@ impl Channel {
             }),
             metadata: HeaderList::new(),
             timeout: None,
+            read_timeout: None,
             send_gzip: false,
             max_message: MAX_MESSAGE,
         }
@@ -161,7 +164,21 @@ impl Channel {
     /// server is told (`grpc-timeout`) and gives up too.
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Channel {
-        self.timeout = Some(timeout);
+        self.timeout = Some(timeout.min(FOREVER));
+        self
+    }
+
+    /// Give up on a call when the server sends nothing at all for this long
+    /// while the call waits for its headers or for a response: the wait then
+    /// ends with `DEADLINE_EXCEEDED`. Off by default.
+    ///
+    /// The time starts anew with every byte. So a response of any size may
+    /// take as long as it needs, even over a slow line, and yet a server that
+    /// has gone silent is noticed. The time it takes the server to come up
+    /// with an answer counts too.
+    #[must_use]
+    pub fn with_read_timeout(mut self, limit: Duration) -> Channel {
+        self.read_timeout = Some(limit);
         self
     }
 
@@ -238,8 +255,8 @@ impl Channel {
             plain: Vec::new(),
             head: None,
             encoding: Encoding::Identity,
-            buf: Vec::new(),
-            pos: 0,
+            queue: Queue::default(),
+            silence: Silence::new(self.read_timeout),
             body_done: false,
             status: None,
             _types: PhantomData,
@@ -310,8 +327,9 @@ pub struct ClientCall<Req, Res> {
     /// The response headers, once they have come.
     head: Option<HeaderList>,
     encoding: Encoding,
-    buf: Vec<u8>,
-    pos: usize,
+    /// What has arrived and not been decoded yet.
+    queue: Queue,
+    silence: Silence,
     body_done: bool,
     /// How the call ended, once it has.
     status: Option<Status>,
@@ -331,7 +349,8 @@ impl<Req: Message, Res: Message> ClientCall<Req, Res> {
     ///
     /// # Errors
     /// If the call has already ended (the status it ended with), or the
-    /// deadline passed.
+    /// deadline passed. What the server sent before it ended the call can
+    /// still be read with [`message`](Self::message).
     pub async fn send(&mut self, request: &Req) -> Result<(), Status> {
         if self.sent_close {
             return Err(Status::internal("requests were already closed"));
@@ -349,6 +368,8 @@ impl<Req: Message, Res: Message> ClientCall<Req, Res> {
                 .map_err(|error| transport_status(&error))
         })
         .await;
+        self.out.clear();
+        pool::trim(&mut self.out);
         if sent.is_err() {
             // The server may have ended the call; its status says why.
             if let Some(status) = self.peek_status().await {
@@ -369,9 +390,11 @@ impl<Req: Message, Res: Message> ClientCall<Req, Res> {
     /// them if need be.
     ///
     /// # Errors
-    /// The status the call ended with, if it ended without any.
+    /// The status the call ended with, if it ended without any; or the
+    /// deadline passed, or the server was silent for
+    /// [too long](Channel::with_read_timeout).
     pub async fn headers(&mut self) -> Result<&HeaderList, Status> {
-        self.wait_head().await?;
+        within(self.deadline, self.wait_head()).await?;
         self.head
             .as_ref()
             .ok_or_else(|| self.status.clone().unwrap_or_else(Status::ok))
@@ -381,7 +404,8 @@ impl<Req: Message, Res: Message> ClientCall<Req, Res> {
     /// with OK.
     ///
     /// # Errors
-    /// The status the call ended with, if not OK; or the deadline passed.
+    /// The status the call ended with, if not OK; or the deadline passed, or
+    /// the server was silent for [too long](Channel::with_read_timeout).
     pub async fn message(&mut self) -> Result<Option<Res>, Status> {
         let deadline = self.deadline;
         let result = within(deadline, self.next()).await;
@@ -408,19 +432,24 @@ impl<Req: Message, Res: Message> ClientCall<Req, Res> {
         Ok(response)
     }
 
-    /// The trailers' status, if the call has already ended, without
-    /// waiting long for it.
+    /// The status of a call that the server has ended, if it is not OK,
+    /// without waiting long for it. The messages that came before it are
+    /// kept for [`message`](Self::message).
     async fn peek_status(&mut self) -> Option<Status> {
         let wait = kinetio_http_io::time::timeout(Duration::from_millis(100), async {
-            loop {
-                match self.next().await {
-                    Ok(Some(_)) => {}
-                    Ok(None) => return None,
-                    Err(status) => return Some(status),
-                }
+            self.wait_head().await?;
+            // A call that is over has no more left to read than the stream's
+            // window holds. One that goes on is left alone after a message.
+            while !self.body_done && self.queue.len() <= self.max_message {
+                self.read_more().await?;
             }
+            Ok(self.body_done.then(|| self.end()))
         });
-        wait.await.ok().flatten()
+        let status = match wait.await.ok()? {
+            Ok(end) => end?,
+            Err(status) => status,
+        };
+        (status.code() != Code::Ok).then_some(status)
     }
 
     async fn wait_head(&mut self) -> Result<(), Status> {
@@ -428,9 +457,9 @@ impl<Req: Message, Res: Message> ClientCall<Req, Res> {
             return Ok(());
         }
         let (status, headers) = self
-            .stream
-            .response()
-            .await
+            .silence
+            .until(self.stream.response())
+            .await?
             .map_err(|error| transport_status(&error))?;
         if status != StatusCode::OK {
             let status = http_status(status);
@@ -469,46 +498,49 @@ impl<Req: Message, Res: Message> ClientCall<Req, Res> {
     async fn next(&mut self) -> Result<Option<Res>, Status> {
         self.wait_head().await?;
         loop {
-            let pending = self.buf.get(self.pos..).unwrap_or(&[]);
+            let pending = self.queue.bytes();
             if let Some((used, bytes)) =
                 next_message(pending, self.max_message, self.encoding, &mut self.plain)?
             {
                 let message = Res::decode(bytes)
                     .map_err(|e| Status::internal(format!("malformed response message: {e}")));
-                self.pos += used;
+                self.queue.consume(used);
+                self.plain.clear();
+                pool::trim(&mut self.plain);
                 return message.map(Some);
             }
             if self.body_done {
                 if !pending.is_empty() {
                     return Err(Status::internal("the response ended inside a message"));
                 }
-                let status = match self.status.clone() {
-                    Some(status) => status,
-                    None => {
-                        let status = self
-                            .stream
-                            .trailers()
-                            .and_then(|t| Status::from_headers(&t))
-                            .unwrap_or_else(|| {
-                                Status::internal("the response ended without a status")
-                            });
-                        self.status = Some(status.clone());
-                        status
-                    }
-                };
+                let status = self.end();
                 return if status.code() == Code::Ok {
                     Ok(None)
                 } else {
                     Err(status)
                 };
             }
-            self.buf.drain(..self.pos.min(self.buf.len()));
-            self.pos = 0;
-            match self.stream.read(&mut self.buf).await {
-                Ok(0) => self.body_done = true,
-                Ok(_) => {}
-                Err(error) => return Err(transport_status(&error)),
-            }
+            self.read_more().await?;
         }
+    }
+
+    /// Wait for more of the response, or its end.
+    async fn read_more(&mut self) -> Result<(), Status> {
+        let read = self.stream.read(self.queue.back());
+        let read = self.silence.until(read).await?;
+        self.body_done = read.map_err(|error| transport_status(&error))? == 0;
+        Ok(())
+    }
+
+    /// How the call ended, now that all of the response has come.
+    fn end(&mut self) -> Status {
+        let status = self.status.take().unwrap_or_else(|| {
+            let trailers = self.stream.trailers();
+            trailers
+                .and_then(|trailers| Status::from_headers(&trailers))
+                .unwrap_or_else(|| Status::internal("the response ended without a status"))
+        });
+        self.status = Some(status.clone());
+        status
     }
 }

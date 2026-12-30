@@ -270,6 +270,7 @@ pub fn get_field_mask(parser: &mut Parser<'_>, paths: &mut Vec<String>) -> Resul
     let text = parser.parse_str()?;
     paths.clear();
     for part in text.split(',').filter(|p| !p.is_empty()) {
+        parser.claim::<String>()?;
         let mut path = String::with_capacity(part.len() + 4);
         for c in part.chars() {
             if c.is_ascii_uppercase() {
@@ -384,5 +385,11 @@ mod tests {
         assert_eq!(paths, ["user.display_name", "photo"]);
         get_field_mask(&mut Parser::new(b"\"\""), &mut paths).unwrap();
         assert!(paths.is_empty());
+        // The list they go into has a bound like any other.
+        let mut read =
+            |memory| get_field_mask(&mut Parser::new(b"\"a,b\"").with_memory(memory), &mut paths);
+        let takes = 2 * size_of::<String>();
+        assert!(read(takes).is_ok());
+        assert!(read(takes - 1).is_err());
     }
 }

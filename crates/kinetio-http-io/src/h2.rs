@@ -250,9 +250,73 @@ pub(crate) async fn serve<S: Service + 'static>(
         shared: shared.clone(),
         state: state.clone(),
     };
-    // Set when the writer changes what the reader's timer should wait for.
+    // Set when the writer changes what the reader's timer should wait for,
+    // or leaves events for the reader to act on.
     let rearm = Cell::new(false);
     let (shared, state, rearm) = (&shared, &*state, &rearm);
+
+    // Starts, feeds and stops handlers as the state machine says.
+    let dispatch = || loop {
+        let mut s = shared.borrow_mut();
+        let Some(event) = s.conn.poll_event() else {
+            break;
+        };
+        match event {
+            Event::Request(req) => {
+                let stream = req.stream();
+                drop(s);
+                let task =
+                    kinetio::spawn(handle(shared.clone(), service.clone(), req, peer, epoch));
+                shared.borrow_mut().handlers.push(Handler {
+                    stream,
+                    task,
+                    transport: None,
+                });
+            }
+            Event::Open(req) => {
+                let stream = req.stream();
+                let waker = s.waker.clone();
+                drop(s);
+                let (body, response, transport) = exchange();
+                transport.set_waker(waker);
+                let task = kinetio::spawn(handle_stream(
+                    shared.clone(),
+                    service.clone(),
+                    req,
+                    body,
+                    response,
+                    transport.clone(),
+                    peer,
+                ));
+                shared.borrow_mut().handlers.push(Handler {
+                    stream,
+                    task,
+                    transport: Some(transport),
+                });
+            }
+            Event::Data(stream) => {
+                if let Some(transport) = s.transport(stream).cloned() {
+                    transport.deliver(|into| s.conn.read(stream, into));
+                }
+            }
+            Event::End(stream) => {
+                if let Some(transport) = s.transport(stream) {
+                    transport.end();
+                }
+            }
+            Event::Reset(stream) => {
+                // The client no longer wants the answer, or stopped reading
+                // it: stop working on it.
+                if let Some(at) = s.handlers.iter().position(|h| h.stream == stream) {
+                    let handler = s.handlers.swap_remove(at);
+                    handler.task.abort();
+                    if let Some(transport) = handler.transport {
+                        transport.close();
+                    }
+                }
+            }
+        }
+    };
 
     let reader = async {
         buf.reserve(READ_BUFFER.saturating_sub(buf.len()));
@@ -266,72 +330,7 @@ pub(crate) async fn serve<S: Service + 'static>(
                 });
                 buf.drain(..used.min(buf.len()));
             }
-            loop {
-                let mut s = shared.borrow_mut();
-                let Some(event) = s.conn.poll_event() else {
-                    break;
-                };
-                match event {
-                    Event::Request(req) => {
-                        let stream = req.stream();
-                        drop(s);
-                        let task = kinetio::spawn(handle(
-                            shared.clone(),
-                            service.clone(),
-                            req,
-                            peer,
-                            epoch,
-                        ));
-                        shared.borrow_mut().handlers.push(Handler {
-                            stream,
-                            task,
-                            transport: None,
-                        });
-                    }
-                    Event::Open(req) => {
-                        let stream = req.stream();
-                        let waker = s.waker.clone();
-                        drop(s);
-                        let (body, response, transport) = exchange();
-                        transport.set_waker(waker);
-                        let task = kinetio::spawn(handle_stream(
-                            shared.clone(),
-                            service.clone(),
-                            req,
-                            body,
-                            response,
-                            transport.clone(),
-                            peer,
-                        ));
-                        shared.borrow_mut().handlers.push(Handler {
-                            stream,
-                            task,
-                            transport: Some(transport),
-                        });
-                    }
-                    Event::Data(stream) => {
-                        if let Some(transport) = s.transport(stream).cloned() {
-                            transport.deliver(|into| s.conn.read(stream, into));
-                        }
-                    }
-                    Event::End(stream) => {
-                        if let Some(transport) = s.transport(stream) {
-                            transport.end();
-                        }
-                    }
-                    Event::Reset(stream) => {
-                        // The client no longer wants the answer: stop
-                        // working on it.
-                        if let Some(at) = s.handlers.iter().position(|h| h.stream == stream) {
-                            let handler = s.handlers.swap_remove(at);
-                            handler.task.abort();
-                            if let Some(transport) = handler.transport {
-                                transport.close();
-                            }
-                        }
-                    }
-                }
-            }
+            dispatch();
             shared.borrow_mut().sync_busy(state);
 
             if buf.is_empty() && buf.capacity() > KEEP_CAPACITY {
@@ -347,6 +346,9 @@ pub(crate) async fn serve<S: Service + 'static>(
                 if let Poll::Ready(done) = read.as_mut().poll(cx) {
                     return Poll::Ready(done);
                 }
+                // Not only bytes bring events: a request may have waited for
+                // its start, or a timeout ended a response nobody reads.
+                dispatch();
                 let Some(deadline) = shared.borrow().conn.deadline() else {
                     return Poll::Pending;
                 };
@@ -386,7 +388,7 @@ pub(crate) async fn serve<S: Service + 'static>(
                 s.conn.set_date(&crate::date::now());
                 s.pump(now);
                 s.conn.transmit(&mut out, now);
-                if s.conn.deadline() != before {
+                if s.conn.deadline() != before || s.conn.has_events() {
                     rearm.set(true);
                 }
                 s.writing = !out.is_empty();

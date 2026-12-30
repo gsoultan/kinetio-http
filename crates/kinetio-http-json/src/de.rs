@@ -3,6 +3,15 @@ use std::borrow::Cow;
 /// Deepest nesting of arrays and objects the parser accepts.
 pub const MAX_DEPTH: usize = 128;
 
+/// The memory that the lists and maps of any document may take, however
+/// short it is.
+const MEMORY: usize = 16 << 20;
+
+/// The memory that every byte of a document adds to [`MEMORY`]. Ordinary
+/// documents need far less: a list of empty strings, for example, takes
+/// eight times as much memory as text.
+const MEMORY_PER_BYTE: usize = 64;
+
 /// What went wrong while reading JSON.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -31,6 +40,8 @@ pub enum ErrorKind {
     DuplicateField(&'static str),
     /// A string that is not one of an enum's variants.
     UnknownVariant,
+    /// Lists and maps that take more memory than the [`Parser`] allows.
+    Memory,
 }
 
 /// A JSON reading error and the byte offset where it was detected.
@@ -75,6 +86,7 @@ impl std::fmt::Display for Error {
             ErrorKind::MissingField(name) => return write!(f, "missing field `{name}`"),
             ErrorKind::DuplicateField(name) => write!(f, "duplicate field `{name}`")?,
             ErrorKind::UnknownVariant => f.write_str("unknown variant")?,
+            ErrorKind::Memory => f.write_str("arrays and objects take too much memory")?,
         }
         write!(f, " at byte {}", self.offset)
     }
@@ -86,11 +98,19 @@ impl std::error::Error for Error {}
 ///
 /// [`crate::FromJson`] implementations call the `parse_*` methods for the
 /// value they expect; nothing is read ahead and no tree is built.
+///
+/// An empty element of a list is three bytes of text but a whole struct in
+/// memory, so the parser also bounds what the lists and maps read from it
+/// take: 16 MiB plus 64 times the length of the input, or what
+/// [`with_memory`](Parser::with_memory) sets. Past that, reading fails with
+/// [`ErrorKind::Memory`].
 #[derive(Debug, Clone)]
 pub struct Parser<'a> {
     input: &'a [u8],
     pos: usize,
     depth: usize,
+    /// The memory that lists and maps may still take.
+    memory: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -101,7 +121,40 @@ impl<'a> Parser<'a> {
             input,
             pos: 0,
             depth: 0,
+            memory: input
+                .len()
+                .saturating_mul(MEMORY_PER_BYTE)
+                .saturating_add(MEMORY),
         }
+    }
+
+    /// Let the lists and maps read from here take up to `bytes` of memory,
+    /// whatever the length of the input. Numbers and the text of strings
+    /// are not counted: the length of the input bounds those.
+    #[must_use]
+    pub const fn with_memory(mut self, bytes: usize) -> Parser<'a> {
+        self.memory = bytes;
+        self
+    }
+
+    /// Count one `T` that goes into a list, a map or a box. The types here
+    /// do this themselves; call it for each element before reading it when
+    /// you collect them on your own.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Memory`] if lists and maps would now take more memory
+    /// than they may.
+    pub fn claim<T>(&mut self) -> Result<(), Error> {
+        let size = size_of::<T>();
+        // Numbers are free: they take at most eight bytes here and at least
+        // one in the input.
+        if size > size_of::<u64>() {
+            self.memory = self
+                .memory
+                .checked_sub(size)
+                .ok_or(self.error(ErrorKind::Memory))?;
+        }
+        Ok(())
     }
 
     /// An error of `kind` at the current position.

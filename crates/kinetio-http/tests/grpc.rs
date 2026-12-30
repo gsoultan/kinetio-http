@@ -315,6 +315,35 @@ async fn exercise(channel: Channel, peer: Peer) {
     assert_eq!(count.message().await.unwrap().unwrap().value, 0);
     assert_eq!(count.message().await.unwrap_err().code(), Code::OutOfRange);
 
+    // The server ends these before the requests have ended. That makes a send
+    // fail, and what the server sent before is still there. (grpc-go takes no
+    // second request for this method.)
+    let values: &[i32] = if peer == Peer::Tachyon { &[3, -1] } else { &[] };
+    for &value in values {
+        let mut count = channel
+            .call::<Int32Value, Int32Value>("/tachyon.test.Echo/Count")
+            .await
+            .unwrap();
+        let started = std::time::Instant::now();
+        let failed = loop {
+            if let Err(status) = count.send(&Int32Value { value }).await {
+                break status;
+            }
+            assert!(started.elapsed() < Duration::from_secs(10));
+            kinetio_http::time::sleep(Duration::from_millis(1)).await;
+        };
+        if value < 0 {
+            assert_eq!(failed.code(), Code::OutOfRange);
+            assert_eq!(count.message().await.unwrap().unwrap().value, 0);
+            assert_eq!(count.message().await.unwrap_err().code(), Code::OutOfRange);
+        } else {
+            for want in 1..=value {
+                assert_eq!(count.message().await.unwrap().unwrap().value, want);
+            }
+            assert_eq!(count.message().await.unwrap(), None);
+        }
+    }
+
     // Client streaming.
     let mut sum = channel
         .call::<Int64Value, Int64Value>("/tachyon.test.Echo/Sum")
@@ -510,6 +539,72 @@ fn client_reconnects() {
                 .await
         };
         assert_eq!(call(&channel).await.unwrap().value, "hello x");
+    });
+    server.stop();
+}
+
+/// A request whose lists are short to send but would take more memory than
+/// the service allows is refused, in both formats.
+#[test]
+fn a_request_with_too_many_items_is_refused() {
+    use kinetio_http::client::Client;
+
+    #[derive(Message, Default)]
+    struct Names {
+        #[proto(1)]
+        names: Vec<StringValue>,
+    }
+    struct Lists;
+    impl GrpcService for Lists {
+        const NAME: &'static str = "tachyon.test.Lists";
+
+        async fn call(&self, _: &str, call: Call<'_>) -> Result<(), Status> {
+            call.unary(async |request: Names| {
+                Ok(Int32Value {
+                    value: request.names.len() as i32,
+                })
+            })
+            .await
+        }
+    }
+
+    let server = TestServer::start(Config::default(), || {
+        Routes::new()
+            .max_message_memory(10 * size_of::<StringValue>())
+            .add_service(Lists)
+    });
+    let base = format!("http://{}", server.addr);
+    kinetio::Runtime::new().unwrap().block_on(async move {
+        const PATH: &str = "/tachyon.test.Lists/Count";
+        let channel = Channel::connect(&base).await.unwrap();
+        let count = async |n: usize| {
+            let names = (0..n).map(|_| StringValue::default()).collect();
+            channel.unary::<_, Int32Value>(PATH, &Names { names }).await
+        };
+        assert_eq!(count(10).await.unwrap().value, 10);
+        let refused = count(11).await.unwrap_err();
+        assert_eq!(refused.code(), Code::ResourceExhausted);
+        assert_eq!(
+            refused.message(),
+            "the lists in the request take too much memory; send fewer items at a time"
+        );
+
+        let client = Client::new();
+        for (n, status, answer) in [
+            (10, 200, "{\"value\":10}"),
+            (11, 429, "\"resource_exhausted\""),
+        ] {
+            let response = client
+                .post(&format!("{base}{PATH}"))
+                .header("content-type", "application/json")
+                .body(format!("{{\"names\":[{}]}}", vec!["{}"; n].join(",")).into_bytes())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), status);
+            let body = String::from_utf8_lossy(response.body());
+            assert!(body.contains(answer), "{body}");
+        }
     });
     server.stop();
 }
