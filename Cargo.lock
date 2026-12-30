@@ -184,7 +184,7 @@ dependencies = [
 
 [[package]]
 name = "kinetio-http"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "kinetio",
  "kinetio-http-codec",
@@ -201,11 +201,11 @@ dependencies = [
 
 [[package]]
 name = "kinetio-http-build"
-version = "0.2.6"
+version = "0.2.7"
 
 [[package]]
 name = "kinetio-http-build-tests"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "kinetio",
  "kinetio-http",
@@ -214,22 +214,22 @@ dependencies = [
 
 [[package]]
 name = "kinetio-http-codec"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "kinetio-http-core",
 ]
 
 [[package]]
 name = "kinetio-http-compress"
-version = "0.2.6"
+version = "0.2.7"
 
 [[package]]
 name = "kinetio-http-core"
-version = "0.2.6"
+version = "0.2.7"
 
 [[package]]
 name = "kinetio-http-grpc"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "kinetio-http-compress",
  "kinetio-http-core",
@@ -240,7 +240,7 @@ dependencies = [
 
 [[package]]
 name = "kinetio-http-h3"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "kinetio-http-codec",
  "kinetio-http-core",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "kinetio-http-io"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "kinetio",
  "kinetio-http-codec",
@@ -264,36 +264,36 @@ dependencies = [
 
 [[package]]
 name = "kinetio-http-json"
-version = "0.2.6"
+version = "0.2.7"
 
 [[package]]
 name = "kinetio-http-macros"
-version = "0.2.6"
+version = "0.2.7"
 
 [[package]]
 name = "kinetio-http-protobuf"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "kinetio-http-json",
 ]
 
 [[package]]
 name = "kinetio-http-quic"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "rustls",
 ]
 
 [[package]]
 name = "kinetio-http-service"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "kinetio-http-core",
 ]
 
 [[package]]
 name = "kinetio-http-tls"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "rustls",
  "rustls-platform-verifier",
