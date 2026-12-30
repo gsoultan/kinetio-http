@@ -776,15 +776,18 @@ pub(crate) async fn serve<S: Service + 'static>(
 /// Run the service, turning a panic into `500 Internal Server Error`.
 /// Returns the response and whether the service panicked.
 pub(crate) async fn call<S: Service>(service: &S, request: Request<'_>) -> (Response, bool) {
-    match catch(service.call(request)).await {
+    match catch(pin!(service.call(request))).await {
         Ok(response) => (response, false),
         Err(()) => (Response::new(StatusCode::INTERNAL_SERVER_ERROR), true),
     }
 }
 
 /// Run `future` to completion; `Err` if it panicked.
-pub(crate) async fn catch<F: Future>(future: F) -> Result<F::Output, ()> {
-    let mut future = pin!(future);
+///
+/// It is pinned by the caller. A function that takes a future by value and
+/// pins it has room for it twice, and a handler's future is most of what a
+/// request takes.
+pub(crate) async fn catch<F: Future>(mut future: Pin<&mut F>) -> Result<F::Output, ()> {
     poll_fn(
         |cx| match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
             Ok(poll) => poll.map(Ok),
@@ -792,4 +795,58 @@ pub(crate) async fn catch<F: Future>(future: F) -> Result<F::Output, ()> {
         },
     )
     .await
+}
+
+/// What the future of a function with seven parameters takes.
+#[cfg(test)]
+pub(crate) fn size_of_seven<A, B, C, D, E, F, G, H>(_: impl Fn(A, B, C, D, E, F, G) -> H) -> usize {
+    size_of::<H>()
+}
+
+#[cfg(test)]
+mod tests {
+    use kinetio_http_service::stream::{BodyReader, ResponseWriter};
+
+    use super::*;
+
+    /// A service whose handlers keep `KEPT` bytes while they wait.
+    struct Big;
+
+    const KEPT: usize = 16 * 1024;
+
+    async fn keep() {
+        let kept = [0_u8; KEPT];
+        std::future::pending::<()>().await;
+        std::hint::black_box(&kept);
+    }
+
+    impl Service for Big {
+        async fn call(&self, _: Request<'_>) -> Response {
+            keep().await;
+            Response::text("")
+        }
+
+        async fn call_stream(&self, _: Request<'_>, _: BodyReader, _: ResponseWriter) {
+            keep().await;
+        }
+    }
+
+    /// A handler's future is most of what a request takes, and every
+    /// function on the way to it can easily have room for it twice.
+    #[test]
+    fn a_request_takes_room_for_its_handler_once() {
+        fn size<A, B, F>(_: impl Fn(A, B) -> F) -> usize {
+            size_of::<F>()
+        }
+        let sizes = [
+            size(call::<Big>),
+            size_of_seven(crate::h1_stream::serve::<Big>),
+            crate::h2::size_of_a_stream::<Big>(),
+            #[cfg(feature = "http3")]
+            crate::h3::size_of_a_stream::<Big>(),
+        ];
+        for size in sizes {
+            assert!((KEPT..KEPT * 3 / 2).contains(&size), "{sizes:?}");
+        }
+    }
 }

@@ -120,7 +120,8 @@ pub(crate) async fn serve<S: Service>(
     if stream.takes_files() {
         transport.accept_files();
     }
-    let mut handler = pin!(catch(service.call_stream(request, reader, writer)));
+    let handler = pin!(service.call_stream(request, reader, writer));
+    let mut handler = pin!(catch(handler));
     let raw = mode.upgrade && framing == BodyFraming::None;
     let discard = Cell::new(false);
     let mut inbound = pin!(read_body(stream, &transport, &discard, framing, raw, rest));

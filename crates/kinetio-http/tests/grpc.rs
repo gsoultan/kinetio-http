@@ -668,3 +668,54 @@ fn grpc_web_text_and_cors() {
     });
     server.stop();
 }
+
+/// Takes messages of up to ten bytes, and of more if the headers say so.
+struct Narrow;
+
+impl GrpcService for Narrow {
+    const NAME: &'static str = "test.Narrow";
+
+    async fn call(&self, _: &str, call: Call<'_>) -> Result<(), Status> {
+        let known = call.metadata().get("x-token").is_some();
+        let call = call.max_message_size(if known { usize::MAX } else { 10 });
+        call.unary(async |request: StringValue| Ok(request)).await
+    }
+}
+
+/// A service reads no more of a message than it allows the caller, and
+/// `Routes` stays the limit for all.
+#[test]
+fn a_service_can_narrow_what_it_reads() {
+    let server = TestServer::start(Config::default(), || {
+        let routes = Routes::new().max_message_size(1000);
+        routes.add_service(Narrow)
+    });
+    // Says that it has `length` bytes, and sends the first `sent` of them.
+    let ask = |token: &str, length: usize, sent: usize| {
+        let mut message = vec![10, 0];
+        let text = length - 2 - usize::from(length > 129);
+        if length > 129 {
+            message[1] = (text % 128 + 128) as u8;
+            message.push((text / 128) as u8);
+        } else {
+            message[1] = text as u8;
+        }
+        message.resize(length, b'x');
+        let mut all = format!(
+            "POST /test.Narrow/Say HTTP/1.1\r\nhost: t\r\ncontent-type: application/proto\r\n\
+             connect-protocol-version: 1\r\n{token}content-length: {length}\r\n\r\n"
+        )
+        .into_bytes();
+        all.extend_from_slice(&message[..sent]);
+        let reply = server.connect().request(&all);
+        assert!(reply.status != 200 || reply.body == message);
+        reply.status
+    };
+    assert_eq!(ask("", 10, 10), 200);
+    assert_eq!(ask("", 11, 11), 429);
+    // The answer does not wait for the rest.
+    assert_eq!(ask("", 900, 20), 429);
+    assert_eq!(ask("x-token: a\r\n", 1000, 1000), 200);
+    assert_eq!(ask("x-token: a\r\n", 1001, 1001), 429);
+    server.stop();
+}
