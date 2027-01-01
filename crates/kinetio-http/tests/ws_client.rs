@@ -184,6 +184,7 @@ fn a_receive_cut_short_loses_nothing() {
             .await
             .unwrap();
         socket.set_max_message(64 << 20);
+        let opened = socket.last_heard();
         socket
             .send(&WsMessage::Text("big 20000000".into()))
             .await
@@ -205,6 +206,7 @@ fn a_receive_cut_short_loses_nothing() {
             }
         }
         assert_eq!(big.unwrap(), vec![7u8; 20_000_000]);
+        assert!(socket.last_heard() > opened);
     });
     server.stop();
 }

@@ -14,7 +14,7 @@ use std::future::poll_fn;
 use std::hash::{BuildHasher, Hasher};
 use std::rc::Rc;
 use std::task::{Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kinetio::JoinHandle;
 use kinetio_http_codec::h1::{encode_request_head, parse_response_head, ResponseFraming, Url};
@@ -133,8 +133,9 @@ struct Incoming {
 /// What the task that reads the connection has read. It reads on its own
 /// so that a receive cut short loses nothing: a read in flight owns its
 /// buffer until it ends.
-#[derive(Default)]
 struct Inbound {
+    /// When anything last came.
+    heard: Instant,
     /// Bytes that are not yet a whole frame.
     buf: Vec<u8>,
     /// The connection has ended, or failed.
@@ -166,7 +167,10 @@ async fn read_all(io: Rc<Io>, inbound: Rc<RefCell<Inbound>>) {
         chunk = back;
         let mut state = inbound.borrow_mut();
         match read {
-            Ok(n) if n > 0 => state.buf.extend_from_slice(&chunk),
+            Ok(n) if n > 0 => {
+                state.buf.extend_from_slice(&chunk);
+                state.heard = Instant::now();
+            }
             _ => state.ended = true,
         }
         if let Some(waker) = state.receiver.take() {
@@ -416,8 +420,12 @@ impl WebSocketClient {
             .map(|p| p.trim().to_owned());
         let io = Rc::new(io);
         let inbound = Rc::new(RefCell::new(Inbound {
+            heard: Instant::now(),
             buf,
-            ..Inbound::default()
+            ended: false,
+            want: 0,
+            receiver: None,
+            reader: None,
         }));
         let reading = kinetio::spawn(read_all(io.clone(), inbound.clone()));
         Ok(WebSocketClient {
@@ -446,6 +454,14 @@ impl WebSocketClient {
     /// ends the connection with [`close::TOO_BIG`].
     pub fn set_max_message(&self, bytes: usize) {
         self.max_message.set(bytes);
+    }
+
+    /// When anything last came from the server, a part of a message or a
+    /// ping included; the socket's opening before that. A quiet server can
+    /// be told from one sending a large message slowly.
+    #[must_use]
+    pub fn last_heard(&self) -> Instant {
+        self.inbound.borrow().heard
     }
 
     /// The status code and reason of the server's close frame, once
