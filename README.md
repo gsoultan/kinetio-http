@@ -92,7 +92,10 @@ third-party crates.
 * WebSocket (RFC 6455) over HTTP/1.1: `kinetio_http::ws`, with fragmented
   messages, automatic pongs, the closing handshake, subprotocols and a
   message size limit. Tested against gorilla/websocket. No compression
-  extension, and not over HTTP/2 or HTTP/3.
+  extension, and not over HTTP/2 or HTTP/3. `WebSocket::into_shared`
+  sends and receives at once, and `client::WebSocketClient` is the other
+  end: over TCP or TLS, for streams that must pass a proxy speaking
+  HTTP/1.1 to the server behind it.
 * HTTP/2 abuse limits: concurrent streams, header list and header block
   size, rapid reset (CVE-2023-44487), CONTINUATION and control-frame
   floods, stalled flow-control windows. A client that keeps resetting its
