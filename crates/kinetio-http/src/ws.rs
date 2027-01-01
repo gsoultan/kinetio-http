@@ -35,7 +35,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::task::Waker;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kinetio_http_codec::ws::{
     accept_key, encode_close, encode_frame, is_valid_key, parse_close, parse_header, unmask, Opcode,
@@ -444,6 +444,7 @@ impl WebSocket {
             closed: Cell::new(self.closed),
             peer_close: RefCell::new(self.peer_close),
             protocol: self.protocol,
+            heard: Cell::new(Instant::now()),
         }
     }
 }
@@ -477,6 +478,8 @@ pub struct SharedWebSocket {
     closed: Cell<bool>,
     peer_close: RefCell<Option<(Option<u16>, String)>>,
     protocol: Option<String>,
+    /// When anything last came from the client.
+    heard: Cell<Instant>,
 }
 
 /// The write lock, with the writer taken out for its time.
@@ -535,6 +538,15 @@ impl SharedWebSocket {
     #[must_use]
     pub fn close_reason(&self) -> Option<(Option<u16>, String)> {
         self.peer_close.borrow().clone()
+    }
+
+    /// When anything last came from the client, a part of a message or a
+    /// pong included, as a receive read it; the socket's start before
+    /// that. A quiet client can be told from one sending a large message
+    /// slowly.
+    #[must_use]
+    pub fn last_heard(&self) -> Instant {
+        self.heard.get()
     }
 
     /// Wait for the next message. `Ok(None)` means the client closed the
@@ -747,7 +759,10 @@ impl SharedWebSocket {
             None => Ok(0),
         };
         match read {
-            Ok(n) if n > 0 => Ok(()),
+            Ok(n) if n > 0 => {
+                self.heard.set(Instant::now());
+                Ok(())
+            }
             _ => {
                 self.closed.set(true);
                 Err(Error::Disconnected)
