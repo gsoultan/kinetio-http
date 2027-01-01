@@ -1,6 +1,7 @@
-//! WebSocket framing (RFC 6455 section 5), for the server side of a
-//! connection: frames from the client arrive masked, frames to it leave
-//! unmasked.
+//! WebSocket framing (RFC 6455 section 5). Frames from a client are
+//! masked and frames from a server are not: [`parse_header`] and
+//! [`encode_frame`] are a server's, [`parse_server_header`] and
+//! [`encode_masked_frame`] a client's.
 
 /// What a frame carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,7 +82,7 @@ pub enum FrameError {
     ReservedBits,
     /// The opcode is not one RFC 6455 defines.
     UnknownOpcode,
-    /// A frame from a client is not masked.
+    /// A frame from a client is not masked, or one from a server is.
     Unmasked,
     /// A control frame is fragmented or carries more than 125 bytes.
     BadControlFrame,
@@ -94,7 +95,7 @@ impl std::fmt::Display for FrameError {
         f.write_str(match self {
             FrameError::ReservedBits => "reserved bits set",
             FrameError::UnknownOpcode => "unknown opcode",
-            FrameError::Unmasked => "client frame not masked",
+            FrameError::Unmasked => "frame masked wrongly for its sender",
             FrameError::BadControlFrame => "bad control frame",
             FrameError::BadLength => "bad payload length",
         })
@@ -124,6 +125,20 @@ pub struct FrameHeader {
 /// # Errors
 /// If the client may not send such a frame.
 pub fn parse_header(buf: &[u8]) -> Result<Option<FrameHeader>, FrameError> {
+    parse(buf, true)
+}
+
+/// Parse the header of a frame from a server, which is not masked: its
+/// [`FrameHeader::mask`] is all zeros, so [`unmask`] leaves the payload
+/// as it is. `Ok(None)` means more bytes are needed.
+///
+/// # Errors
+/// If a server may not send such a frame, a masked one included.
+pub fn parse_server_header(buf: &[u8]) -> Result<Option<FrameHeader>, FrameError> {
+    parse(buf, false)
+}
+
+fn parse(buf: &[u8], masked: bool) -> Result<Option<FrameHeader>, FrameError> {
     let (Some(&first), Some(&second)) = (buf.first(), buf.get(1)) else {
         return Ok(None);
     };
@@ -132,7 +147,7 @@ pub fn parse_header(buf: &[u8]) -> Result<Option<FrameHeader>, FrameError> {
     }
     let opcode = Opcode::from_bits(first & 0x0F).ok_or(FrameError::UnknownOpcode)?;
     let fin = first & 0x80 != 0;
-    if second & 0x80 == 0 {
+    if masked != (second & 0x80 != 0) {
         return Err(FrameError::Unmasked);
     }
     let short = second & 0x7F;
@@ -162,6 +177,15 @@ pub fn parse_header(buf: &[u8]) -> Result<Option<FrameHeader>, FrameError> {
         }
         short => (u64::from(short), 2),
     };
+    if !masked {
+        return Ok(Some(FrameHeader {
+            fin,
+            opcode,
+            mask: [0; 4],
+            len,
+            header_len: at,
+        }));
+    }
     let Some(&[a, b, c, d]) = buf.get(at..at + 4) else {
         return Ok(None);
     };
@@ -194,17 +218,41 @@ pub fn unmask(payload: &mut [u8], mask: [u8; 4]) {
 /// Append an unmasked frame, as a server sends them.
 pub fn encode_frame(out: &mut Vec<u8>, opcode: Opcode, fin: bool, payload: &[u8]) {
     out.push(opcode.bits() | if fin { 0x80 } else { 0 });
-    let len = payload.len();
+    push_length(out, payload.len(), 0);
+    out.extend_from_slice(payload);
+}
+
+/// Append a frame masked with `mask`, as a client sends them. The mask
+/// should be new and unpredictable for each frame.
+pub fn encode_masked_frame(
+    out: &mut Vec<u8>,
+    opcode: Opcode,
+    fin: bool,
+    payload: &[u8],
+    mask: [u8; 4],
+) {
+    out.push(opcode.bits() | if fin { 0x80 } else { 0 });
+    push_length(out, payload.len(), 0x80);
+    out.extend_from_slice(&mask);
+    let at = out.len();
+    out.extend_from_slice(payload);
+    if let Some(body) = out.get_mut(at..) {
+        unmask(body, mask);
+    }
+}
+
+/// Append a payload length in its shortest form, with `mask_bit` set on
+/// its first byte.
+fn push_length(out: &mut Vec<u8>, len: usize, mask_bit: u8) {
     if len < 126 {
-        out.push(len as u8);
+        out.push(len as u8 | mask_bit);
     } else if let Ok(len) = u16::try_from(len) {
-        out.push(126);
+        out.push(126 | mask_bit);
         out.extend_from_slice(&len.to_be_bytes());
     } else {
-        out.push(127);
+        out.push(127 | mask_bit);
         out.extend_from_slice(&(len as u64).to_be_bytes());
     }
-    out.extend_from_slice(payload);
 }
 
 /// Append a close frame. `reason` is cut to fit the 125 bytes a control
@@ -219,6 +267,17 @@ pub fn encode_close(out: &mut Vec<u8>, code: u16, reason: &str) {
     out.push((2 + reason.len()) as u8);
     out.extend_from_slice(&code.to_be_bytes());
     out.extend_from_slice(reason.as_bytes());
+}
+
+/// Append the payload of a close frame: `code`, then `reason` cut to
+/// fit the 125 bytes a control frame may carry, at a character boundary.
+pub fn close_payload(out: &mut Vec<u8>, code: u16, reason: &str) {
+    let mut end = reason.len().min(123);
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    out.extend_from_slice(&code.to_be_bytes());
+    out.extend_from_slice(reason.get(..end).unwrap_or("").as_bytes());
 }
 
 /// What a close frame's payload says: the status code, if one was given,
@@ -281,6 +340,20 @@ pub fn is_valid_key(key: &str) -> bool {
 /// Appended to the client's key before hashing (RFC 6455 section 1.3).
 pub const ACCEPT_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
+/// The `Sec-WebSocket-Accept` value for a client's key: the base64 of
+/// the SHA-1 of the key and [`ACCEPT_GUID`]. It proves the server read
+/// the handshake, and has nothing to do with secrecy.
+#[must_use]
+pub fn accept_key(key: &str) -> String {
+    let mut input = Vec::with_capacity(key.len() + ACCEPT_GUID.len());
+    input.extend_from_slice(key.as_bytes());
+    input.extend_from_slice(ACCEPT_GUID.as_bytes());
+    let hash = crate::sha1::digest(&input);
+    let mut out = Vec::with_capacity(28);
+    base64_encode(&mut out, &hash);
+    String::from_utf8(out).unwrap_or_default()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
@@ -305,6 +378,56 @@ mod tests {
         unmask(&mut masked, mask);
         out.extend_from_slice(&masked);
         out
+    }
+
+    #[test]
+    fn a_client_masks_what_it_sends() {
+        // Section 5.7's "Hello", masked as a client sends it.
+        let mut out = Vec::new();
+        encode_masked_frame(
+            &mut out,
+            Opcode::Text,
+            true,
+            b"Hello",
+            [0x37, 0xfa, 0x21, 0x3d],
+        );
+        assert_eq!(
+            out,
+            [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]
+        );
+        for len in [0, 125, 126, 65535, 65536] {
+            let payload: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            let mut out = Vec::new();
+            encode_masked_frame(&mut out, Opcode::Binary, false, &payload, [1, 2, 3, 4]);
+            assert_eq!(out, client_frame(0x02, &payload, [1, 2, 3, 4]));
+            let header = parse_header(&out).unwrap().unwrap();
+            let mut body = out[header.header_len..].to_vec();
+            unmask(&mut body, header.mask);
+            assert_eq!(body, payload);
+        }
+    }
+
+    #[test]
+    fn a_client_reads_what_a_server_sends() {
+        for len in [0, 5, 126, 70000] {
+            let payload: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            let mut out = Vec::new();
+            encode_frame(&mut out, Opcode::Binary, true, &payload);
+            let header = parse_server_header(&out).unwrap().unwrap();
+            assert_eq!((header.fin, header.opcode), (true, Opcode::Binary));
+            assert_eq!(header.len, len as u64);
+            assert_eq!(&out[header.header_len..], &payload[..]);
+            assert_eq!(parse_server_header(&out[..header.header_len - 1]), Ok(None));
+        }
+        // A server may not mask; a client must.
+        let masked = client_frame(0x82, b"x", [1, 2, 3, 4]);
+        assert_eq!(parse_server_header(&masked), Err(FrameError::Unmasked));
+        let mut unmasked = Vec::new();
+        encode_frame(&mut unmasked, Opcode::Binary, true, b"x");
+        assert_eq!(parse_header(&unmasked), Err(FrameError::Unmasked));
+        let mut payload = Vec::new();
+        close_payload(&mut payload, close::NORMAL, "bye");
+        assert_eq!(parse_close(&payload), Ok((Some(close::NORMAL), "bye")));
     }
 
     #[test]

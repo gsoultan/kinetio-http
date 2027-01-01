@@ -29,6 +29,7 @@ mod tls;
 #[cfg(feature = "tls")]
 mod tls_stream;
 mod write_file;
+mod ws_client;
 
 pub use balance::Balance;
 pub use client::{Client, ClientBuilder, ClientError, ClientResponse, RequestBuilder};
@@ -46,6 +47,7 @@ pub use server::serve_unix_on;
 pub use server::{serve_on, Config, CoreServer, Server, Shutdown};
 pub use tls::ClientConfig;
 pub use write_file::write_file;
+pub use ws_client::{WebSocketClient, WsConnectError, WsError, WsMessage};
 
 /// Timers on the current core's runtime.
 pub mod time {
