@@ -47,7 +47,6 @@ macro_rules! include_protos {
     };
 }
 mod router;
-mod sha1;
 pub mod sse;
 pub mod ws;
 
@@ -70,7 +69,8 @@ pub use router::{routing, MethodRouter, RouteError, Router};
 pub mod client {
     pub use kinetio_http_io::{
         Client, ClientBuilder, ClientConn, ClientError, ClientResponse, ConnError, ConnResponse,
-        Http2Client, Http2Stream, Proxies, Proxy, RequestBuilder,
+        Http2Client, Http2Stream, Proxies, Proxy, RequestBuilder, WebSocketClient, WsConnectError,
+        WsError, WsMessage,
     };
 }
 pub use kinetio_http_service::{service_fn, Layer, Service, ServiceExt, ServiceFn};
