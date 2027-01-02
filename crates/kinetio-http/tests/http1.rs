@@ -358,6 +358,25 @@ fn shutdown_waits_for_requests_in_flight() {
     assert!(std::net::TcpStream::connect(addr).is_err());
 }
 
+/// A client that was accepted has no way to tell that its first request was
+/// not seen. It is answered, and one that says nothing is not waited for long.
+#[test]
+fn shutdown_waits_for_the_first_request_of_a_connection() {
+    let server = server();
+    let (mut late, _silent) = (server.connect(), server.connect());
+    std::thread::sleep(Duration::from_millis(50));
+    let started = Instant::now();
+    let client = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        late.send(&get_req("/"));
+        let reply = late.read_reply(false);
+        (reply.status, reply.header("connection").map(str::to_owned))
+    });
+    server.stop();
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(client.join().unwrap(), (200, Some("close".to_owned())));
+}
+
 #[test]
 fn multi_core_server_serves_and_stops() {
     // Pick a free port, then let every core bind it with SO_REUSEPORT.
