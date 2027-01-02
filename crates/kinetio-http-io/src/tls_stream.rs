@@ -3,10 +3,12 @@
 use std::cell::{Cell, RefCell};
 use std::future::poll_fn;
 use std::io;
+use std::rc::Rc;
 use std::task::{Poll, Waker};
 use std::time::Duration;
 
 use kinetio::net::TcpStream;
+use kinetio_http_core::TlsInfo;
 use kinetio_http_tls::{ClientConfig, Connection, ServerConfig};
 
 use crate::io::Io;
@@ -20,8 +22,8 @@ const TLS_WRITE: usize = 64 * 1024;
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 impl Io {
-    /// A TLS stream over `tcp`, its handshake still to come: the first
-    /// read performs it.
+    /// A TLS stream over `tcp`, its handshake still to come: see
+    /// [`TlsStream::settle`].
     ///
     /// # Errors
     /// If the configuration cannot serve connections.
@@ -83,8 +85,7 @@ impl TlsStream {
     }
 
     /// Exchange handshake messages until the connection is ready for
-    /// application data. A server's stream does this within its first
-    /// read; a client must finish it before writing.
+    /// application data. Either side must finish it before writing.
     async fn handshake(&self) -> io::Result<()> {
         loop {
             self.flush().await?;
@@ -107,6 +108,12 @@ impl TlsStream {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, error));
             }
         }
+    }
+
+    /// Complete the handshake, and say what it settled.
+    pub(crate) async fn settle(&self) -> io::Result<Option<Rc<TlsInfo>>> {
+        self.handshake().await?;
+        Ok(self.tls.borrow().info().map(Rc::new))
     }
 
     async fn lock(&self) -> Writing<'_> {

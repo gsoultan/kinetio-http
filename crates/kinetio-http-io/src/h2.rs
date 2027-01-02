@@ -8,7 +8,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::future::{poll_fn, Future};
-use std::net::SocketAddr;
 use std::pin::pin;
 use std::rc::Rc;
 use std::task::{Poll, Waker};
@@ -22,6 +21,7 @@ use kinetio_http_service::stream::{exchange, BodyReader, ResponseWriter, Transpo
 use kinetio_http_service::Service;
 
 use crate::io::Io;
+use crate::remote::Remote;
 use crate::server::{Config, CoreState};
 
 /// Least free space in the read buffer before a read.
@@ -157,15 +157,14 @@ fn millis_since(epoch: Instant) -> u64 {
 
 /// The view of a request head (and body, once there is one) that services
 /// are given.
-fn view<'a>(req: &'a RequestBuf, body: &'a [u8], peer: Option<SocketAddr>) -> Request<'a> {
-    Request::new(
+fn view<'a>(req: &'a RequestBuf, body: &'a [u8], remote: &'a Remote) -> Request<'a> {
+    remote.sign(Request::new(
         req.method(),
         req.target(),
         Version::Http2,
         req.headers(),
         body,
-    )
-    .with_peer(peer)
+    ))
 }
 
 /// Run one request and hand its response to the connection.
@@ -173,14 +172,14 @@ async fn handle<S: Service>(
     shared: Rc<RefCell<Shared>>,
     service: Rc<S>,
     req: RequestBuf,
-    peer: Option<SocketAddr>,
+    remote: Remote,
     epoch: Instant,
 ) {
     let stream = req.stream();
     let head_only = req.method() == Method::Head;
     // A panic becomes a 500 on this stream; the other streams of the
     // connection are unaffected.
-    let (response, _panicked) = crate::conn::call(&*service, view(&req, req.body(), peer)).await;
+    let (response, _panicked) = crate::conn::call(&*service, view(&req, req.body(), &remote)).await;
     let mut shared = shared.borrow_mut();
     shared.conn.set_date(&crate::date::now());
     shared
@@ -199,9 +198,9 @@ async fn handle_stream<S: Service>(
     body: BodyReader,
     response: ResponseWriter,
     transport: Transport,
-    peer: Option<SocketAddr>,
+    remote: Remote,
 ) {
-    let request = view(&req, &[], peer);
+    let request = view(&req, &[], &remote);
     if request.method() == Method::Head {
         transport.set_bodyless();
     }
@@ -225,7 +224,7 @@ pub(crate) fn size_of_a_stream<S: Service>() -> usize {
 /// preface, are already in `buf`.
 pub(crate) async fn serve<S: Service + 'static>(
     stream: &Io,
-    peer: Option<SocketAddr>,
+    remote: Remote,
     service: Rc<S>,
     config: Config,
     state: Rc<CoreState>,
@@ -265,8 +264,13 @@ pub(crate) async fn serve<S: Service + 'static>(
             Event::Request(req) => {
                 let stream = req.stream();
                 drop(s);
-                let task =
-                    kinetio::spawn(handle(shared.clone(), service.clone(), req, peer, epoch));
+                let task = kinetio::spawn(handle(
+                    shared.clone(),
+                    service.clone(),
+                    req,
+                    remote.clone(),
+                    epoch,
+                ));
                 shared.borrow_mut().handlers.push(Handler {
                     stream,
                     task,
@@ -286,7 +290,7 @@ pub(crate) async fn serve<S: Service + 'static>(
                     body,
                     response,
                     transport.clone(),
-                    peer,
+                    remote.clone(),
                 ));
                 shared.borrow_mut().handlers.push(Handler {
                     stream,
@@ -326,7 +330,7 @@ pub(crate) async fn serve<S: Service + 'static>(
                 let mut s = shared.borrow_mut();
                 s.conn.set_date(&crate::date::now());
                 let used = s.conn.receive_with(&buf, millis_since(epoch), &mut |req| {
-                    service.is_stream(&view(req, &[], peer))
+                    service.is_stream(&view(req, &[], &remote))
                 });
                 buf.drain(..used.min(buf.len()));
             }

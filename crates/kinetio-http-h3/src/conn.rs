@@ -248,6 +248,9 @@ fn format_usize(mut n: usize, digits: &mut [u8; 20]) -> &[u8] {
     digits.get(20 - used..).unwrap_or(b"0")
 }
 
+/// Decides, from the connection and a request's head, whether it is handled as a stream.
+pub type Streamed<'a> = dyn FnMut(&Quic, &RequestBuf) -> bool + 'a;
+
 impl Connection {
     /// An HTTP/3 connection over `quic`, whose handshake may still be in
     /// progress.
@@ -323,6 +326,13 @@ impl Connection {
         datagram: &mut [u8],
         streamed: &mut dyn FnMut(&RequestBuf) -> bool,
     ) {
+        self.receive_with(now, datagram, &mut |_, req| streamed(req));
+    }
+
+    /// As [`receive`](Self::receive), for a `streamed` that also wants to
+    /// know what the connection's handshake settled, which is complete
+    /// before the first request.
+    pub fn receive_with(&mut self, now: u64, datagram: &mut [u8], streamed: &mut Streamed<'_>) {
         self.now = now;
         self.quic.receive(now, datagram);
         self.process(streamed);
@@ -332,7 +342,7 @@ impl Connection {
     pub fn on_timeout(&mut self, now: u64) {
         self.now = now;
         self.quic.on_timeout(now);
-        self.process(&mut |_| false);
+        self.process(&mut |_, _| false);
     }
 
     /// Append the next datagram to send to `out`; `false` if there is
@@ -371,7 +381,7 @@ impl Connection {
 
     // ----- Events from QUIC -----
 
-    fn process(&mut self, streamed: &mut dyn FnMut(&RequestBuf) -> bool) {
+    fn process(&mut self, streamed: &mut Streamed<'_>) {
         while let Some(event) = self.quic.poll_event() {
             match event {
                 QuicEvent::Established => self.open_control(),
@@ -538,7 +548,7 @@ impl Connection {
     // ----- Request streams -----
 
     /// Read what has arrived on a request stream and act on it.
-    fn pump_request(&mut self, id: u64, streamed: &mut dyn FnMut(&RequestBuf) -> bool) {
+    fn pump_request(&mut self, id: u64, streamed: &mut Streamed<'_>) {
         // Streams need not become readable in the order they were opened.
         let fresh = !self.requests.contains_key(&id);
         if fresh {
@@ -589,11 +599,7 @@ impl Connection {
 
     /// Parse the frames in a request's input. An error is a connection
     /// error; stream errors are dealt with inside.
-    fn parse_request_frames(
-        &mut self,
-        id: u64,
-        streamed: &mut dyn FnMut(&RequestBuf) -> bool,
-    ) -> Result<(), u64> {
+    fn parse_request_frames(&mut self, id: u64, streamed: &mut Streamed<'_>) -> Result<(), u64> {
         let mut at = 0;
         loop {
             let Some(request) = self.requests.get_mut(&id) else {
@@ -687,12 +693,7 @@ impl Connection {
     }
 
     /// A request's head has arrived.
-    fn on_head(
-        &mut self,
-        id: u64,
-        block: &[u8],
-        streamed: &mut dyn FnMut(&RequestBuf) -> bool,
-    ) -> Result<(), u64> {
+    fn on_head(&mut self, id: u64, block: &[u8], streamed: &mut Streamed<'_>) -> Result<(), u64> {
         let mut req = self.pool.pop().unwrap_or_default();
         req.clear();
         let mut parser = FieldParser::new(&mut req, &mut self.cookie, self.config.max_header_list);
@@ -722,7 +723,7 @@ impl Connection {
                 expect_continue,
             } => {
                 request.content_length = content_length;
-                if streamed(&req) {
+                if streamed(&self.quic, &req) {
                     request.streaming = true;
                     request.delivered = true;
                     self.events.push_back(Event::Open(id, req));
@@ -989,7 +990,7 @@ impl Connection {
             request.data_notified = false;
         }
         // Reading made room: take more from QUIC.
-        self.pump_request(id, &mut |_| false);
+        self.pump_request(id, &mut |_, _| false);
     }
 
     /// Hand QUIC as much of a response as it will take.

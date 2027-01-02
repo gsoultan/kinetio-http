@@ -13,6 +13,7 @@ categories.workspace = true
 
 [dependencies]
 rustls.workspace = true
+kinetio-http-core.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 rustls-platform-verifier.workspace = true

@@ -24,6 +24,7 @@ mod layer;
 mod limit;
 mod proxy;
 mod reader;
+mod remote;
 mod server;
 mod tls;
 #[cfg(feature = "tls")]

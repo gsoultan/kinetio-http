@@ -11,12 +11,12 @@
 mod common;
 
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::{fixture, TestServer};
+use common::{fixture, go_client, TestServer};
 use kinetio_http::routing::{get, post};
 use kinetio_http::stream::{BodyReader, ResponseWriter};
 use kinetio_http::{
@@ -97,31 +97,6 @@ impl Service for App {
         trailers.insert("x-total", total.to_string()).unwrap();
         response.finish(Some(trailers));
     }
-}
-
-/// Build the Go client, or say why not.
-fn go_client() -> Option<PathBuf> {
-    static BUILD: Mutex<()> = Mutex::new(());
-    let _one_at_a_time = BUILD.lock().unwrap();
-    if Command::new("go").arg("version").output().is_err() {
-        eprintln!("skipped: go is not installed");
-        return None;
-    }
-    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/h3-go");
-    let client = Path::new(env!("CARGO_TARGET_TMPDIR")).join("h3-go");
-    let build = Command::new("go")
-        .args(["build", "-o"])
-        .arg(&client)
-        .arg(".")
-        .current_dir(&source)
-        .output()
-        .unwrap();
-    assert!(
-        build.status.success(),
-        "{}",
-        String::from_utf8_lossy(&build.stderr)
-    );
-    Some(client)
 }
 
 /// Run the Go client's whole exchange against `port`.

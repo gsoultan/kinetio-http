@@ -2,6 +2,7 @@
 // ../http3.rs runs it. Usage:
 //
 //	h3-go <address> <CA certificate file>
+//	h3-go <address> <host name> who <certificate file or -> <key file>
 package main
 
 import (
@@ -40,7 +41,29 @@ func read(response *http.Response, err error) (*http.Response, []byte) {
 	return response, body
 }
 
+// who asks for /who as a client of host, with a certificate if there is one,
+// and prints the answer. Whom it talks to is not checked.
+func who(address, host, certificate, key string) {
+	config := &tls.Config{ServerName: host, InsecureSkipVerify: true}
+	if certificate != "-" {
+		pair, err := tls.LoadX509KeyPair(certificate, key)
+		if err != nil {
+			fail("certificate: %v", err)
+		}
+		config.Certificates = []tls.Certificate{pair}
+	}
+	transport := &http3.Transport{TLSClientConfig: config}
+	defer transport.Close()
+	client := &http.Client{Transport: transport, Timeout: 20 * time.Second}
+	_, body := read(client.Get("https://" + address + "/who"))
+	fmt.Print(string(body))
+}
+
 func main() {
+	if len(os.Args) == 6 && os.Args[3] == "who" {
+		who(os.Args[1], os.Args[2], os.Args[4], os.Args[5])
+		return
+	}
 	if len(os.Args) != 3 {
 		fail("usage: h3-go <address> <CA file>")
 	}

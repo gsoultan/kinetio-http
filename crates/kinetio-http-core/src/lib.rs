@@ -13,6 +13,7 @@ mod queue;
 mod request;
 mod response;
 mod status;
+mod tls;
 pub mod uri;
 
 pub use header::{Header, HeaderIndex, HeaderIter, Headers};
@@ -21,6 +22,7 @@ pub use queue::Queue;
 pub use request::{Params, Request};
 pub use response::{Body, HeaderList, IntoResponse, InvalidHeader, Response};
 pub use status::StatusCode;
+pub use tls::TlsInfo;
 
 /// The HTTP version of a message.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]

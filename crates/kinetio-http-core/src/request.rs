@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::net::SocketAddr;
 
-use crate::{Headers, Method, Version};
+use crate::{Headers, Method, TlsInfo, Version};
 
 /// Path parameters captured by a router, such as `id` in `/users/{id}`.
 ///
@@ -85,6 +85,7 @@ pub struct Request<'a> {
     body: &'a [u8],
     params: Params<'a>,
     peer: Option<SocketAddr>,
+    tls: Option<&'a TlsInfo>,
 }
 
 impl<'a> Request<'a> {
@@ -106,6 +107,7 @@ impl<'a> Request<'a> {
             body,
             params: Params::new(),
             peer: None,
+            tls: None,
         }
     }
 
@@ -120,6 +122,13 @@ impl<'a> Request<'a> {
     #[must_use]
     pub const fn with_peer(mut self, peer: Option<SocketAddr>) -> Request<'a> {
         self.peer = peer;
+        self
+    }
+
+    /// Set what is known of the TLS connection (used by servers).
+    #[must_use]
+    pub const fn with_tls(mut self, tls: Option<&'a TlsInfo>) -> Request<'a> {
+        self.tls = tls;
         self
     }
 
@@ -206,5 +215,12 @@ impl<'a> Request<'a> {
     #[must_use]
     pub const fn peer(&self) -> Option<SocketAddr> {
         self.peer
+    }
+
+    /// What is known of the TLS connection the request came over: the host
+    /// name asked for and the client's certificate. `None` without TLS.
+    #[must_use]
+    pub const fn tls(&self) -> Option<&'a TlsInfo> {
+        self.tls
     }
 }

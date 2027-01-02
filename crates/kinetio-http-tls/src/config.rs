@@ -1,9 +1,13 @@
 //! What a server needs to accept connections.
 
+use std::any::Any;
+use std::fmt;
 use std::sync::Arc;
 
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+use crate::Hello;
 
 /// The certificate or key could not be used.
 #[derive(Clone, Debug, PartialEq)]
@@ -32,11 +36,59 @@ impl std::fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+type Choose = dyn Fn(&Hello<'_>) -> Option<Choice> + Send + Sync;
+
+/// What is called with every hello.
+#[derive(Clone)]
+struct Chooser(Arc<Choose>);
+
+impl fmt::Debug for Chooser {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Chooser")
+    }
+}
+
+/// The settings for one connection, from
+/// [`ServerConfig::choose_with`].
+#[derive(Clone)]
+pub struct Choice {
+    pub(crate) config: Arc<rustls::ServerConfig>,
+    pub(crate) mark: Option<Arc<dyn Any + Send + Sync>>,
+}
+
+impl fmt::Debug for Choice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Choice").finish_non_exhaustive()
+    }
+}
+
+impl Choice {
+    /// Serve the connection with `config`. Whatever that configuration
+    /// would itself choose is not asked.
+    #[must_use]
+    pub fn new(config: &ServerConfig) -> Choice {
+        Choice {
+            config: config.inner.clone(),
+            mark: None,
+        }
+    }
+
+    /// Leave `mark` for the requests of this connection, which find it
+    /// with `TlsInfo::mark`: what the hello said about the client, or
+    /// which settings these are.
+    #[must_use]
+    pub fn mark(mut self, mark: Arc<dyn Any + Send + Sync>) -> Choice {
+        self.mark = Some(mark);
+        self
+    }
+}
+
 /// A server's certificate chain, key and protocol preferences. Build it
 /// once and share it between connections.
 #[derive(Clone, Debug)]
 pub struct ServerConfig {
     inner: Arc<rustls::ServerConfig>,
+    chooser: Option<Chooser>,
 }
 
 impl ServerConfig {
@@ -71,6 +123,48 @@ impl ServerConfig {
     pub fn from_rustls(config: rustls::ServerConfig) -> ServerConfig {
         ServerConfig {
             inner: Arc::new(config),
+            chooser: None,
+        }
+    }
+
+    /// Have `choose` pick the settings of every connection from what the
+    /// client says first, above all the host name it asks for: its
+    /// certificate, protocol versions, and whether it must show a
+    /// certificate of its own. With `None` the client is refused, and told
+    /// that the name is unknown.
+    ///
+    /// This configuration then serves no connection, unless `choose`
+    /// returns it. `choose` runs on the thread that serves the connection,
+    /// so it should not wait; configurations are best built before and
+    /// kept.
+    ///
+    /// A connection may carry requests for other hosts than the one it was
+    /// opened for. If the settings of hosts differ in what they ask of a
+    /// client, compare each request's host with
+    /// `TlsInfo::server_name` and refuse others with `421 Misdirected
+    /// Request`.
+    #[must_use]
+    pub fn choose_with(
+        mut self,
+        choose: impl Fn(&Hello<'_>) -> Option<Choice> + Send + Sync + 'static,
+    ) -> ServerConfig {
+        self.chooser = Some(Chooser(Arc::new(choose)));
+        self
+    }
+
+    /// Whether a connection's settings depend on its hello.
+    #[must_use]
+    pub fn has_chooser(&self) -> bool {
+        self.chooser.is_some()
+    }
+
+    /// The settings for a client that says `hello`: what
+    /// [`choose_with`](Self::choose_with) was given picks, or else these.
+    #[must_use]
+    pub fn choose(&self, hello: &Hello<'_>) -> Option<Choice> {
+        match &self.chooser {
+            Some(Chooser(choose)) => choose(hello),
+            None => Some(Choice::new(self)),
         }
     }
 
@@ -99,12 +193,7 @@ impl ServerConfig {
     /// HTTP/3).
     #[must_use]
     pub fn for_quic(&self, protocols: &[&[u8]]) -> Arc<rustls::ServerConfig> {
-        let mut config = (*self.inner).clone();
-        config.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
-        // QUIC allows early data only all or nothing; this server takes
-        // none.
-        config.max_early_data_size = 0;
-        Arc::new(config)
+        for_quic(&self.inner, protocols)
     }
 
     /// Fill `buf` with random bytes from the cryptography provider.
@@ -117,6 +206,31 @@ impl ServerConfig {
             .secure_random
             .fill(buf)
             .map_err(|_| rustls::Error::FailedToGetRandomBytes)
+    }
+}
+
+/// `config` as QUIC needs it: see [`ServerConfig::for_quic`].
+fn for_quic(config: &rustls::ServerConfig, protocols: &[&[u8]]) -> Arc<rustls::ServerConfig> {
+    let mut config = config.clone();
+    config.alpn_protocols = protocols.iter().map(|p| p.to_vec()).collect();
+    // QUIC allows early data only all or nothing; this server takes
+    // none.
+    config.max_early_data_size = 0;
+    Arc::new(config)
+}
+
+impl Choice {
+    /// The configuration for a QUIC connection: see
+    /// [`ServerConfig::for_quic`].
+    #[must_use]
+    pub fn for_quic(&self, protocols: &[&[u8]]) -> Arc<rustls::ServerConfig> {
+        for_quic(&self.config, protocols)
+    }
+
+    /// What was left for the connection's requests.
+    #[must_use]
+    pub fn into_mark(self) -> Option<Arc<dyn Any + Send + Sync>> {
+        self.mark
     }
 }
 

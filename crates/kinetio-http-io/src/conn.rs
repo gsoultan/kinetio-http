@@ -26,6 +26,7 @@ use crate::balance::{Load, Move};
 use crate::h1_stream::{After, Mode};
 use crate::io::Io;
 use crate::reader::Reader;
+use crate::remote::Remote;
 use crate::server::{Config, CoreState};
 
 /// Bodies up to this size are copied next to the head and sent in one write.
@@ -286,7 +287,7 @@ impl Input {
         head: &Head,
         index: &'a [HeaderIndex; MAX_HEADERS],
         body: (usize, usize),
-        peer: Option<SocketAddr>,
+        remote: &'a Remote,
     ) -> Option<Request<'a>> {
         let unread = self.unread();
         let target = unread
@@ -297,7 +298,8 @@ impl Input {
             index.get(..head.header_count)?,
         );
         let body = unread.get(body.0..body.1)?;
-        Some(Request::new(head.method, target, head.version, headers, body).with_peer(peer))
+        let request = Request::new(head.method, target, head.version, headers, body);
+        Some(remote.sign(request))
     }
 }
 
@@ -510,7 +512,7 @@ impl Conn<'_> {
         service: &S,
         head: &Head,
         index: &[HeaderIndex; MAX_HEADERS],
-        peer: Option<SocketAddr>,
+        remote: &Remote,
     ) -> bool {
         // The head stays where the request points into it; what follows
         // it moves to a buffer of its own that the body is read through.
@@ -524,7 +526,7 @@ impl Conn<'_> {
             upgrade: false,
             write_timeout: self.config.request_timeout,
         };
-        let Some(request) = self.input.request(head, index, (0, 0), peer) else {
+        let Some(request) = self.input.request(head, index, (0, 0), remote) else {
             return false;
         };
         let mode = Mode {
@@ -646,16 +648,28 @@ pub(crate) async fn serve<S: Service + 'static>(
     state: Rc<CoreState>,
     arrival: Option<Arrival>,
 ) -> Option<Move> {
+    #[cfg_attr(not(feature = "tls"), allow(unused_mut))]
+    let mut remote = Remote {
+        addr: peer,
+        tls: None,
+    };
+    #[cfg(feature = "tls")]
+    if let Io::Tls(tls) = stream {
+        match kinetio::time::timeout(config.handshake_timeout, tls.settle()).await {
+            Ok(Ok(info)) => remote.tls = info,
+            _ => return None,
+        }
+    }
     let reader = Reader::new(stream, config.read_buffer_size.max(MIN_READ));
     let mut watch = pin!(reader.watch());
-    let mut requests = pin!(requests(&reader, peer, service, config, state, arrival));
+    let mut requests = pin!(requests(&reader, remote, service, config, state, arrival));
     poll_fn(|cx| reader.poll_beside(watch.as_mut(), requests.as_mut(), cx)).await
 }
 
 /// Answer the requests of one connection until it closes or moves.
 async fn requests<S: Service + 'static>(
     reader: &Reader<'_>,
-    peer: Option<SocketAddr>,
+    remote: Remote,
     service: Rc<S>,
     config: Config,
     state: Rc<CoreState>,
@@ -702,7 +716,7 @@ async fn requests<S: Service + 'static>(
         if n == PREFACE.len() {
             let buf = std::mem::take(&mut conn.input.buf);
             drop(conn);
-            crate::h2::serve(stream, peer, service, config, state, buf).await;
+            crate::h2::serve(stream, remote, service, config, state, buf).await;
             return None;
         }
         if conn.fill(None).await.is_err() {
@@ -727,7 +741,7 @@ async fn requests<S: Service + 'static>(
         };
         let wants_stream = conn
             .input
-            .request(&head, &index, (0, 0), peer)
+            .request(&head, &index, (0, 0), &remote)
             .is_some_and(|request| service.is_stream(&request));
         let counted = counted.take();
         if wants_stream {
@@ -747,7 +761,7 @@ async fn requests<S: Service + 'static>(
                     Load::new(&state)
                 }
             };
-            if conn.stream(&*service, &head, &index, peer).await {
+            if conn.stream(&*service, &head, &index, &remote).await {
                 continue;
             }
             // Throwing away what the client still sends is no load.
@@ -766,7 +780,7 @@ async fn requests<S: Service + 'static>(
         };
 
         let busy = Busy::new(&state);
-        let (response, panicked) = match conn.input.request(&head, &index, body, peer) {
+        let (response, panicked) = match conn.input.request(&head, &index, body, &remote) {
             Some(request) => {
                 let mut handler = pin!(call(&*service, request));
                 match poll_fn(|cx| Poll::Ready(handler.as_mut().poll(cx))).await {

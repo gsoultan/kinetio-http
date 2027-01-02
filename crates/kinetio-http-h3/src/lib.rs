@@ -6,4 +6,4 @@
 pub mod conn;
 pub mod qpack;
 
-pub use conn::{Config, Connection, Event};
+pub use conn::{Config, Connection, Event, Streamed};
