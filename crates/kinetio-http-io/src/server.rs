@@ -54,7 +54,9 @@ pub struct Config {
     /// byte. A client that makes no progress reading a response for this
     /// long is disconnected too; one that takes less than about 64 KiB in
     /// that time may be. Over HTTP/2 a client that reads other responses
-    /// meanwhile only loses the one. Default 30 s.
+    /// meanwhile only loses the one, and over HTTP/3 always. How long the
+    /// body of a streamed request takes is the handler's to limit. Default
+    /// 30 s.
     pub request_timeout: Duration,
     /// How long shutdown waits for requests in flight. Default 5 s.
     pub shutdown_grace: Duration,

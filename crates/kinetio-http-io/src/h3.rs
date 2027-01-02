@@ -437,6 +437,7 @@ where
     let limits = kinetio_http_h3::Config {
         max_header_list: config.max_head_size,
         max_body: config.max_body_size,
+        request_timeout: u64::try_from(config.request_timeout.as_micros()).unwrap_or(u64::MAX),
     };
     let mut quic_limits = default_limits();
     quic_limits.initial_max_streams_bidi = u64::from(config.max_concurrent_streams);
@@ -481,7 +482,11 @@ where
                     }
                 }
                 for conn in &touched {
-                    conn.borrow_mut().queued = false;
+                    {
+                        let mut c = conn.borrow_mut();
+                        c.queued = false;
+                        c.h3.set_now(now);
+                    }
                     dispatch(conn, &wake, &service);
                     conn.borrow_mut().pump();
                     let mut sent = 0;

@@ -1583,6 +1583,16 @@ impl Connection {
         Ok((n, finished))
     }
 
+    /// How many bytes of a stream the peer has not acknowledged yet, those
+    /// included that were not sent; none once the stream is gone.
+    #[must_use]
+    pub fn stream_unacknowledged(&self, id: u64) -> usize {
+        self.streams
+            .get(&id)
+            .and_then(|stream| stream.send.as_ref())
+            .map_or(0, |send| send.buf.buffered())
+    }
+
     /// Queue bytes to send on a stream. Returns how many were accepted:
     /// fewer than offered when the stream's buffer is full, in which case
     /// [`Event::Writable`] says when to offer the rest.

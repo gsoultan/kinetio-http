@@ -78,6 +78,11 @@ pub struct Config {
     /// The largest request body collected in memory. Streamed bodies are
     /// not limited.
     pub max_body: usize,
+    /// How long a request may take to arrive, in microseconds, from its
+    /// first byte: its head if it is streamed, all of it otherwise. A
+    /// response of which the client takes nothing for this long is
+    /// abandoned too.
+    pub request_timeout: u64,
 }
 
 impl Default for Config {
@@ -85,6 +90,7 @@ impl Default for Config {
         Config {
             max_header_list: 16 * 1024,
             max_body: 2 * 1024 * 1024,
+            request_timeout: 30_000_000,
         }
     }
 }
@@ -150,10 +156,16 @@ struct Request {
     /// End the stream once everything is written.
     finish: bool,
     finished: bool,
+    /// When its first byte arrived.
+    started: u64,
+    /// Since when QUIC has taken none of what waits to be sent.
+    stalled: Option<u64>,
+    /// How much the client had not acknowledged then.
+    unread: usize,
 }
 
 impl Request {
-    fn new() -> Request {
+    fn new(started: u64) -> Request {
         Request {
             input: Vec::new(),
             data_left: 0,
@@ -172,6 +184,19 @@ impl Request {
             body_sent: 0,
             finish: false,
             finished: false,
+            started,
+            stalled: None,
+            unread: 0,
+        }
+    }
+
+    /// Since when the client keeps the server waiting, if it does.
+    fn waiting_since(&self) -> Option<u64> {
+        let arriving = !self.ended && !self.streaming && self.recv != Recv::Discard;
+        let arriving = arriving.then_some(self.started);
+        match (arriving, self.stalled) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
     }
 }
@@ -196,6 +221,9 @@ pub struct Connection {
     config: Config,
     now: u64,
     requests: BTreeMap<u64, Request>,
+    /// No request is late before this. It may be too early, which costs a
+    /// look at them all, once in a while.
+    late_at: Option<u64>,
     unis: BTreeMap<u64, Uni>,
     /// The highest request stream seen.
     highest_request: Option<u64>,
@@ -261,6 +289,7 @@ impl Connection {
             config,
             now: 0,
             requests: BTreeMap::new(),
+            late_at: None,
             unis: BTreeMap::new(),
             highest_request: None,
             control: None,
@@ -285,6 +314,12 @@ impl Connection {
     /// Set the value of the `date` header on responses.
     pub fn set_date(&mut self, date: &[u8; DATE_LEN]) {
         self.date = *date;
+    }
+
+    /// Say what time it is, before answering requests that the driver took
+    /// a while over: how long a client takes nothing is counted from then.
+    pub fn set_now(&mut self, now: u64) {
+        self.now = self.now.max(now);
     }
 
     /// The next thing the driver should act on.
@@ -315,7 +350,10 @@ impl Connection {
     /// When [`on_timeout`](Self::on_timeout) must be called, if ever.
     #[must_use]
     pub fn deadline(&self) -> Option<u64> {
-        self.quic.deadline()
+        match (self.quic.deadline(), self.late_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
 
     /// Process a datagram from the client. `streamed` decides, from a
@@ -343,6 +381,45 @@ impl Connection {
         self.now = now;
         self.quic.on_timeout(now);
         self.process(&mut |_, _| false);
+        if self.late_at.is_some_and(|at| at <= now) {
+            self.give_up_late(now);
+        }
+    }
+
+    /// Notes that a client keeps the server waiting from now on.
+    fn expect(&mut self) {
+        let late = self.now.saturating_add(self.config.request_timeout);
+        self.late_at = Some(self.late_at.map_or(late, |at| at.min(late)));
+    }
+
+    /// Answer `408` to requests that did not arrive in time, and abandon
+    /// responses that nobody reads.
+    fn give_up_late(&mut self, now: u64) {
+        let timeout = self.config.request_timeout;
+        let is_late = |since: u64| since.saturating_add(timeout) <= now;
+        for (id, request) in &mut self.requests {
+            // QUIC asks for more only once there is a lot of room. A client
+            // on a slow line has read something meanwhile.
+            let unread = self.quic.stream_unacknowledged(*id);
+            if request.stalled.is_some_and(is_late) && unread < request.unread {
+                (request.stalled, request.unread) = (Some(now), unread);
+            }
+        }
+        let late: Vec<(u64, bool)> = self
+            .requests
+            .iter()
+            .filter(|(_, r)| r.waiting_since().is_some_and(is_late))
+            .map(|(id, r)| (*id, r.stalled.is_some_and(is_late)))
+            .collect();
+        for (id, is_unread) in late {
+            if is_unread {
+                self.reset_request(id, error::REQUEST_CANCELLED);
+            } else {
+                self.refuse(id, StatusCode::REQUEST_TIMEOUT);
+            }
+        }
+        let waiting = self.requests.values().filter_map(Request::waiting_since);
+        self.late_at = waiting.min().map(|since| since.saturating_add(timeout));
     }
 
     /// Append the next datagram to send to `out`; `false` if there is
@@ -558,7 +635,8 @@ impl Connection {
                 let _ = self.quic.stream_stop(id, error::REQUEST_REJECTED);
                 return;
             }
-            self.requests.insert(id, Request::new());
+            self.requests.insert(id, Request::new(self.now));
+            self.expect();
         }
         loop {
             let Some(request) = self.requests.get_mut(&id) else {
@@ -999,10 +1077,14 @@ impl Connection {
             return;
         };
         let mut failed = false;
+        let mut taken = false;
         while !request.out.is_empty() {
             match self.quic.stream_write(id, request.out.bytes()) {
-                Ok(0) => return,
-                Ok(n) => request.out.consume(n),
+                Ok(0) => return self.stall(id, taken),
+                Ok(n) => {
+                    taken = true;
+                    request.out.consume(n);
+                }
                 Err(_) => {
                     failed = true;
                     break;
@@ -1017,8 +1099,11 @@ impl Connection {
                     .get(request.body_sent..)
                     .unwrap_or(&[]);
                 match self.quic.stream_write(id, pending) {
-                    Ok(0) => return,
-                    Ok(n) => request.body_sent += n,
+                    Ok(0) => return self.stall(id, taken),
+                    Ok(n) => {
+                        taken = true;
+                        request.body_sent += n;
+                    }
                     Err(_) => {
                         failed = true;
                         break;
@@ -1030,11 +1115,24 @@ impl Connection {
             // The client stopped the stream, or the connection is gone.
             return self.abandon(id);
         }
+        request.stalled = None;
         if request.finish && !request.finished {
             request.finished = true;
             request.body = Body::Empty;
             let _ = self.quic.stream_finish(id);
             self.remove_if_done(id);
+        }
+    }
+
+    /// Notes that QUIC takes no more of a response for now, after it took
+    /// some or not.
+    fn stall(&mut self, id: u64, taken: bool) {
+        let (now, unread) = (self.now, self.quic.stream_unacknowledged(id));
+        if let Some(request) = self.requests.get_mut(&id) {
+            if taken || request.stalled.is_none() {
+                (request.stalled, request.unread) = (Some(now), unread);
+                self.expect();
+            }
         }
     }
 }
