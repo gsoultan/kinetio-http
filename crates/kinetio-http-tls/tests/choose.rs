@@ -222,7 +222,12 @@ fn a_hello_in_pieces_is_put_together() {
 #[test]
 fn what_is_no_hello_is_refused_at_once() {
     let endless = [&[22, 3, 1, 0, 4, 1, 0xff, 0xff, 0xff][..]].concat();
-    for bytes in [&b"GET / HTTP/1.1\r\n"[..], &[22, 3, 1, 0, 0], &endless] {
+    for bytes in [
+        &b"GET / HTTP/1.1\r\n"[..],
+        b"GET",
+        &[22, 3, 1, 0, 0],
+        &endless,
+    ] {
         let mut server = server();
         assert!(server.read_tls(bytes).is_err(), "{bytes:?}");
         // An alert: fatal, and that it cannot be decoded.
