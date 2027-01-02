@@ -326,6 +326,14 @@ fn get() -> Vec<u8> {
 
 /// A server connection and a client that has completed the handshake.
 fn connect(tls: &(Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>)) -> (Connection, Client) {
+    connect_with(tls, Config::default())
+}
+
+/// [`connect`] with other limits on requests.
+fn connect_with(
+    tls: &(Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>),
+    config: Config,
+) -> (Connection, Client) {
     let quic = Quic::accept(
         tls.0.clone(),
         default_limits(),
@@ -335,7 +343,7 @@ fn connect(tls: &(Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>)) -> (Con
         0,
     )
     .unwrap();
-    let mut server = Connection::new(quic, Config::default());
+    let mut server = Connection::new(quic, config);
     let mut client = Client::new(tls.1.clone());
     client.handshake(&mut server, 0);
     let mut datagram = Vec::new();
@@ -528,6 +536,121 @@ fn a_large_message_leaves_no_room_behind() {
     server.recycle(request);
     let more = IN_USE.get().saturating_sub(before);
     assert!(more < LITTLE, "{more} bytes more in use after a request");
+}
+
+/// A second, in microseconds.
+const SECOND: u64 = 1_000_000;
+
+/// A connection whose requests have a second.
+fn hurried() -> (Connection, Client) {
+    let config = Config {
+        request_timeout: SECOND,
+        ..Config::default()
+    };
+    connect_with(&tls(), config)
+}
+
+/// Send what there is to send, and read it.
+fn exchange(server: &mut Connection, client: &mut Client, now: u64) {
+    let mut datagram = Vec::new();
+    while server.transmit(now, &mut datagram) {
+        client.read(server, &mut datagram);
+        datagram.clear();
+    }
+}
+
+/// The start of a request, or that and the start of its body.
+fn part_of_a_request(has_head: bool) -> Vec<u8> {
+    let mut whole = get();
+    let Ok(Frame::Stream { data, .. }) = frame::read(&mut whole.as_slice()) else {
+        panic!("no stream");
+    };
+    let mut data = data.to_vec();
+    if has_head {
+        data.extend([0, 9, b'x']);
+    } else {
+        data.truncate(5);
+    }
+    whole.clear();
+    frame::write_stream(&mut whole, 0, 0, &data, false);
+    whole
+}
+
+/// A client that sends a request a little at a time holds its place for no
+/// longer than over HTTP/1.1.
+#[test]
+fn a_request_that_does_not_arrive_in_time_is_answered() {
+    for has_head in [false, true] {
+        let (mut server, mut client) = hurried();
+        let start = SECOND / 2;
+        let part = part_of_a_request(has_head);
+        server.receive(start, &mut client.packet(APP, &part), &mut |_| false);
+        exchange(&mut server, &mut client, start);
+        assert!(server.deadline().is_some_and(|at| at <= start + SECOND));
+        server.on_timeout(start + SECOND - 1);
+        exchange(&mut server, &mut client, start + SECOND - 1);
+        assert_eq!((server.active(), client.answer), (1, 0));
+        server.on_timeout(start + SECOND);
+        exchange(&mut server, &mut client, start + SECOND);
+        assert_eq!(server.active(), 0);
+        assert!(client.answer > 0 && server.poll_event().is_none());
+        assert!(!server.quic().is_closed());
+    }
+}
+
+/// How long the body of a streamed request may take is its handler's to say.
+#[test]
+fn a_streamed_body_may_take_its_time() {
+    let (mut server, mut client) = hurried();
+    let part = part_of_a_request(true);
+    server.receive(0, &mut client.packet(APP, &part), &mut |_| true);
+    server.on_timeout(3 * SECOND);
+    assert!(matches!(server.poll_event(), Some(Event::Open(0, _))));
+    assert!(matches!(server.poll_event(), Some(Event::Data(0))));
+    assert!(server.poll_event().is_none() && server.active() == 1);
+}
+
+/// A response is given up once the client has taken none of it for as long
+/// as a request may take, and not because all of it takes longer.
+#[test]
+fn a_response_that_nobody_reads_is_abandoned() {
+    let (mut server, mut client) = hurried();
+    server.receive(0, &mut client.packet(APP, &get()), &mut |_| true);
+    assert!(matches!(server.poll_event(), Some(Event::Open(0, _))));
+    assert!(matches!(server.poll_event(), Some(Event::End(0))));
+    // The handler took its time; that is not the client's fault.
+    let mut now = 3 * SECOND;
+    server.set_now(now);
+    server.send_head(0, StatusCode::OK, &HeaderList::new(), false);
+    server.send_data(0, &mut vec![b'x'; 6 << 20]);
+    for round in 0..4 {
+        let before = client.answer;
+        now += SECOND * 9 / 10;
+        server.on_timeout(now);
+        // A little, and then so much that there is as much in between as
+        // before.
+        let much = if round == 0 { 1 } else { 700_000 };
+        while client.answer < before + much {
+            assert_eq!(server.active(), 1, "given up after {} bytes", client.answer);
+            exchange(&mut server, &mut client, now);
+            server.receive(now, &mut client.acknowledge(), &mut |_| true);
+        }
+        let event = server.poll_event();
+        assert!(
+            client.answer > before && event.is_none(),
+            "{before} {} {event:?}",
+            client.answer
+        );
+    }
+    let read = client.answer;
+    assert!(read > 1 << 20, "{read}");
+    server.on_timeout(now + SECOND - 1);
+    assert!(server.poll_event().is_none() && server.buffered(0) > Some(0));
+    // When it took something last is only looked at once it may be late.
+    server.on_timeout(now + SECOND);
+    server.on_timeout(now + 2 * SECOND);
+    assert!(matches!(server.poll_event(), Some(Event::Reset(0))));
+    assert_eq!(server.active(), 0);
 }
 
 #[test]

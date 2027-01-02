@@ -12,9 +12,11 @@
 
 mod config;
 mod conn;
+mod hello;
 
-pub use config::{ClientConfig, ConfigError, ServerConfig};
-pub use conn::Connection;
+pub use config::{Choice, ClientConfig, ConfigError, ServerConfig};
+pub use conn::{describe, Connection};
+pub use hello::{Hello, Malformed};
 /// rustls itself, for what this wrapper does not cover.
 pub use rustls;
 /// Why a connection failed.

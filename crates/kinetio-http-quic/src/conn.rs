@@ -6,6 +6,7 @@
 //! [`Connection::on_timeout`] when [`Connection::deadline`] passes. Times
 //! are microseconds on any clock that never goes backwards.
 
+use std::any::Any;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
@@ -346,9 +347,43 @@ enum Pad {
     UnlessRoom(usize),
 }
 
+/// The TLS alert for a fault of this end.
+const INTERNAL_ERROR: u8 = 80;
+
+/// What a host keeps for the requests of a connection.
+pub type Mark = Option<Arc<dyn Any + Send + Sync>>;
+
+/// The TLS settings for one connection.
+pub struct Chosen {
+    /// The settings.
+    pub tls: Arc<rustls::ServerConfig>,
+    /// The host name they were chosen for, in lowercase. The handshake
+    /// fails if it turns out to be about another.
+    pub server_name: Option<String>,
+    /// For [`Connection::mark`].
+    pub mark: Mark,
+}
+
+/// Picks the settings of a connection from what the client has sent of its
+/// first handshake message. `Ok(None)` asks to be called again with more
+/// of it; an error is the TLS alert that turns the client away.
+pub type Choose = Box<dyn Fn(&[u8]) -> Result<Option<Chosen>, u8>>;
+
+/// A connection whose settings await the client's hello.
+struct Waiting {
+    choose: Choose,
+    /// The transport parameters, which go into the handshake.
+    parameters: Vec<u8>,
+    hello: Vec<u8>,
+}
+
 /// One QUIC connection. See the [module](self) for how to drive it.
 pub struct Connection {
+    /// While the settings are awaited, one with settings that will not be
+    /// used, which is given nothing.
     tls: rustls::quic::ServerConnection,
+    waiting: Option<Waiting>,
+    mark: Mark,
     state: State,
     spaces: Spaces,
     recovery: Recovery,
@@ -381,6 +416,8 @@ pub struct Connection {
 
     idle_timeout: u64,
     last_activity: u64,
+    /// When the handshake must be complete.
+    handshake_until: u64,
     close: Option<Close>,
     close_pending: bool,
     close_sent_at: Option<u64>,
@@ -469,6 +506,8 @@ impl Connection {
         spaces.initial.tx = Some(tx);
         Ok(Connection {
             tls,
+            waiting: None,
+            mark: None,
             state: State::Handshaking,
             spaces,
             recovery: Recovery::new(),
@@ -488,6 +527,7 @@ impl Connection {
             bytes_sent: 0,
             idle_timeout: limits.max_idle_timeout * 1000,
             last_activity: now,
+            handshake_until: u64::MAX,
             close: None,
             close_pending: false,
             close_sent_at: None,
@@ -515,6 +555,59 @@ impl Connection {
             events: VecDeque::new(),
             scratch: Vec::new(),
         })
+    }
+
+    /// As [`accept`](Self::accept), with the settings that `choose` picks
+    /// once it has seen the client's hello. `tls` is not used then, but
+    /// must be fit to be.
+    ///
+    /// # Errors
+    /// If `tls` cannot be used for QUIC.
+    pub fn accept_choosing(
+        (tls, choose): (Arc<rustls::ServerConfig>, Choose),
+        limits: Limits,
+        original_dcid: &[u8],
+        client_scid: &[u8],
+        local_cid: [u8; CID_LEN],
+        now: u64,
+    ) -> Result<Connection, rustls::Error> {
+        let mut connection =
+            Connection::accept(tls, limits, original_dcid, client_scid, local_cid, now)?;
+        connection.waiting = Some(Waiting {
+            choose,
+            parameters: params::encode_server(&limits, original_dcid, &local_cid),
+            hello: Vec::new(),
+        });
+        Ok(connection)
+    }
+
+    /// Forget the client if its handshake is not complete at `until`, in
+    /// microseconds like every time here. Without this it may take as long
+    /// as an idle connection may live.
+    pub fn handshake_until(&mut self, until: u64) {
+        self.handshake_until = until;
+    }
+
+    /// When the connection ends by itself.
+    fn idle_until(&self) -> u64 {
+        let idle = self.last_activity + self.idle_timeout.max(1);
+        if self.state == State::Handshaking {
+            idle.min(self.handshake_until)
+        } else {
+            idle
+        }
+    }
+
+    /// The TLS side of the connection, for what its handshake settled.
+    #[must_use]
+    pub fn tls(&self) -> &rustls::CommonState {
+        &self.tls
+    }
+
+    /// What came with the settings that were chosen for the connection.
+    #[must_use]
+    pub fn mark(&self) -> &Mark {
+        &self.mark
     }
 
     /// The connection ID this server chose.
@@ -601,7 +694,7 @@ impl Connection {
             State::Closing(until) | State::Draining(until) => return Some(until),
             State::Handshaking | State::Established => {}
         }
-        let mut deadline = self.last_activity + self.idle_timeout.max(1);
+        let mut deadline = self.idle_until();
         if let Some(loss) = self.loss_timer() {
             deadline = deadline.min(loss.1);
         }
@@ -654,7 +747,7 @@ impl Connection {
             }
             State::Handshaking | State::Established => {}
         }
-        if now >= self.last_activity + self.idle_timeout.max(1) {
+        if now >= self.idle_until() {
             self.state = State::Closed;
             self.forget_streams();
             self.events.push_back(Event::Closed(Closed::TimedOut));
@@ -945,6 +1038,22 @@ impl Connection {
         let mut bytes = std::mem::take(&mut self.scratch);
         bytes.clear();
         space.crypto_recv.read(&mut bytes);
+        let mut name = None;
+        if let Some(mut waiting) = self.waiting.take() {
+            waiting.hello.extend_from_slice(&bytes);
+            let refused = |alert| (error::CRYPTO_ERROR + u64::from(alert), "no TLS settings");
+            let Some(chosen) = (waiting.choose)(&waiting.hello).map_err(refused)? else {
+                self.waiting = Some(waiting);
+                self.scratch = bytes;
+                return Ok(());
+            };
+            let Waiting {
+                parameters, hello, ..
+            } = waiting;
+            self.tls = rustls::quic::ServerConnection::new(chosen.tls, Version::V1, parameters)
+                .map_err(|_| refused(INTERNAL_ERROR))?;
+            (self.mark, name, bytes) = (chosen.mark, Some(chosen.server_name), hello);
+        }
         let level = match id {
             SpaceId::Initial => TlsSpace::Initial,
             SpaceId::Handshake => TlsSpace::Handshake,
@@ -953,11 +1062,17 @@ impl Connection {
         let result = self.tls.read_hs_in_space(&bytes, level);
         self.scratch = bytes;
         if result.is_err() {
-            let alert = self.tls.alert().map_or(80, u8::from);
+            let alert = self.tls.alert().map_or(INTERNAL_ERROR, u8::from);
             return Err((
                 error::CRYPTO_ERROR + u64::from(alert),
                 "TLS handshake failed",
             ));
+        }
+        // Both are read from the same message. If two readers ever
+        // disagreed, a client could get past what its host asks for.
+        if name.is_some_and(|name| name.as_deref() != self.tls.server_name()) {
+            let code = error::CRYPTO_ERROR + u64::from(INTERNAL_ERROR);
+            return Err((code, "TLS settings for another name"));
         }
         if !self.peer_parameters_read {
             if let Some(encoded) = self.tls.quic_transport_parameters() {
@@ -1466,6 +1581,16 @@ impl Connection {
         self.credit_consumed(n as u64);
         self.remove_if_done(id);
         Ok((n, finished))
+    }
+
+    /// How many bytes of a stream the peer has not acknowledged yet, those
+    /// included that were not sent; none once the stream is gone.
+    #[must_use]
+    pub fn stream_unacknowledged(&self, id: u64) -> usize {
+        self.streams
+            .get(&id)
+            .and_then(|stream| stream.send.as_ref())
+            .map_or(0, |send| send.buf.buffered())
     }
 
     /// Queue bytes to send on a stream. Returns how many were accepted:

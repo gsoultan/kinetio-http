@@ -52,7 +52,7 @@ pub mod ws;
 
 pub use kinetio_http_core::{
     Body, Header, HeaderList, Headers, IntoResponse, InvalidHeader, Method, Params, Request,
-    Response, StatusCode, Version,
+    Response, StatusCode, TlsInfo, Version,
 };
 #[cfg(feature = "http3")]
 pub use kinetio_http_io::serve_h3_on;
@@ -101,7 +101,7 @@ pub mod grpc {
 pub mod tls {
     pub use kinetio_http_io::ClientConfig;
     #[cfg(feature = "tls")]
-    pub use kinetio_http_tls::{ConfigError, ServerConfig};
+    pub use kinetio_http_tls::{Choice, ConfigError, Hello, Malformed, ServerConfig};
 }
 
 /// Timers on the current core's runtime.

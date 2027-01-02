@@ -296,6 +296,7 @@ dependencies = [
 name = "kinetio-http-tls"
 version = "0.2.7"
 dependencies = [
+ "kinetio-http-core",
  "rustls",
  "rustls-platform-verifier",
 ]

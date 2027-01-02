@@ -47,11 +47,16 @@ pub struct Config {
     /// How long an idle keep-alive connection may wait for its next
     /// request. Default 75 s.
     pub keep_alive_timeout: Duration,
+    /// How long a client may take for the TLS handshake, before its first
+    /// request. Default 10 s.
+    pub handshake_timeout: Duration,
     /// How long a client may take to send one whole request, from its first
     /// byte. A client that makes no progress reading a response for this
     /// long is disconnected too; one that takes less than about 64 KiB in
     /// that time may be. Over HTTP/2 a client that reads other responses
-    /// meanwhile only loses the one. Default 30 s.
+    /// meanwhile only loses the one, and over HTTP/3 always. How long the
+    /// body of a streamed request takes is the handler's to limit. Default
+    /// 30 s.
     pub request_timeout: Duration,
     /// How long shutdown waits for requests in flight. Default 5 s.
     pub shutdown_grace: Duration,
@@ -73,6 +78,7 @@ impl Default for Config {
             max_head_size: 16 * 1024,
             max_body_size: 1024 * 1024,
             keep_alive_timeout: Duration::from_secs(75),
+            handshake_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(30),
             shutdown_grace: Duration::from_secs(5),
             read_buffer_size: 8 * 1024,
@@ -283,19 +289,9 @@ impl Server {
             let listener = listeners.open(core)?;
             let service = Rc::new(make_service(core));
             #[cfg(feature = "http3")]
-            let quic = match tls {
-                Some(tls) if http3 && core == 0 => {
-                    let socket = UdpSocket::bind(addr)?;
-                    Some(kinetio::spawn(crate::h3::serve_shared(
-                        socket,
-                        service.clone(),
-                        config,
-                        tls.clone(),
-                        shutdown.clone(),
-                        limit.clone(),
-                    )))
-                }
-                _ => None,
+            let sockets = match tls {
+                Some(tls) if http3 && core == 0 => vec![(UdpSocket::bind(addr)?, tls.clone())],
+                _ => Vec::new(),
             };
             let listener = Listener::Tcp(listener, tls.clone());
             CoreServer {
@@ -305,18 +301,11 @@ impl Server {
                 balance: balance.clone().map(|balance| (balance, core)),
                 limit: limit.clone(),
                 listeners: vec![listener],
+                #[cfg(feature = "http3")]
+                sockets,
             }
             .serve()
-            .await?;
-            #[cfg(feature = "http3")]
-            match quic {
-                Some(quic) => quic
-                    .await
-                    .unwrap_or_else(|_| Err(io::Error::other("the HTTP/3 task failed"))),
-                None => Ok(()),
-            }
-            #[cfg(not(feature = "http3"))]
-            Ok(())
+            .await
         })?;
         results.into_iter().collect()
     }
@@ -642,6 +631,8 @@ pub struct CoreServer<S> {
     balance: Option<(Balance, usize)>,
     limit: Option<ConnectionLimit>,
     listeners: Vec<Listener>,
+    #[cfg(feature = "http3")]
+    sockets: Vec<(UdpSocket, Arc<TlsConfig>)>,
 }
 
 impl<S: Service + 'static> CoreServer<S> {
@@ -654,6 +645,8 @@ impl<S: Service + 'static> CoreServer<S> {
             balance: None,
             limit: None,
             listeners: Vec::new(),
+            #[cfg(feature = "http3")]
+            sockets: Vec::new(),
         }
     }
 
@@ -698,6 +691,15 @@ impl<S: Service + 'static> CoreServer<S> {
         self
     }
 
+    /// Serve HTTP/3 on `socket`, as [`serve_h3_on`](crate::serve_h3_on)
+    /// does. Of the cores of a server only one can have the socket of a
+    /// port.
+    #[cfg(feature = "http3")]
+    pub fn listen_h3(mut self, socket: UdpSocket, tls: Arc<TlsConfig>) -> CoreServer<S> {
+        self.sockets.push((socket, tls));
+        self
+    }
+
     /// Serve until shut down, or forever.
     ///
     /// # Errors
@@ -720,6 +722,21 @@ impl<S: Service + 'static> CoreServer<S> {
             });
             inbox = Some(receiver);
         }
+        #[cfg(feature = "http3")]
+        let quic: Vec<_> = self
+            .sockets
+            .into_iter()
+            .map(|(socket, tls)| {
+                kinetio::spawn(crate::h3::serve_shared(
+                    socket,
+                    serving.service.clone(),
+                    serving.config,
+                    tls,
+                    serving.shutdown.clone(),
+                    serving.limit.clone(),
+                ))
+            })
+            .collect();
         {
             let serving = &serving;
             let mut loops: Vec<Pin<Box<dyn Future<Output = ()> + '_>>> = Vec::new();
@@ -741,6 +758,11 @@ impl<S: Service + 'static> CoreServer<S> {
             .await;
         }
         serving.drain(inbox).await;
+        #[cfg(feature = "http3")]
+        for each in quic {
+            each.await
+                .unwrap_or_else(|_| Err(io::Error::other("the HTTP/3 task failed")))?;
+        }
         Ok(())
     }
 }

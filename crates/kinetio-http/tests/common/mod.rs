@@ -27,6 +27,38 @@ pub fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// Build the Go HTTP/3 client, or say why not.
+#[cfg(feature = "http3")]
+pub fn go_client() -> Option<PathBuf> {
+    static BUILD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one_at_a_time = BUILD.lock().unwrap();
+    if std::process::Command::new("go")
+        .arg("version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipped: go is not installed");
+        return None;
+    }
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/h3-go");
+    // Test programs run side by side, each with a client of its own.
+    let client = concat!("h3-go-", env!("CARGO_CRATE_NAME"));
+    let client = Path::new(env!("CARGO_TARGET_TMPDIR")).join(client);
+    let build = std::process::Command::new("go")
+        .args(["build", "-o"])
+        .arg(&client)
+        .arg(".")
+        .current_dir(&source)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    Some(client)
+}
+
 pub struct TestServer {
     pub addr: SocketAddr,
     pub shutdown: Shutdown,
@@ -71,7 +103,21 @@ impl TestServer {
     {
         let certificate = std::fs::read_to_string(fixture("cert.pem")).unwrap();
         let key = std::fs::read_to_string(fixture("pkcs8.pem")).unwrap();
-        let tls = Arc::new(kinetio_http::tls::ServerConfig::from_pem(&certificate, &key).unwrap());
+        let tls = kinetio_http::tls::ServerConfig::from_pem(&certificate, &key).unwrap();
+        TestServer::start_h3_with(config, Arc::new(tls), make)
+    }
+
+    /// As [`TestServer::start_h3`], with `tls`.
+    #[cfg(feature = "http3")]
+    pub fn start_h3_with<S, F>(
+        config: Config,
+        tls: Arc<kinetio_http::tls::ServerConfig>,
+        make: F,
+    ) -> TestServer
+    where
+        S: Service + 'static,
+        F: FnOnce() -> S + Send + 'static,
+    {
         let shutdown = Shutdown::new();
         let handle = shutdown.clone();
         let (tx, rx) = mpsc::channel();

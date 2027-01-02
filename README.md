@@ -340,6 +340,27 @@ setting, build a `rustls::ServerConfig` yourself and wrap it with
 `ServerConfig::from_rustls`. The tests run it against OpenSSL, curl, Go's
 `crypto/tls` and grpc-go.
 
+Hosts can have settings of their own. `choose_with` is given what the client
+says first (its `Hello`: the host name it asks for, and what it can do) and
+returns the configuration for that connection, or `None` to turn the client
+away. It works for HTTP/3 as well.
+
+```rust
+let tls = public.clone().choose_with(move |hello| match hello.server_name()? {
+    "admin.example.com" => Some(Choice::new(&needs_client_certificate)),
+    "www.example.com" => Some(Choice::new(&public).mark(Arc::new(fingerprint(hello)))),
+    _ => None,
+});
+```
+
+A handler finds the host name, the client's certificate, the TLS version and
+the mark in `req.tls()`. A connection may carry requests for other hosts than
+the one it was opened for, so where hosts ask for different things, compare
+the two and answer `421 Misdirected Request` if they differ.
+
+A client has `Config::handshake_timeout` to complete its handshake, 10
+seconds unless you say otherwise.
+
 ## HTTP/3
 
 With the `http3` feature:
@@ -353,7 +374,8 @@ Server::bind("0.0.0.0:443")?
 
 `with_http3` serves HTTP/3 on the UDP port of the same number as the TCP
 port, with the same application and certificate. A handler can tell by
-`req.version()`. Browsers switch to HTTP/3 once a response over TCP carries
+`req.version()`. In a runtime of your own, `CoreServer::listen_h3` does the
+same on one core. Browsers switch to HTTP/3 once a response over TCP carries
 an `alt-svc` header such as `h3=":443"`, which `SetResponseHeader` can add.
 
 The QUIC transport (`kinetio-http-quic`) is written here as a sans-I/O state
@@ -505,7 +527,7 @@ measured against its own earlier version.
 | `kinetio-http-protobuf` | Protobuf wire format, field codecs and the canonical JSON mapping | json |
 | `kinetio-http-grpc` | gRPC, gRPC-Web and Connect: framing, status, call shapes, routing, health, reflection, gzip | core, compress, service, io, protobuf |
 | `kinetio-http-build` | `.proto` parser and code generator, for `build.rs` | none |
-| `kinetio-http-tls` | Sans-I/O wrapper around rustls, for servers and clients | rustls; on Windows, rustls-platform-verifier |
+| `kinetio-http-tls` | Sans-I/O wrapper around rustls, for servers and clients | core, rustls; on Windows, rustls-platform-verifier |
 | `kinetio-http` | Router, extractors and the public facade | all of the above; tls, quic and h3 only with their features |
 
 Every crate forbids `unsafe` except one module, `kinetio-http/src/router/slot.rs`,

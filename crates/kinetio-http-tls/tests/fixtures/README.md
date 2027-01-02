@@ -8,3 +8,6 @@ They protect nothing: never use them outside tests.
   that check certificates properly (rustls among them) refuse a
   self-signed certificate that is also a CA, so client tests serve this
   chain and trust `ca.pem`.
+* `client.pem`: a client's certificate for `client.test`, with the key in
+  `pkcs8.pem`, issued by `client-ca.pem`, followed by `client-ca.pem`. The
+  authority's key was thrown away.

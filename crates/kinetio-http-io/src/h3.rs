@@ -21,15 +21,17 @@ use std::time::{Duration, Instant};
 use kinetio::net::{Segments, UdpSocket};
 use kinetio::JoinHandle;
 use kinetio_http_codec::request::RequestBuf;
-use kinetio_http_core::{Method, Request, Version};
+use kinetio_http_core::{Method, Request, TlsInfo, Version};
 use kinetio_http_h3::{Connection, Event};
-use kinetio_http_quic::conn::{default_limits, Connection as Quic, CID_LEN};
+use kinetio_http_quic::conn::{default_limits, Choose, Chosen, Connection as Quic, CID_LEN};
 use kinetio_http_quic::packet::{self, Kind, PacketError, VERSION_1};
 use kinetio_http_service::stream::{exchange, BodyReader, ResponseWriter, Transport};
 use kinetio_http_service::Service;
-use kinetio_http_tls::ServerConfig as TlsConfig;
+use kinetio_http_tls::rustls::AlertDescription;
+use kinetio_http_tls::{Hello, ServerConfig as TlsConfig};
 
 use crate::limit::{ConnectionLimit, Over, Place};
+use crate::remote::Remote;
 use crate::server::{Config, Shutdown};
 
 /// How often the endpoint checks its [`Shutdown`] handle.
@@ -58,6 +60,7 @@ struct Handler {
 struct Conn {
     h3: Connection,
     peer: SocketAddr,
+    remote: Remote,
     handlers: Vec<Handler>,
     /// The keys this connection is filed under.
     cids: Vec<Vec<u8>>,
@@ -92,15 +95,46 @@ fn micros_since(epoch: Instant) -> u64 {
     u64::try_from(epoch.elapsed().as_micros()).unwrap_or(u64::MAX)
 }
 
-fn view<'a>(req: &'a RequestBuf, body: &'a [u8], peer: SocketAddr) -> Request<'a> {
-    Request::new(
+fn view<'a>(req: &'a RequestBuf, body: &'a [u8], remote: &'a Remote) -> Request<'a> {
+    remote.sign(Request::new(
         req.method(),
         req.target(),
         Version::Http3,
         req.headers(),
         body,
-    )
-    .with_peer(Some(peer))
+    ))
+}
+
+/// Add to `remote` what the handshake settled, which is complete before the
+/// first request.
+fn learn(remote: &mut Remote, quic: &Quic) {
+    if remote.tls.is_none() {
+        let mut info = TlsInfo::default();
+        info.server_name = quic.server_name().map(str::to_owned);
+        info.mark = quic.mark().clone();
+        kinetio_http_tls::describe(quic.tls(), &mut info);
+        remote.tls = Some(Rc::new(info));
+    }
+}
+
+/// Has the connection's settings chosen from its hello.
+fn chooser(tls: &Arc<TlsConfig>) -> Choose {
+    let tls = tls.clone();
+    Box::new(move |received| {
+        let hello = match Hello::parse(received, true) {
+            Ok(Some(hello)) => hello,
+            Ok(None) => return Ok(None),
+            Err(_) => return Err(AlertDescription::DecodeError.into()),
+        };
+        let choice = tls
+            .choose(&hello)
+            .ok_or(u8::from(AlertDescription::UnrecognisedName))?;
+        Ok(Some(Chosen {
+            tls: choice.for_quic(&[b"h3"]),
+            server_name: hello.server_name().map(str::to_owned),
+            mark: choice.into_mark(),
+        }))
+    })
 }
 
 /// Run one request and hand its response to the connection.
@@ -111,9 +145,9 @@ async fn handle<S: Service>(
     stream: u64,
     req: RequestBuf,
 ) {
-    let peer = conn.borrow().peer;
+    let remote = conn.borrow().remote.clone();
     let head_only = req.method() == Method::Head;
-    let (response, _panicked) = crate::conn::call(&*service, view(&req, req.body(), peer)).await;
+    let (response, _panicked) = crate::conn::call(&*service, view(&req, req.body(), &remote)).await;
     let mut c = conn.borrow_mut();
     c.h3.set_date(&crate::date::now());
     c.h3.respond(stream, response, head_only);
@@ -133,8 +167,8 @@ async fn handle_stream<S: Service>(
     response: ResponseWriter,
     transport: Transport,
 ) {
-    let peer = conn.borrow().peer;
-    let request = view(&req, &[], peer);
+    let remote = conn.borrow().remote.clone();
+    let request = view(&req, &[], &remote);
     if request.method() == Method::Head {
         transport.set_bodyless();
     }
@@ -390,15 +424,27 @@ where
     S: Service + 'static,
 {
     let quic_tls = tls.for_quic(&[b"h3"]);
+    let accept = |limits, dcid: &[u8], scid: &[u8], local_cid, now| {
+        let config = quic_tls.clone();
+        if tls.has_chooser() {
+            let choosing = (config, chooser(&tls));
+            Quic::accept_choosing(choosing, limits, dcid, scid, local_cid, now)
+        } else {
+            Quic::accept(config, limits, dcid, scid, local_cid, now)
+        }
+    };
     let epoch = Instant::now();
     let limits = kinetio_http_h3::Config {
         max_header_list: config.max_head_size,
         max_body: config.max_body_size,
+        request_timeout: u64::try_from(config.request_timeout.as_micros()).unwrap_or(u64::MAX),
     };
     let mut quic_limits = default_limits();
     quic_limits.initial_max_streams_bidi = u64::from(config.max_concurrent_streams);
     quic_limits.max_idle_timeout =
         u64::try_from(config.keep_alive_timeout.as_millis()).unwrap_or(u64::MAX);
+
+    let handshake = u64::try_from(config.handshake_timeout.as_micros()).unwrap_or(u64::MAX);
 
     let wake = Rc::new(Wake {
         waker: RefCell::new(None),
@@ -436,7 +482,11 @@ where
                     }
                 }
                 for conn in &touched {
-                    conn.borrow_mut().queued = false;
+                    {
+                        let mut c = conn.borrow_mut();
+                        c.queued = false;
+                        c.h3.set_now(now);
+                    }
                     dispatch(conn, &wake, &service);
                     conn.borrow_mut().pump();
                     let mut sent = 0;
@@ -581,22 +631,20 @@ where
                         let accepted = tls
                             .fill_random(&mut local_cid)
                             .and_then(|()| {
-                                Quic::accept(
-                                    quic_tls.clone(),
-                                    quic_limits,
-                                    header.dcid,
-                                    header.scid,
-                                    local_cid,
-                                    now,
-                                )
+                                accept(quic_limits, header.dcid, header.scid, local_cid, now)
                             })
                             .ok()
                             .filter(|_| !routes.contains_key(&local_cid[..]));
-                        accepted.map(|quic| {
+                        accepted.map(|mut quic| {
+                            quic.handshake_until(now.saturating_add(handshake));
                             let cids = vec![header.dcid.to_vec(), local_cid.to_vec()];
                             let conn = Rc::new(RefCell::new(Conn {
                                 h3: Connection::new(quic, limits),
                                 peer: from,
+                                remote: Remote {
+                                    addr: Some(from),
+                                    tls: None,
+                                },
                                 handlers: Vec::new(),
                                 cids: cids.clone(),
                                 queued: false,
@@ -633,9 +681,10 @@ where
                 }
                 c.h3.set_date(&crate::date::now());
                 let c = &mut *c;
-                let peer = c.peer;
-                c.h3.receive(now, datagram, &mut |req| {
-                    service.is_stream(&view(req, &[], peer))
+                let remote = &mut c.remote;
+                c.h3.receive_with(now, datagram, &mut |quic, req| {
+                    learn(remote, quic);
+                    service.is_stream(&view(req, &[], remote))
                 });
                 wake.notify(&conn, &mut c.queued);
             }
