@@ -76,6 +76,22 @@ impl From<ParseError> for Stop {
     }
 }
 
+/// Counts a connection in `CoreState::fresh` until its first request is here.
+pub(crate) struct Fresh(Rc<CoreState>);
+
+impl Fresh {
+    pub(crate) fn new(state: &Rc<CoreState>) -> Fresh {
+        state.fresh.set(state.fresh.get().saturating_add(1));
+        Fresh(state.clone())
+    }
+}
+
+impl Drop for Fresh {
+    fn drop(&mut self) {
+        self.0.fresh.set(self.0.fresh.get().saturating_sub(1));
+    }
+}
+
 /// Counts a request in `CoreState::busy` while it is alive.
 struct Busy<'a>(&'a CoreState);
 
@@ -647,6 +663,7 @@ pub(crate) async fn serve<S: Service + 'static>(
     config: Config,
     state: Rc<CoreState>,
     arrival: Option<Arrival>,
+    fresh: Option<Fresh>,
 ) -> Option<Move> {
     #[cfg_attr(not(feature = "tls"), allow(unused_mut))]
     let mut remote = Remote {
@@ -662,7 +679,9 @@ pub(crate) async fn serve<S: Service + 'static>(
     }
     let reader = Reader::new(stream, config.read_buffer_size.max(MIN_READ));
     let mut watch = pin!(reader.watch());
-    let mut requests = pin!(requests(&reader, remote, service, config, state, arrival));
+    let mut requests = pin!(requests(
+        &reader, remote, service, config, state, arrival, fresh
+    ));
     poll_fn(|cx| reader.poll_beside(watch.as_mut(), requests.as_mut(), cx)).await
 }
 
@@ -674,6 +693,7 @@ async fn requests<S: Service + 'static>(
     config: Config,
     state: Rc<CoreState>,
     arrival: Option<Arrival>,
+    mut fresh: Option<Fresh>,
 ) -> Option<Move> {
     let stream = reader.stream;
     let now = Instant::now();
@@ -715,7 +735,9 @@ async fn requests<S: Service + 'static>(
         }
         if n == PREFACE.len() {
             let buf = std::mem::take(&mut conn.input.buf);
-            drop(conn);
+            // Requests are on their way with the preface, and a client knows
+            // which of them to send again.
+            drop((conn, fresh));
             crate::h2::serve(stream, remote, service, config, state, buf).await;
             return None;
         }
@@ -727,8 +749,9 @@ async fn requests<S: Service + 'static>(
     let mut index = [HeaderIndex::default(); MAX_HEADERS];
 
     loop {
-        // A request that came from another core is served all the same.
-        if state.draining.get() && counted.is_none() {
+        // A request that came from another core is served all the same, and
+        // so is the first one of a connection.
+        if state.draining.get() && counted.is_none() && fresh.is_none() {
             conn.wire.flush().await;
             return None;
         }
@@ -746,6 +769,7 @@ async fn requests<S: Service + 'static>(
         let counted = counted.take();
         if wants_stream {
             let busy = Busy::new(&state);
+            drop(fresh.take());
             let load = match counted {
                 Some(load) => load,
                 None => {
@@ -780,6 +804,7 @@ async fn requests<S: Service + 'static>(
         };
 
         let busy = Busy::new(&state);
+        drop(fresh.take());
         let (response, panicked) = match conn.input.request(&head, &index, body, &remote) {
             Some(request) => {
                 let mut handler = pin!(call(&*service, request));

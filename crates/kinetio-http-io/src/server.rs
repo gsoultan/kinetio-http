@@ -33,6 +33,11 @@ enum TlsConfig {}
 /// How often an accept loop checks its [`Shutdown`] handle.
 const SHUTDOWN_POLL: Duration = Duration::from_millis(100);
 
+/// How long a shutdown waits for the first request of a connection that was
+/// just accepted. Its client has no other answer to go by: unlike one that
+/// reuses a connection, it may not simply try again.
+const FIRST_REQUEST_GRACE: Duration = Duration::from_secs(1);
+
 /// Pause after `accept` fails, for example when out of file descriptors.
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
@@ -117,6 +122,8 @@ impl Shutdown {
 pub(crate) struct CoreState {
     /// Requests currently being handled or answered.
     pub(crate) busy: Cell<usize>,
+    /// Connections whose first request has not come yet.
+    pub(crate) fresh: Cell<usize>,
     /// Set once shutdown starts; connections then close after their
     /// current response.
     pub(crate) draining: Cell<bool>,
@@ -527,10 +534,12 @@ impl<S: Service + 'static> Serving<S> {
 
     fn spawn(&self, accepted: Accepted, arrival: Option<conn::Arrival>) {
         let (service, state, config) = (self.service.clone(), self.state.clone(), self.config);
+        // Counted from here on: the task may first run after the shutdown.
+        let fresh = arrival.is_none().then(|| conn::Fresh::new(&state));
         drop(kinetio::spawn(async move {
             // Dropped after the connection.
             let Accepted { place, io, peer } = accepted;
-            match conn::serve(&io, peer, service, config, state.clone(), arrival).await {
+            match conn::serve(&io, peer, service, config, state.clone(), arrival, fresh).await {
                 Some(to) => to.go(&state, io, peer, place),
                 None => io.close().await,
             }
@@ -572,14 +581,18 @@ impl<S: Service + 'static> Serving<S> {
         if let Some(seat) = &state.seat {
             seat.close();
         }
-        let deadline = Instant::now() + self.config.shutdown_grace;
+        let now = Instant::now();
+        let deadline = now + self.config.shutdown_grace;
+        let first = now + self.config.shutdown_grace.min(FIRST_REQUEST_GRACE);
         loop {
             // Those that were on their way have a request to answer.
             while let Some(Ok(Some(moved))) = inbox.as_mut().map(mpsc::Receiver::try_recv) {
                 self.go_on(moved);
             }
             let idle = state.busy.get() == 0 && state.seat.as_ref().is_none_or(Seat::is_idle);
-            if idle || Instant::now() >= deadline {
+            let now = Instant::now();
+            let all_came = state.fresh.get() == 0 || now >= first;
+            if (idle && all_came) || now >= deadline {
                 return;
             }
             kinetio::time::sleep(Duration::from_millis(5)).await;
